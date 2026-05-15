@@ -72,8 +72,11 @@ export interface FalQueueProviderOptions {
  * Concrete `QueueProvider` for fal.ai's queue API.
  *
  * Stage 4 C3 landed the scaffolding (ctor + helpers).
- * Stage 4 C4 (this file) lands `submit` — no retry, non-idempotent.
- * C5/C6 will land pollStatus/fetchResult with retry semantics.
+ * Stage 4 C4 added `submit` — no retry, non-idempotent.
+ * Stage 4 C5 added `pollStatus` with full-jitter retry on 5xx/network.
+ * Stage 4 C6 added `fetchResult` (same retry semantics as pollStatus,
+ * raw pass-through output — no schema validation, see ARCHITECTURE.md
+ * §10.3 on "transparent proxy" stance).
  */
 export class FalQueueProvider implements QueueProvider {
   protected readonly baseUrl: string;
@@ -273,8 +276,59 @@ export class FalQueueProvider implements QueueProvider {
     };
   }
 
-  async fetchResult(_input: QueueFetchResultInput): Promise<QueueFetchResultOutput> {
-    throw new ProviderError('FalQueueProvider.fetchResult not yet implemented (Stage 4 C6)');
+  async fetchResult(input: QueueFetchResultInput): Promise<QueueFetchResultOutput> {
+    const parsedUrl = assertSameOrigin(input.responseUrl, this.baseOrigin);
+    const start = Date.now();
+
+    let response: Response;
+    try {
+      response = await retryFetch({
+        request: () =>
+          this.fetchFn(parsedUrl.toString(), {
+            method: 'GET',
+            headers: { Authorization: `Key ${input.apiKey}` },
+            signal: this.makeAbortSignal(input.signal),
+          }),
+        shouldRetryResponse: (r) => r.status >= 500 && r.status < 600,
+        isRetryableError: isRetryableNetworkError,
+        maxAttempts: this.retryAttempts,
+        baseDelayMs: this.retryBaseDelayMs,
+        maxDelayMs: this.retryMaxDelayMs,
+        signal: input.signal,
+        onAttempt: (info) => this.onRetryAttempt(info, 'fetchResult'),
+      });
+    } catch (err) {
+      if (isRetryableNetworkError(err)) {
+        this.recordExhaustion('fetchResult', Date.now() - start, { err });
+      }
+      throw this.mapNetworkError(err, 'fetchResult');
+    }
+
+    if (!response.ok) {
+      if (response.status >= 500 && response.status < 600) {
+        this.recordExhaustion('fetchResult', Date.now() - start, {
+          finalStatus: response.status,
+        });
+      }
+      throw await this.mapHttpError(response, 'fetchResult');
+    }
+
+    // Raw pass-through: caller (Stage 5 routes) forwards the body to the
+    // gateway client unchanged. We don't validate the shape — different
+    // models return different output schemas, and the gateway is a
+    // transparent proxy per ARCHITECTURE.md.
+    const output = await this.readJsonBody(response, 'fetchResult');
+
+    this.logger?.debug(
+      {
+        provider: 'fal',
+        operation: 'fetchResult',
+        durationMs: Date.now() - start,
+      },
+      'fal fetchResult ok',
+    );
+
+    return { output };
   }
 
   /**

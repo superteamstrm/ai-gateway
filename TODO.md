@@ -161,6 +161,24 @@ should bring it back into scope.
   alerts yet. Adding the dimension when there's literally one bucket
   would be premature.
 
+## `retryFetch` retry-decision duplicated in pollStatus.onAttempt
+
+- **Now**: `FalQueueProvider.onRetryAttempt` re-derives the
+  `failed && info.attempt < info.totalAttempts - 1` decision that
+  `retryFetch` already evaluates internally to choose between
+  "sleep and retry" vs "exit the loop". Two lines duplicated; callers
+  don't see the duplication but it's a divergence risk.
+- **Trigger**: second consumer of `retryFetch` (Stage 6 image upload
+  uses retry too, or a Replicate provider post-MVP). Three call sites
+  open the door for one of them to compute it differently.
+- **Plan**: have `retryFetch` pass an explicit `willRetry: boolean`
+  field into the `onAttempt` callback so observers receive the
+  computed decision rather than reproducing the predicate. Single
+  source of truth for "is this attempt followed by a retry".
+- **Текущий impact**: nil. The exact-count regression tests on
+  `provider_retry_attempt_total` and `logger.warn × N` would catch
+  any divergence the moment it happens.
+
 ## `assertSameOrigin` / `retryFetch` / `computeBackoffMs` живут в провайдер-локальном helpers.ts
 
 - **Now**: Stage 4 кладёт эти три helper-функции в

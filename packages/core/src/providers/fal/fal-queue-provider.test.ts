@@ -63,15 +63,6 @@ describe('FalQueueProvider constructor', () => {
     });
   });
 
-  describe('method stubs (C6 placeholder)', () => {
-    it('fetchResult throws ProviderError "not yet implemented"', async () => {
-      const provider = new FalQueueProvider();
-      await expect(
-        provider.fetchResult({ apiKey: 'k', responseUrl: 'https://queue.fal.run/x' }),
-      ).rejects.toThrow(ProviderError);
-    });
-  });
-
   it('accepts an injected fetchFn (used in C4+ for HTTP isolation)', () => {
     const fetchSpy = (() => Promise.resolve(new Response())) as typeof fetch;
     expect(() => new FalQueueProvider({ fetchFn: fetchSpy })).not.toThrow();
@@ -631,5 +622,284 @@ describe('FalQueueProvider.pollStatus', () => {
         provider.pollStatus({ apiKey: 'k', statusUrl: STATUS_URL }),
       ).rejects.toBeInstanceOf(ProviderError);
     });
+  });
+});
+
+const RESPONSE_URL =
+  'https://queue.fal.run/fal-ai/flux/requests/019e2be1-70c1-7160-a15b-c01922d6e9d3';
+
+describe('FalQueueProvider.fetchResult', () => {
+  it('happy path: GET responseUrl with Authorization, returns raw output pass-through', async () => {
+    // Realistic flux response shape — but our contract is "pass through as-is".
+    const falOutput = {
+      images: [{ url: 'https://v3.fal.media/files/elephant/cat.png', width: 1024, height: 1024 }],
+      seed: 12345,
+      timings: { inference: 0.5 },
+    };
+    const fetchFn = vi.fn(async () => jsonResponse(200, falOutput)) as typeof fetch;
+    const provider = new FalQueueProvider({ fetchFn });
+
+    const result = await provider.fetchResult({
+      apiKey: 'key-id:secret',
+      responseUrl: RESPONSE_URL,
+    });
+
+    // Raw pass-through: every byte fal returned is returned as `output` —
+    // no schema validation, no shape normalization. ARCHITECTURE.md §10.3.
+    expect(result).toEqual({ output: falOutput });
+
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    const [url, init] = (fetchFn as ReturnType<typeof vi.fn>).mock.calls[0] ?? [];
+    expect(url).toBe(RESPONSE_URL);
+    expect(init?.method).toBe('GET');
+    expect((init?.headers as Record<string, string>)?.Authorization).toBe('Key key-id:secret');
+  });
+
+  it('passes through non-object outputs (arrays, primitives) without coercion', async () => {
+    // Defensive: confirm we really don't assume `output: object`. Some
+    // models could conceivably return arrays or primitive JSON values.
+    const fetchFn = vi.fn(async () => jsonResponse(200, [1, 2, 3])) as typeof fetch;
+    const provider = new FalQueueProvider({ fetchFn });
+    const result = await provider.fetchResult({ apiKey: 'k', responseUrl: RESPONSE_URL });
+    expect(result.output).toEqual([1, 2, 3]);
+  });
+
+  describe('error mapping', () => {
+    it('404 → NotFoundError, no retry (4xx is non-retryable)', async () => {
+      const fetchFn = vi.fn(async () =>
+        jsonResponse(404, { detail: 'request not found' }),
+      ) as typeof fetch;
+      const metrics = makeMetrics();
+      const provider = new FalQueueProvider({ fetchFn, metrics });
+      await expect(
+        provider.fetchResult({ apiKey: 'k', responseUrl: RESPONSE_URL }),
+      ).rejects.toBeInstanceOf(NotFoundError);
+      expect(fetchFn).toHaveBeenCalledTimes(1);
+      expect(metrics.inc).not.toHaveBeenCalled();
+    });
+
+    it('401 → ProviderAuthError, single attempt', async () => {
+      const fetchFn = vi.fn(async () => jsonResponse(401, { detail: 'key bad' })) as typeof fetch;
+      const provider = new FalQueueProvider({ fetchFn });
+      await expect(
+        provider.fetchResult({ apiKey: 'k', responseUrl: RESPONSE_URL }),
+      ).rejects.toBeInstanceOf(ProviderAuthError);
+      expect(fetchFn).toHaveBeenCalledTimes(1);
+    });
+
+    it('422 → ValidationError (fal returns 422 for invalid input on response endpoint too)', async () => {
+      // Verified shape via curl: fal sometimes returns the validation error
+      // on the response URL when the model rejected the input late.
+      const fetchFn = vi.fn(async () =>
+        jsonResponse(422, { detail: [{ msg: 'input.prompt: required' }] }),
+      ) as typeof fetch;
+      const provider = new FalQueueProvider({ fetchFn });
+      await expect(
+        provider.fetchResult({ apiKey: 'k', responseUrl: RESPONSE_URL }),
+      ).rejects.toBeInstanceOf(ValidationError);
+    });
+
+    it('non-JSON response body still produces a ProviderError, not a crash', async () => {
+      const fetchFn = vi.fn(
+        async () =>
+          new Response('<html>plain</html>', {
+            status: 200,
+            headers: { 'Content-Type': 'text/html' },
+          }),
+      ) as typeof fetch;
+      const provider = new FalQueueProvider({ fetchFn });
+      await expect(
+        provider.fetchResult({ apiKey: 'k', responseUrl: RESPONSE_URL }),
+      ).rejects.toBeInstanceOf(ProviderError);
+    });
+  });
+
+  describe('retry behavior', () => {
+    it('5xx then 200: succeeds, exactly logger.warn × 1 + retry_attempt × 1, no exhausted', async () => {
+      let calls = 0;
+      const fetchFn = vi.fn(async () => {
+        calls++;
+        return calls === 1 ? jsonResponse(503, {}) : jsonResponse(200, { ok: true });
+      }) as typeof fetch;
+      const metrics = makeMetrics();
+      const logger = makeLogger();
+      const provider = new FalQueueProvider({
+        fetchFn,
+        metrics,
+        logger,
+        retryAttempts: 3,
+        retryBaseDelayMs: 1,
+        retryMaxDelayMs: 5,
+      });
+
+      const result = await provider.fetchResult({ apiKey: 'k', responseUrl: RESPONSE_URL });
+      expect(result.output).toEqual({ ok: true });
+      expect(fetchFn).toHaveBeenCalledTimes(2);
+
+      // Metric labels must be scoped to operation='fetchResult' — confirms
+      // the onAttempt observer receives the right operation name (regression
+      // guard against copy-paste from pollStatus).
+      const retryAttemptCalls = metrics.inc.mock.calls.filter(
+        ([name]: [string]) => name === 'provider_retry_attempt_total',
+      );
+      expect(retryAttemptCalls).toHaveLength(1);
+      expect(retryAttemptCalls[0]?.[1]).toEqual({ provider: 'fal', operation: 'fetchResult' });
+
+      expect(
+        metrics.inc.mock.calls.filter(([n]: [string]) => n === 'provider_retry_exhausted_total'),
+      ).toHaveLength(0);
+      expect(logger.warn).toHaveBeenCalledTimes(1);
+      expect(logger.error).not.toHaveBeenCalled();
+    });
+
+    it('5xx × N (exhausted): ProviderUnavailableError + retry_exhausted × 1, scoped to fetchResult', async () => {
+      const fetchFn = vi.fn(async () => jsonResponse(502, {})) as typeof fetch;
+      const metrics = makeMetrics();
+      const logger = makeLogger();
+      const ATTEMPTS = 3;
+      const provider = new FalQueueProvider({
+        fetchFn,
+        metrics,
+        logger,
+        retryAttempts: ATTEMPTS,
+        retryBaseDelayMs: 1,
+        retryMaxDelayMs: 5,
+      });
+
+      await expect(
+        provider.fetchResult({ apiKey: 'k', responseUrl: RESPONSE_URL }),
+      ).rejects.toBeInstanceOf(ProviderUnavailableError);
+      expect(fetchFn).toHaveBeenCalledTimes(ATTEMPTS);
+
+      expect(
+        metrics.inc.mock.calls.filter(([n]: [string]) => n === 'provider_retry_attempt_total'),
+      ).toHaveLength(ATTEMPTS - 1);
+
+      const exhaustedCalls = metrics.inc.mock.calls.filter(
+        ([n]: [string]) => n === 'provider_retry_exhausted_total',
+      );
+      expect(exhaustedCalls).toHaveLength(1);
+      expect(exhaustedCalls[0]?.[1]).toEqual({ provider: 'fal', operation: 'fetchResult' });
+
+      expect(logger.warn).toHaveBeenCalledTimes(ATTEMPTS - 1);
+      expect(logger.error).toHaveBeenCalledTimes(1);
+    });
+
+    it('Network error (ECONNRESET) retried then succeeds: warn × 1, exhausted × 0', async () => {
+      let calls = 0;
+      const networkErr = new TypeError('fetch failed');
+      (networkErr as TypeError & { cause: { code: string } }).cause = { code: 'ECONNRESET' };
+      const fetchFn = vi.fn(async () => {
+        calls++;
+        if (calls === 1) throw networkErr;
+        return jsonResponse(200, { ok: true });
+      }) as typeof fetch;
+      const metrics = makeMetrics();
+      const provider = new FalQueueProvider({
+        fetchFn,
+        metrics,
+        retryAttempts: 3,
+        retryBaseDelayMs: 1,
+        retryMaxDelayMs: 5,
+      });
+      const result = await provider.fetchResult({ apiKey: 'k', responseUrl: RESPONSE_URL });
+      expect(result.output).toEqual({ ok: true });
+      expect(
+        metrics.inc.mock.calls.filter(([n]: [string]) => n === 'provider_retry_attempt_total'),
+      ).toHaveLength(1);
+      expect(
+        metrics.inc.mock.calls.filter(([n]: [string]) => n === 'provider_retry_exhausted_total'),
+      ).toHaveLength(0);
+    });
+
+    it('Network error exhausted (always ECONNREFUSED) → ProviderError + retry_exhausted × 1', async () => {
+      const networkErr = new TypeError('fetch failed');
+      (networkErr as TypeError & { cause: { code: string } }).cause = { code: 'ECONNREFUSED' };
+      const fetchFn = vi.fn(async () => {
+        throw networkErr;
+      }) as typeof fetch;
+      const metrics = makeMetrics();
+      const provider = new FalQueueProvider({
+        fetchFn,
+        metrics,
+        retryAttempts: 3,
+        retryBaseDelayMs: 1,
+        retryMaxDelayMs: 5,
+      });
+      await expect(
+        provider.fetchResult({ apiKey: 'k', responseUrl: RESPONSE_URL }),
+      ).rejects.toBeInstanceOf(ProviderError);
+      const exhausted = metrics.inc.mock.calls.filter(
+        ([n]: [string]) => n === 'provider_retry_exhausted_total',
+      );
+      expect(exhausted).toHaveLength(1);
+      expect(exhausted[0]?.[1]).toEqual({ provider: 'fal', operation: 'fetchResult' });
+    });
+
+    it('Non-retryable error (TimeoutError) — single attempt, no retry, no exhausted metric', async () => {
+      const fetchFn = vi.fn(async () => {
+        const err = new Error('timeout');
+        err.name = 'TimeoutError';
+        throw err;
+      }) as typeof fetch;
+      const metrics = makeMetrics();
+      const provider = new FalQueueProvider({
+        fetchFn,
+        metrics,
+        retryAttempts: 3,
+        retryBaseDelayMs: 1,
+        retryMaxDelayMs: 5,
+      });
+      await expect(
+        provider.fetchResult({ apiKey: 'k', responseUrl: RESPONSE_URL }),
+      ).rejects.toBeInstanceOf(TimeoutError);
+      expect(fetchFn).toHaveBeenCalledTimes(1);
+      expect(metrics.inc).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('URL origin guard on responseUrl', () => {
+    it('rejects responseUrl from different origin with ProviderError', async () => {
+      // Defense against compromised submit response. If a malicious or
+      // misconfigured upstream returns a response_url pointing elsewhere,
+      // we refuse to send our Authorization header to it.
+      const fetchFn = vi.fn() as typeof fetch;
+      const provider = new FalQueueProvider({ fetchFn });
+      await expect(
+        provider.fetchResult({
+          apiKey: 'k',
+          responseUrl: 'https://queue.fal.run.evil.com/requests/abc',
+        }),
+      ).rejects.toBeInstanceOf(ProviderError);
+      expect(fetchFn).not.toHaveBeenCalled();
+    });
+
+    it('rejects malformed responseUrl with ValidationError', async () => {
+      const fetchFn = vi.fn() as typeof fetch;
+      const provider = new FalQueueProvider({ fetchFn });
+      await expect(
+        provider.fetchResult({ apiKey: 'k', responseUrl: 'not a url' }),
+      ).rejects.toBeInstanceOf(ValidationError);
+    });
+  });
+
+  it('logger.debug called on success (no body content logged — only structured metadata)', async () => {
+    const fetchFn = vi.fn(async () => jsonResponse(200, { secret: 'do-not-log' })) as typeof fetch;
+    const logger = makeLogger();
+    const provider = new FalQueueProvider({ fetchFn, logger });
+    await provider.fetchResult({ apiKey: 'k', responseUrl: RESPONSE_URL });
+
+    expect(logger.debug).toHaveBeenCalledWith(
+      expect.objectContaining({ provider: 'fal', operation: 'fetchResult' }),
+      expect.any(String),
+    );
+    // Regression guard for CLAUDE.md §6: never log response bodies. The
+    // debug payload must NOT include 'output', 'body', or the model
+    // response itself.
+    const debugCalls = logger.debug.mock.calls;
+    for (const [payload] of debugCalls) {
+      expect(payload).not.toHaveProperty('output');
+      expect(payload).not.toHaveProperty('body');
+    }
   });
 });
