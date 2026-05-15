@@ -58,6 +58,37 @@ should bring it back into scope.
   table и две-фазным commit. Решение принять, когда такие миграции
   понадобятся.
 
+## Redis operations in core services lack per-call timeouts
+
+- **Now**: `JwtService.verify`, `ApiKeyService.verify`, `ApiKeyService.markUsed`
+  and `PricingService.getPrice` all call `redis.get/set/del` without per-call
+  timeouts. `ioredis`'s `maxRetriesPerRequest: 3` (set in `createRedisClient`)
+  bounds per-command retry attempts but does not bound total wall time — a
+  hung Redis can stall a request for ~30s before the connection is force-closed.
+  `StatsBuffer.emit` is the only exception (50ms Promise.race timeout, see
+  Stage 3 C8).
+- **Trigger**: integration into the request hot path (Stage 5+ `/v1/*` routes)
+  + any production incident where Redis stalls but doesn't refuse connections.
+- **Plan**: extract `withTimeout(promise, ms)` into
+  `packages/core/src/cache/with-timeout.ts`. Wrap every service-level Redis
+  call with a default 50–100ms timeout for reads and 200ms for writes. On
+  timeout: emit `<service>_cache_timeout_total{op}` and fall through to the
+  source (DB / verifier). Mechanical once the helper exists.
+
+## Redis cache values parsed without schema validation (Jwt/ApiKey)
+
+- **Now**: `JwtService.verify` and `ApiKeyService.verify` both do
+  `JSON.parse(cached) as AuthenticatedContext` on Redis cache hits.
+  `PricingService.getPrice` had the same shape until the Stage 3 C7+1 refactor
+  introduced Zod-validated parse + DEL-and-fall-through on corruption.
+- **Trigger**: corrupted or wrong-shape value in Redis (schema change, manual
+  write, parallel-deploy version skew) makes the consuming service return
+  malformed `AuthenticatedContext` or crash on a property access.
+- **Plan**: define `AuthenticatedContextSchema` (single source for both
+  services) and apply the same parse-or-DEL-and-fallthrough pattern used in
+  `PricingService`. Increment `<service>_cache_corruption_total{type}` on bad
+  values. Mechanical refactor; can land alongside the timeouts task above.
+
 ## StatsBuffer.emit теряет события при недоступности Redis
 
 - **Now**: на любую ошибку Redis (`redis_timeout`, `redis_error`,

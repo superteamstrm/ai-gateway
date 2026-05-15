@@ -138,6 +138,48 @@ describe('PricingService', () => {
       expect(h.repo.findActive).toHaveBeenCalledTimes(2);
     });
 
+    it('corrupted positive cache (invalid JSON): DELs key, increments corruption metric, falls through to DB', async () => {
+      await h.redis.set('pricing:fal:flux', 'not-valid-json');
+      h.repo.findActive.mockResolvedValueOnce(makePricingRow());
+
+      const result = await h.service.getPrice('fal', 'flux');
+      expect(result?.unitPriceUsd).toBe('0.01000000');
+      expect(h.repo.findActive).toHaveBeenCalledTimes(1);
+
+      // Positive cache was DELed during corruption handling, then re-SET
+      // by the DB-hit path. New value parses cleanly.
+      const fresh = await h.redis.get('pricing:fal:flux');
+      expect(fresh).toBeTruthy();
+      expect(JSON.parse(fresh as string).unitPriceUsd).toBe('0.01000000');
+
+      expect(h.metrics.inc).toHaveBeenCalledWith('pricing_cache_corruption_total', {
+        provider: 'fal',
+      });
+    });
+
+    it('corrupted positive cache (schema mismatch): same DEL + metric + fallback', async () => {
+      // Valid JSON but wrong shape — Zod schema rejects.
+      await h.redis.set('pricing:fal:flux', JSON.stringify({ foo: 'bar' }));
+      h.repo.findActive.mockResolvedValueOnce(makePricingRow());
+
+      const result = await h.service.getPrice('fal', 'flux');
+      expect(result?.unitPriceUsd).toBe('0.01000000');
+      expect(h.metrics.inc).toHaveBeenCalledWith('pricing_cache_corruption_total', {
+        provider: 'fal',
+      });
+    });
+
+    it('corrupted negative cache (non-sentinel value): DEL + metric + fallback', async () => {
+      await h.redis.set('pricing:unpriced:fal:flux', 'not-a-sentinel');
+      h.repo.findActive.mockResolvedValueOnce(makePricingRow());
+
+      const result = await h.service.getPrice('fal', 'flux');
+      expect(result?.unitPriceUsd).toBe('0.01000000');
+      expect(h.metrics.inc).toHaveBeenCalledWith('pricing_cache_corruption_total', {
+        provider: 'fal',
+      });
+    });
+
     it('respects custom cacheTtlSec and negativeCacheTtlSec', async () => {
       const redis = new RedisMock() as unknown as RedisClient;
       await redis.flushall();
