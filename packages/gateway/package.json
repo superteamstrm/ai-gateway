@@ -17,7 +17,9 @@
   },
   "dependencies": {
     "@ai-gateway/core": "workspace:*",
-    "@ai-gateway/shared": "workspace:*"
+    "@ai-gateway/shared": "workspace:*",
+    "fastify": "^5.2.0",
+    "zod": "^3.23.8"
   },
   "devDependencies": {
     "tsx": "^4.19.2"
