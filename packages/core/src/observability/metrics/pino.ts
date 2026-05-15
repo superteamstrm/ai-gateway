@@ -1,13 +1,5 @@
+import type { Logger } from '../logger.js';
 import type { MetricsRecorder } from './recorder.js';
-
-/**
- * Minimal interface for the logger we depend on. Keeps @ai-gateway/core
- * agnostic to the exact pino types — any structured logger with a `debug`
- * method satisfies this.
- */
-export interface MetricsLogger {
-  debug(obj: Record<string, unknown>, msg?: string): void;
-}
 
 /**
  * Stage 3 production / development default. Each `inc` call becomes a
@@ -18,7 +10,7 @@ export interface MetricsLogger {
  * Stage 11 will provide `createPrometheusMetricsRecorder(registry)` with
  * the same `MetricsRecorder` contract; consumers do not change.
  */
-export function createPinoMetricsRecorder(logger: MetricsLogger): MetricsRecorder {
+export function createPinoMetricsRecorder(logger: Logger): MetricsRecorder {
   return {
     inc(name, labels) {
       logger.debug({ metric: name, ...(labels ?? {}) }, 'metric.inc');
