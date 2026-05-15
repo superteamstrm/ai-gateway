@@ -8,7 +8,7 @@
   "files": {
     "ignoreUnknown": true,
     "include": ["**/*.ts", "**/*.tsx", "**/*.js", "**/*.mjs", "**/*.cjs", "**/*.json"],
-    "ignore": ["node_modules", "dist", "coverage", "pnpm-lock.yaml"]
+    "ignore": ["node_modules", "dist", "coverage", "pnpm-lock.yaml", "migrations"]
   },
   "formatter": {
     "enabled": true,

@@ -15,7 +15,9 @@
     "typecheck": "tsc --noEmit",
     "build": "tsc",
     "db:generate": "drizzle-kit generate",
-    "db:check": "drizzle-kit check"
+    "db:check": "drizzle-kit check",
+    "migrate": "tsx --env-file-if-exists=../../.env src/db/migrate.ts",
+    "migrate:test": "tsx --env-file-if-exists=../../.env src/db/migrate.ts --test"
   },
   "dependencies": {
     "@ai-gateway/shared": "workspace:*",
@@ -24,6 +26,7 @@
   },
   "devDependencies": {
     "@types/pg": "^8.11.10",
-    "drizzle-kit": "^0.28.1"
+    "drizzle-kit": "^0.31.4",
+    "tsx": "^4.19.2"
   }
 }
