@@ -106,6 +106,40 @@ should bring it back into scope.
   concurrent burst is bounded by request concurrency; the metric still
   records every drop accurately.
 
+## `RateLimitError` class is currently unused
+
+- **Now**: `shared/errors/app-error.ts` exports `RateLimitError` (429 /
+  `RATE_LIMIT`) and the gateway error handler maps it to the standard
+  envelope, but no service emits it yet. The error class is sitting
+  there for consumers.
+- **Trigger**: Stage 7 (Rate limiting) implementation — sliding-window
+  Redis sorted set per project, emits `RateLimitError` on breach with a
+  `Retry-After` header.
+- **Plan**: implement `RateLimitService` in `@ai-gateway/core` with
+  `consume(projectId)` returning ok / throwing `RateLimitError`. Plug it
+  into the auth-plugin scope so every /v1/* request is rate-checked
+  after auth succeeds. Tests cover sliding-window correctness, custom
+  per-project limits via `projects.rate_limit_rpm`.
+
+## `FAL_API_KEY` override stored plain text in Postgres
+
+- **Now**: `projects.fal_api_key TEXT NULL` is per-project override for
+  the default `FAL_API_KEY` env. ARCHITECTURE.md §12 acknowledges this
+  as a temporary trade-off — encryption deferred until the first
+  override exists. Migrated from §12 to this TODO so it's tracked with
+  trigger conditions.
+- **Trigger**: first project actually sets `projects.fal_api_key` to a
+  non-null value. Until then, the column is unused everywhere and the
+  risk is zero.
+- **Plan**: enable `pgcrypto` extension and switch the column to
+  `BYTEA`-encrypted via `pgp_sym_encrypt(value, $MASTER_KEY)`. The
+  master key lives in `FAL_KEY_ENCRYPTION_KEY` env (rotated separately
+  from the default `FAL_API_KEY`). Read path: `pgp_sym_decrypt(col,
+  $MASTER_KEY)` in the project repo. Migration is single-statement —
+  rewrite the column with the encrypted form, then change the type.
+- **Open question**: rotation strategy if `FAL_KEY_ENCRYPTION_KEY`
+  itself needs to be rotated. Defer until override exists.
+
 ## StatsBuffer.emit теряет события при недоступности Redis
 
 - **Now**: на любую ошибку Redis (`redis_timeout`, `redis_error`,
