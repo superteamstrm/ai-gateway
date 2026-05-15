@@ -1,5 +1,7 @@
-import type { ApiKeyService, JwtService } from '@ai-gateway/core';
+import type { ApiKeyService, JwtService, MetricsRecorder } from '@ai-gateway/core';
+import { noopMetricsRecorder } from '@ai-gateway/core';
 import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastify';
+import { type ShutdownLifecycle, registerShutdownHooks } from './lifecycle.js';
 import { authPlugin } from './plugins/auth.js';
 import { errorHandlerPlugin } from './plugins/error.js';
 import { registerHealthRoutes } from './routes/health.js';
@@ -17,6 +19,16 @@ export interface AppOptions {
    * smoke tests for /health to keep them dependency-free.
    */
   authServices?: AuthServices;
+  /**
+   * Shutdown lifecycle handles. When provided, `buildApp` registers Fastify
+   * `onClose` hooks for db, redis and statsWriter (LIFO execution — see
+   * `lifecycle.ts`).
+   */
+  lifecycle?: ShutdownLifecycle;
+  /** Metrics recorder used by the shutdown hooks. Defaults to noop. */
+  metrics?: MetricsRecorder;
+  /** Sub-timeout for the statsWriter drain hook (ms). Default 5000. */
+  shutdownDrainTimeoutMs?: number;
 }
 
 export async function buildApp(options: AppOptions = {}): Promise<FastifyInstance> {
@@ -37,6 +49,14 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
       },
       { prefix: '/v1' },
     );
+  }
+
+  if (options.lifecycle) {
+    registerShutdownHooks(app, {
+      lifecycle: options.lifecycle,
+      metrics: options.metrics ?? noopMetricsRecorder,
+      drainTimeoutMs: options.shutdownDrainTimeoutMs,
+    });
   }
 
   return app;
