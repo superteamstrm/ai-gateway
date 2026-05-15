@@ -1,0 +1,157 @@
+import { AuthError, ForbiddenError } from '@ai-gateway/shared';
+import RedisMock from 'ioredis-mock';
+import { type JWK, SignJWT, createLocalJWKSet, exportJWK, generateKeyPair } from 'jose';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { RedisClient } from '../cache/client.js';
+import type { Project } from '../db/schema/projects.js';
+import type { ProjectsRepo } from '../repositories/projects-repo.js';
+import { JwtService } from './jwt-service.js';
+
+interface Harness {
+  service: JwtService;
+  redis: RedisClient;
+  projectsRepo: ProjectsRepo;
+  signJwt: (payload: Record<string, unknown>) => Promise<string>;
+  fixedNowMs: number;
+}
+
+const TEST_AUD = 'test-aud';
+const TEST_PROJECT_ID = '550e8400-e29b-41d4-a716-446655440000';
+
+async function makeHarness(): Promise<Harness> {
+  const { publicKey, privateKey } = await generateKeyPair('RS256', { extractable: true });
+  const kid = 'test-key-1';
+  const jwk: JWK = {
+    ...((await exportJWK(publicKey)) as JWK),
+    kid,
+    alg: 'RS256',
+    use: 'sig',
+  };
+  const jwksKey = createLocalJWKSet({ keys: [jwk] });
+
+  const fixedNowMs = 1_700_000_000_000;
+
+  const redis = new RedisMock() as unknown as RedisClient;
+
+  const project: Project = {
+    id: TEST_PROJECT_ID,
+    name: 'test-project',
+    firebaseAud: TEST_AUD,
+    status: 'active',
+    falApiKey: null,
+    rateLimitRpm: null,
+    notes: null,
+    createdAt: new Date(fixedNowMs),
+    updatedAt: new Date(fixedNowMs),
+  };
+
+  const projectsRepo: ProjectsRepo = {
+    findActiveByFirebaseAud: vi.fn(async (aud) => (aud === TEST_AUD ? project : null)),
+  };
+
+  const service = new JwtService({
+    redis,
+    projectsRepo,
+    jwksKey,
+    nowMs: () => fixedNowMs,
+  });
+
+  const signJwt = (payload: Record<string, unknown>): Promise<string> =>
+    new SignJWT(payload).setProtectedHeader({ alg: 'RS256', kid }).sign(privateKey);
+
+  return { service, redis, projectsRepo, signJwt, fixedNowMs };
+}
+
+function defaultPayload(h: Harness): Record<string, unknown> {
+  const nowSec = Math.floor(h.fixedNowMs / 1000);
+  return {
+    iss: `https://securetoken.google.com/${TEST_AUD}`,
+    aud: TEST_AUD,
+    sub: 'firebase-user-123',
+    iat: nowSec - 60,
+    exp: nowSec + 3600,
+  };
+}
+
+describe('JwtService', () => {
+  let h: Harness;
+
+  beforeEach(async () => {
+    h = await makeHarness();
+    await h.redis.flushall();
+  });
+
+  afterEach(async () => {
+    await h.redis.quit();
+  });
+
+  it('verifies a valid JWT and returns AuthenticatedContext', async () => {
+    const token = await h.signJwt(defaultPayload(h));
+    const ctx = await h.service.verify(token);
+    expect(ctx.source).toBe('jwt');
+    expect(ctx.userId).toBe('firebase-user-123');
+    expect(ctx.project.id).toBe(TEST_PROJECT_ID);
+    expect(ctx.project.firebaseAud).toBe(TEST_AUD);
+    expect(ctx.project.status).toBe('active');
+    expect(ctx.apiKeyId).toBeUndefined();
+  });
+
+  it('rejects an expired JWT with AuthError', async () => {
+    const nowSec = Math.floor(h.fixedNowMs / 1000);
+    const token = await h.signJwt({ ...defaultPayload(h), exp: nowSec - 10 });
+    await expect(h.service.verify(token)).rejects.toThrow(AuthError);
+  });
+
+  it('rejects a JWT with wrong issuer', async () => {
+    const token = await h.signJwt({ ...defaultPayload(h), iss: 'https://attacker.example' });
+    await expect(h.service.verify(token)).rejects.toThrow(AuthError);
+  });
+
+  it('rejects a JWT with missing aud claim', async () => {
+    const { aud: _aud, ...rest } = defaultPayload(h);
+    const token = await h.signJwt(rest);
+    await expect(h.service.verify(token)).rejects.toThrow(AuthError);
+  });
+
+  it('rejects a JWT with missing sub claim', async () => {
+    const { sub: _sub, ...rest } = defaultPayload(h);
+    const token = await h.signJwt(rest);
+    await expect(h.service.verify(token)).rejects.toThrow(AuthError);
+  });
+
+  it('rejects with ForbiddenError when aud has no active project', async () => {
+    const token = await h.signJwt({
+      ...defaultPayload(h),
+      aud: 'unknown-aud',
+      iss: 'https://securetoken.google.com/unknown-aud',
+    });
+    await expect(h.service.verify(token)).rejects.toThrow(ForbiddenError);
+  });
+
+  it('rejects a JWT with a tampered signature', async () => {
+    const token = await h.signJwt(defaultPayload(h));
+    const tampered = `${token.slice(0, -8)}AAAAAAAA`;
+    await expect(h.service.verify(tampered)).rejects.toThrow(AuthError);
+  });
+
+  it('caches a successful verification and skips repo on the second call', async () => {
+    const token = await h.signJwt(defaultPayload(h));
+    await h.service.verify(token);
+    await h.service.verify(token);
+    const repoFn = h.projectsRepo.findActiveByFirebaseAud as ReturnType<typeof vi.fn>;
+    expect(repoFn).toHaveBeenCalledTimes(1);
+  });
+
+  it('persists the cache entry with TTL = exp - now (clipped to >=1s)', async () => {
+    const nowSec = Math.floor(h.fixedNowMs / 1000);
+    const token = await h.signJwt({ ...defaultPayload(h), exp: nowSec + 120 });
+    await h.service.verify(token);
+    const keys = await h.redis.keys('jwt:*');
+    expect(keys).toHaveLength(1);
+    const firstKey = keys[0];
+    if (!firstKey) throw new Error('expected cache key to exist');
+    const ttl = await h.redis.ttl(firstKey);
+    expect(ttl).toBeGreaterThan(0);
+    expect(ttl).toBeLessThanOrEqual(120);
+  });
+});

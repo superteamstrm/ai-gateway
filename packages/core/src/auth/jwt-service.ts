@@ -1,0 +1,125 @@
+import { createHash } from 'node:crypto';
+import { AuthError, ForbiddenError, toProjectId } from '@ai-gateway/shared';
+import { type JWTPayload, type JWTVerifyGetKey, createRemoteJWKSet, jwtVerify } from 'jose';
+import type { RedisClient } from '../cache/client.js';
+import type { Project } from '../db/schema/projects.js';
+import type { ProjectsRepo } from '../repositories/projects-repo.js';
+import type { AuthenticatedContext, ProjectSummary } from './types.js';
+
+const GOOGLE_JWKS_URL = new URL(
+  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com',
+);
+
+export interface JwtServiceOptions {
+  readonly redis: RedisClient;
+  readonly projectsRepo: ProjectsRepo;
+  /** Override for tests; defaults to Google's Firebase secure-token JWKS. */
+  readonly jwksKey?: JWTVerifyGetKey;
+  /** Override for tests so TTL math is deterministic. */
+  readonly nowMs?: () => number;
+}
+
+/**
+ * Verifies Firebase-issued JWTs and caches the resulting AuthenticatedContext
+ * in Redis. JWKS itself stays in jose's in-memory cache (see ARCHITECTURE §7.1).
+ */
+export class JwtService {
+  private readonly redis: RedisClient;
+  private readonly projectsRepo: ProjectsRepo;
+  private readonly jwksKey: JWTVerifyGetKey;
+  private readonly now: () => number;
+
+  constructor(options: JwtServiceOptions) {
+    this.redis = options.redis;
+    this.projectsRepo = options.projectsRepo;
+    this.jwksKey = options.jwksKey ?? createRemoteJWKSet(GOOGLE_JWKS_URL);
+    this.now = options.nowMs ?? (() => Date.now());
+  }
+
+  async verify(token: string): Promise<AuthenticatedContext> {
+    const cacheKey = `jwt:${this.hashToken(token)}`;
+    const cached = await this.redis.get(cacheKey);
+    if (cached) {
+      return JSON.parse(cached) as AuthenticatedContext;
+    }
+
+    const { context, expSec } = await this.verifyFresh(token);
+    const ttlSec = Math.max(1, expSec - Math.floor(this.now() / 1000));
+    await this.redis.set(cacheKey, JSON.stringify(context), 'EX', ttlSec);
+    return context;
+  }
+
+  private async verifyFresh(
+    token: string,
+  ): Promise<{ context: AuthenticatedContext; expSec: number }> {
+    let payload: JWTPayload;
+    try {
+      const result = await jwtVerify(token, this.jwksKey, {
+        algorithms: ['RS256'],
+        clockTolerance: 5,
+        currentDate: new Date(this.now()),
+      });
+      payload = result.payload;
+    } catch (err) {
+      throw new AuthError('Invalid JWT signature or claims', { cause: err });
+    }
+
+    const aud = this.requireStringAud(payload);
+    const sub = this.requireStringClaim(payload, 'sub');
+    const iss = this.requireStringClaim(payload, 'iss');
+    const exp = payload.exp;
+    if (typeof exp !== 'number') {
+      throw new AuthError('JWT missing exp claim');
+    }
+
+    const expectedIss = `https://securetoken.google.com/${aud}`;
+    if (iss !== expectedIss) {
+      throw new AuthError(`Unexpected JWT issuer: ${iss}`);
+    }
+
+    const project = await this.projectsRepo.findActiveByFirebaseAud(aud);
+    if (!project) {
+      throw new ForbiddenError(`No active project for Firebase aud=${aud}`);
+    }
+
+    return {
+      context: {
+        project: this.toProjectSummary(project),
+        source: 'jwt',
+        userId: sub,
+      },
+      expSec: exp,
+    };
+  }
+
+  private requireStringAud(payload: JWTPayload): string {
+    const aud = payload.aud;
+    if (typeof aud !== 'string' || aud.length === 0) {
+      throw new AuthError('JWT aud must be a non-empty string');
+    }
+    return aud;
+  }
+
+  private requireStringClaim(payload: JWTPayload, name: 'sub' | 'iss'): string {
+    const value = payload[name];
+    if (typeof value !== 'string' || value.length === 0) {
+      throw new AuthError(`JWT missing claim: ${name}`);
+    }
+    return value;
+  }
+
+  private toProjectSummary(project: Project): ProjectSummary {
+    return {
+      id: toProjectId(project.id),
+      name: project.name,
+      firebaseAud: project.firebaseAud,
+      status: project.status,
+      falApiKey: project.falApiKey,
+      rateLimitRpm: project.rateLimitRpm,
+    };
+  }
+
+  private hashToken(token: string): string {
+    return createHash('sha256').update(token).digest('hex');
+  }
+}
