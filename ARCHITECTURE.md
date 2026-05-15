@@ -403,6 +403,11 @@ Content-Type: application/json
 }
 ```
 
+**Внутренняя бухгалтерия**: на submit мы сохраняем в `requests` table:
+- `id` — наш UUID (показываем клиенту в `request_id`)
+- `external_id` — UUID от fal (его `request_id` в ответе)
+- `status_url` / `response_url` — URL'ы, которые fal вернул. Хранятся в `requests.metadata JSONB` (см. §5.1). **Никогда не реконструируем URL сами**: fal канонизирует app_id (`fal-ai/flux/dev` → `fal-ai/flux`), и наш реконструированный URL может вернуть 405. Подробности — `docs/fal-api-notes.md`.
+
 ### 6.3 Get status
 
 ```
@@ -679,11 +684,60 @@ queued (POST /submit) → in_progress → completed (terminal)
                                     → timeout (выставляется воркером)
 ```
 
+**Маппинг fal → наш status**:
+
+| fal status (наблюдаемые) | наш `requests.status` |
+|---|---|
+| `IN_QUEUE` | `queued` |
+| `IN_PROGRESS` | `in_progress` |
+| `COMPLETED` | `completed` |
+| `FAILED` | `failed` |
+| (нет ответа > 1ч) | `timeout` (воркер `poll-stale-jobs`) |
+
+Спецзначения `NOT_FOUND` (HTTP 404), `ALREADY_COMPLETED` (HTTP 400 cancel) — это ошибки уровня запроса, не статусы; маппятся в `NotFoundError` и в специфические возвраты `cancel`.
+
 ### 10.2 Polling клиентом
 
 Клиент опрашивает `/v1/queue/status/:request_id`. Рекомендованный backoff: 2s, 4s, 8s, 16s, далее каждые 30s.
 
-### 10.3 Воркер `poll-stale-jobs`
+### 10.3 Provider abstraction
+
+Сервисы не зависят от fal HTTP API напрямую. Они принимают `QueueProvider` через конструктор:
+
+```ts
+export interface QueueProvider {
+  submit(input: QueueSubmitInput): Promise<QueueSubmitResult>;
+  pollStatus(input: QueuePollStatusInput): Promise<QueueStatusResult>;
+  fetchResult(input: QueueFetchResultInput): Promise<QueueFetchResultOutput>;
+}
+```
+
+Stage 4 предоставляет `FalQueueProvider`. При добавлении Replicate (вне MVP) появится `ReplicateQueueProvider` с тем же интерфейсом — потребители не меняются.
+
+**Per-call API key**: метод принимает `apiKey` параметром, не хранит в конструкторе. Один провайдер обслуживает все проекты:
+
+```ts
+provider.submit({ apiKey: project.falApiKey ?? DEFAULT_FAL_API_KEY, model, input })
+```
+
+**Маппинг ошибок fal → AppError** (см. `shared/errors/app-error.ts`):
+
+| fal HTTP | shared/errors класс | statusCode (наш) | code |
+|---|---|---|---|
+| 401 / 403 | `ProviderAuthError` | 500 | `PROVIDER_AUTH_FAILED` |
+| 404 (`NOT_FOUND`) | `NotFoundError` | 404 | `NOT_FOUND` |
+| 422 (validation) | `ValidationError` | 400 | `VALIDATION` |
+| 5xx | `ProviderUnavailableError` | 502 | `PROVIDER_UNAVAILABLE` |
+| network / timeout | `TimeoutError` | 504 | `TIMEOUT` |
+| Zod schema mismatch | `ProviderError` | 502 | `PROVIDER_ERROR` |
+
+401/403 от fal — это **наша вина** (наш ключ плохой), отсюда `statusCode=500` у `ProviderAuthError`. Клиент видит 500, оператор видит `PROVIDER_AUTH_FAILED` в логах и идёт чинить ключ.
+
+**Retry policy** (CLAUDE.md §10.4): non-idempotent `submit` — без retry. Idempotent `pollStatus` / `fetchResult` — full jitter exp backoff, 3 attempts, base 250ms, max 5000ms, retry только на 5xx + ECONNREFUSED/ETIMEDOUT/ECONNRESET. Внешний `AbortSignal` (из request scope или shutdown) обрывает retry loop.
+
+**URL trust boundary**: `pollStatus.statusUrl` и `fetchResult.responseUrl` валидируются через `new URL(...).origin === new URL(baseUrl).origin` перед использованием. Защита от spoofed URL (см. `docs/fal-api-notes.md`).
+
+### 10.4 Воркер `poll-stale-jobs`
 
 Раз в 5 минут:
 - Выбирает requests со `status IN ('queued', 'in_progress')`, `created_at < now() - 10min`, `last_polled_at IS NULL OR < now() - 5min`.
@@ -871,9 +925,15 @@ GitHub Actions:
 - [ ] `installShutdownHandlers` (SIGTERM/SIGINT в `index.ts`, 15s overall timeout через `setTimeout.unref()`, exit injected для тестов).
 
 ### Этап 4: Provider abstraction + fal.ai
-- [ ] Interface `Provider`.
-- [ ] FalProvider (queue submit/status/result через HTTP).
-- [ ] Тесты с моком HTTP.
+- [ ] `QueueProvider` interface в `packages/core/src/providers/types.ts`.
+- [ ] `ProviderAuthError` (500/PROVIDER_AUTH_FAILED) и `ProviderUnavailableError` (502/PROVIDER_UNAVAILABLE) в `shared/errors/`.
+- [ ] `FalQueueProvider` scaffolding: ctor с валидацией `baseUrl` через `new URL`, helpers `assertSameOrigin` / `computeBackoffMs` / `retryFetch` в `providers/fal/helpers.ts`.
+- [ ] `FalQueueProvider.submit`: POST без retry, Zod-валидация ответа fal, маппинг ошибок.
+- [ ] `FalQueueProvider.pollStatus`: GET с retry, full jitter exp backoff, AbortSignal, маппинг status enum.
+- [ ] `FalQueueProvider.fetchResult`: GET с retry, raw output pass-through.
+- [ ] Live smoke test (gated `FAL_LIVE_TEST=1`): empty-body submit → polling loop → terminal → fetchResult expects 422 (per `docs/fal-api-notes.md`).
+- [ ] **Без** `StorageProvider` (Этап 6).
+- [ ] **Без** retries для `submit` (non-idempotent, §10.3).
 
 ### Этап 5: Queue endpoints
 - [ ] `/v1/queue/submit`, `/status`, `/result`.

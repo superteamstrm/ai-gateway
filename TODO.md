@@ -140,6 +140,22 @@ should bring it back into scope.
 - **Open question**: rotation strategy if `FAL_KEY_ENCRYPTION_KEY`
   itself needs to be rotated. Defer until override exists.
 
+## `assertSameOrigin` / `retryFetch` / `computeBackoffMs` живут в провайдер-локальном helpers.ts
+
+- **Now**: Stage 4 кладёт эти три helper-функции в
+  `packages/core/src/providers/fal/helpers.ts` — рядом с единственным
+  consumer'ом (`FalQueueProvider`). URL-origin guard и full-jitter
+  backoff — generic HTTP-утилиты, но пока что нужны только тут.
+- **Trigger**: появление второго consumer'а. Вероятнее всего Stage 6
+  (`FalStorageProvider` для image upload, или Replicate provider в
+  ближайший пост-MVP).
+- **Plan**: переехать в `packages/core/src/http/` (новый барель с
+  `retryFetch`, `assertSameOrigin`, `computeBackoffMs`). Импорты
+  обновить, тесты следуют за исходником. Pure rename — нулевой риск
+  регрессий.
+- **Текущий impact**: нулевой. Дополнительный consumer запустит
+  миграцию в момент его создания.
+
 ## StatsBuffer.emit теряет события при недоступности Redis
 
 - **Now**: на любую ошибку Redis (`redis_timeout`, `redis_error`,
