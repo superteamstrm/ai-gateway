@@ -1,5 +1,5 @@
 import { ProviderError } from '@ai-gateway/shared';
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import type { DbClient } from '../db/client.js';
 import type * as schema from '../db/schema/index.js';
 import { type NewRequestRow, type RequestRow, requests } from '../db/schema/requests.js';
@@ -38,9 +38,25 @@ export interface RequestsRepo {
 
   /**
    * Updates status + last_polled_at (+ completed_at if terminal) in one
-   * statement. Idempotent under concurrent observers — last writer
-   * wins, but the metric-emit-lock below guarantees exactly-once side
-   * effects on transition.
+   * statement.
+   *
+   * Terminal-status protection: the UPDATE only fires when the current
+   * row status is still in-flight (`'queued' | 'in_progress'`). A row
+   * that has already reached a terminal status is immutable from this
+   * call — without this guard, two observers polling fal concurrently
+   * (route + Stage 8 sweeper) could each see a different terminal
+   * outcome and the last writer would clobber the first, losing the
+   * billing signal and corrupting the historical record.
+   *
+   * The metric-emit-lock (acquireMetricEmitLock) is the OTHER half of
+   * this contract: status protection prevents data corruption,
+   * emit-lock prevents double-counted metrics. They're independent
+   * primitives — terminal protection works at the row state level,
+   * emit-lock works at the side-effect level.
+   *
+   * Callers that need to know whether the UPDATE actually fired
+   * (e.g. for stale-observer logging) should add a follow-up
+   * `findById` or use a future Promise<boolean> variant.
    */
   updateStatusAndPolled(input: UpdateStatusInput): Promise<void>;
 
@@ -93,7 +109,16 @@ export function createRequestsRepo(client: RequestsRepoDbClient): RequestsRepo {
       if (input.completedAt !== undefined) {
         patch.completedAt = input.completedAt;
       }
-      await client.db.update(requests).set(patch).where(eq(requests.id, input.id));
+      // Terminal-status protection — the WHERE clause filters out rows
+      // already in a terminal state, so concurrent observers can't
+      // clobber each other's outcome (see JSDoc above). A row that's
+      // already 'completed' / 'failed' / 'timeout' silently no-ops
+      // here. Stage 8 sweeper relies on this to be safe to call on
+      // any row regardless of current state.
+      await client.db
+        .update(requests)
+        .set(patch)
+        .where(and(eq(requests.id, input.id), inArray(requests.status, ['queued', 'in_progress'])));
     },
 
     async acquireMetricEmitLock(id) {

@@ -154,6 +154,69 @@ describe.skipIf(!POSTGRES_TEST_URL)('RequestsRepo (integration)', () => {
       expect(row?.completedAt?.toISOString()).toBe(completedAt.toISOString());
     });
 
+    it('does not overwrite terminal status (race protection: completed → timeout attempt)', async () => {
+      // Race scenario in production: the /v1/queue/status route and
+      // the Stage 8 sweeper both poll fal at the same time. Route
+      // sees COMPLETED with a real result, writes status='completed'.
+      // Sweeper has a stale view (took longer to dispatch its fal
+      // call) and times out the request locally → tries to write
+      // status='timeout'. Without the WHERE clause filter on the
+      // current status, the second writer would clobber the first
+      // and we'd lose the actual completion record.
+      const inserted = await repo.insert({ projectId: projectA, ...validBase() });
+
+      // Observer A finishes first with 'completed'.
+      const completedAt = new Date('2026-05-15T12:00:05Z');
+      await repo.updateStatusAndPolled({
+        id: inserted.id,
+        status: 'completed',
+        lastPolledAt: completedAt,
+        completedAt,
+      });
+
+      // Observer B arrives late with a stale view, tries to time it out.
+      await repo.updateStatusAndPolled({
+        id: inserted.id,
+        status: 'timeout',
+        lastPolledAt: new Date('2026-05-15T12:01:00Z'),
+        completedAt: new Date('2026-05-15T12:01:00Z'),
+      });
+
+      // Observer A's record is preserved verbatim.
+      const row = await repo.findById(inserted.id, projectA);
+      expect(row?.status).toBe('completed');
+      expect(row?.completedAt?.toISOString()).toBe(completedAt.toISOString());
+      expect(row?.lastPolledAt?.toISOString()).toBe(completedAt.toISOString());
+    });
+
+    it('does not overwrite completed with failed (terminal-to-terminal also no-op)', async () => {
+      // Same row-immutability guarantee applies between any two
+      // terminal statuses. A buggy retry that re-classifies a
+      // completed request as failed must not be able to corrupt
+      // the source of truth.
+      const inserted = await repo.insert({ projectId: projectA, ...validBase() });
+
+      const completedAt = new Date('2026-05-15T12:00:05Z');
+      await repo.updateStatusAndPolled({
+        id: inserted.id,
+        status: 'completed',
+        lastPolledAt: completedAt,
+        completedAt,
+      });
+
+      // Adversary attempts terminal-to-terminal overwrite.
+      await repo.updateStatusAndPolled({
+        id: inserted.id,
+        status: 'failed',
+        lastPolledAt: new Date('2026-05-15T12:02:00Z'),
+        completedAt: new Date('2026-05-15T12:02:00Z'),
+      });
+
+      const row = await repo.findById(inserted.id, projectA);
+      expect(row?.status).toBe('completed');
+      expect(row?.completedAt?.toISOString()).toBe(completedAt.toISOString());
+    });
+
     it('omitting completedAt leaves an already-set completed_at intact', async () => {
       // Regression guard: an in-flight update after terminal should never
       // clobber completed_at. Drizzle's set({...}) writes only supplied
