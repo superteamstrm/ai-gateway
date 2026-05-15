@@ -109,6 +109,37 @@ export class ProviderUnavailableError extends AppError {
 }
 
 /**
+ * Client asked for a result that doesn't exist yet. Maps to HTTP 425
+ * (Too Early) — the spec's exact match for "the request is valid,
+ * resource is known, but the operation can't be satisfied at this
+ * point in the lifecycle, please retry."
+ *
+ * Fires from `GET /v1/queue/result/:request_id` when the underlying
+ * request is in `'queued'` or `'in_progress'` — caller polled too
+ * fast. ARCHITECTURE.md §6.4. The route returns 425, and a
+ * thoughtful client implements the backoff schedule documented in
+ * §10.2 (2s → 4s → 8s → 16s → 30s).
+ *
+ * ### Operator runbook
+ * 1. Single client hitting 425 in a loop is a client bug — they're
+ *    not respecting backoff. Look at `auth_source` + the request_id
+ *    pattern (same id polled N times within 1s) → identify the
+ *    caller, contact them.
+ * 2. Fleet-wide spike of 425 suggests fal latency has regressed:
+ *    requests legitimately aren't done yet by the time the
+ *    recommended backoff says "check". Cross-reference with
+ *    `gateway_request_duration_seconds` p95 by model. Tell clients
+ *    to stretch the upper bound of their backoff schedule.
+ * 3. Never alert on this — 425 is a normal response under correct
+ *    client behavior. Only watch the ratio to total `/result`
+ *    requests for sanity.
+ */
+export class TooEarlyError extends AppError {
+  readonly statusCode = 425;
+  readonly code = 'TOO_EARLY';
+}
+
+/**
  * Wall-time budget exceeded. Today fires only for upstream HTTP calls
  * (`AbortSignal.timeout` on fetch to provider). Stage 6+ may extend to
  * other timeout scenarios — see TODO.md #12 for the namespace plan.

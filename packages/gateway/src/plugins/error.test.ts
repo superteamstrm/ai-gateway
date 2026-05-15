@@ -8,6 +8,7 @@ import {
   ProviderUnavailableError,
   RateLimitError,
   TimeoutError,
+  TooEarlyError,
   ValidationError,
 } from '@ai-gateway/shared';
 import Fastify from 'fastify';
@@ -47,6 +48,7 @@ const appErrorCases = [
   { Ctor: ForbiddenError, status: 403, code: 'FORBIDDEN' },
   { Ctor: ValidationError, status: 400, code: 'VALIDATION' },
   { Ctor: NotFoundError, status: 404, code: 'NOT_FOUND' },
+  { Ctor: TooEarlyError, status: 425, code: 'TOO_EARLY' },
   { Ctor: RateLimitError, status: 429, code: 'RATE_LIMIT' },
   { Ctor: ProviderError, status: 502, code: 'PROVIDER_ERROR' },
   { Ctor: TimeoutError, status: 504, code: 'TIMEOUT' },
@@ -321,6 +323,7 @@ describe('errorHandlerPlugin — response body info-leak regression guard', () =
       ForbiddenError,
       ValidationError,
       NotFoundError,
+      TooEarlyError,
       RateLimitError,
       ProviderError,
       ProviderAuthError,

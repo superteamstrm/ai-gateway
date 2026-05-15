@@ -9,6 +9,7 @@ import {
   ProviderUnavailableError,
   RateLimitError,
   TimeoutError,
+  TooEarlyError,
   ValidationError,
 } from './app-error.js';
 
@@ -17,6 +18,7 @@ const concreteCases = [
   { Ctor: ForbiddenError, statusCode: 403, code: 'FORBIDDEN' },
   { Ctor: ValidationError, statusCode: 400, code: 'VALIDATION' },
   { Ctor: NotFoundError, statusCode: 404, code: 'NOT_FOUND' },
+  { Ctor: TooEarlyError, statusCode: 425, code: 'TOO_EARLY' },
   { Ctor: RateLimitError, statusCode: 429, code: 'RATE_LIMIT' },
   { Ctor: ProviderError, statusCode: 502, code: 'PROVIDER_ERROR' },
   { Ctor: ProviderAuthError, statusCode: 500, code: 'PROVIDER_AUTH_FAILED' },
