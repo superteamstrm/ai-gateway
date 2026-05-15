@@ -169,12 +169,21 @@ class TimeoutError extends AppError { statusCode = 504; code = 'TIMEOUT'; }
 
 ### 7.1 Слои
 
-| Слой | Тип | Моки |
+| Слой | Тип | Моки / окружение |
 |---|---|---|
 | `services/` | unit | репозитории, провайдеры |
 | `routes/` | integration | поднимаем Fastify, мокаем провайдеров |
-| `repositories/` | integration | testcontainers с реальной БД |
+| `repositories/` | integration | реальные Postgres и ClickHouse из локального `docker-compose`, отдельные тестовые БД (`gateway_test`) |
 | `providers/` | unit | мокаем `fetch` |
+
+#### Тестовые БД
+
+- Postgres и ClickHouse поднимаются один раз через `docker-compose.yml` для разработки. Те же контейнеры используются и для тестов — никаких отдельных контейнеров, никакого `testcontainers` (на MVP).
+- Тесты подключаются к **отдельным базам**: `gateway_test` в Postgres, `gateway_test` в ClickHouse. Не к dev-базам.
+- Init-скрипты контейнеров создают обе БД (`gateway` и `gateway_test`) при первом старте.
+- Connection-strings приходят через env: `POSTGRES_TEST_URL`, `CLICKHOUSE_TEST_URL`.
+- Изоляция между тестами — `TRUNCATE TABLE ... CASCADE` (Postgres) и `TRUNCATE TABLE` (ClickHouse) в `beforeEach`. Никаких "общих фикстур", "случайных префиксов" или транзакций с rollback.
+- Репозитории принимают connection-string параметром в конструкторе. Если в будущем понадобится `testcontainers` — миграция тривиальна.
 
 ### 7.2 TDD для критичных модулей
 

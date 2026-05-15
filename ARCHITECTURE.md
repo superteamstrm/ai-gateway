@@ -762,10 +762,14 @@ GitHub Actions:
 - [ ] Sentry проект.
 
 ### Этап 1: Скаффолдинг
-- [ ] pnpm workspaces, TS, Biome, Vitest.
-- [ ] Пакеты shared, gateway, worker.
-- [ ] Fastify-сервер с `/health`.
-- [ ] Dockerfile.
+- [ ] pnpm workspaces, TS strict, Biome, Vitest.
+- [ ] Пакеты `shared`, `core`, `gateway`, `worker` (последние два — заготовки на этапах 2+).
+- [ ] `docker-compose.yml` для разработки: Postgres, Redis, ClickHouse.
+- [ ] Init-скрипты контейнеров создают обе БД при первом старте: `gateway` (dev) и `gateway_test` (тесты), для Postgres и для ClickHouse.
+- [ ] `.env.example` с `POSTGRES_URL`, `POSTGRES_TEST_URL`, `CLICKHOUSE_URL`, `CLICKHOUSE_TEST_URL`, `REDIS_URL`, `FAL_API_KEY`.
+- [ ] Корневые скрипты: `pnpm migrate` (на dev-БД) и `pnpm migrate:test` (на test-БД).
+- [ ] Fastify-сервер с `/health` и `/health/ready`.
+- [ ] Dockerfile (multi-stage) для `gateway` и `worker`.
 
 ### Этап 2: Auth (JWT + API-key)
 - [ ] Миграции `projects`, `api_keys`.
