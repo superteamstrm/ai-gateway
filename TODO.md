@@ -239,6 +239,39 @@ should bring it back into scope.
 - **Текущий impact**: пилотный клиент (Cleaner Pro) ожидается
   с разумным polling — пока не делаем.
 
+## `requests.status` / `requests.auth_source` — text enum, не pgEnum
+
+- **Now**: Stage 5 S3 определил `status` и `auth_source` через
+  Drizzle `text({ enum: [...] })`. Drizzle генерирует это как
+  `TEXT NOT NULL` без `CHECK` constraint'а — enum существует
+  ТОЛЬКО на TypeScript-стороне, что-то вроде "комментария для
+  компилятора". Любой SQL-путь в обход Drizzle (manual
+  `INSERT`, raw `UPDATE`, legacy job, миграция с copy-paste
+  ошибкой) запишет произвольный текст в колонку, и БД примет.
+  ApiKeyService / projects.status имеют ту же проблему — это
+  системная привычка, не баг конкретно requests.
+- **Trigger**: один из:
+  - появление второго provider'а с другим набором status'ов
+    (например Replicate использует `starting / processing /
+    succeeded / failed`); смешивание лексикона на одной колонке.
+  - первый integrity audit, который найдёт orphan-value в проде
+    (наблюдательно через `SELECT DISTINCT status FROM requests`).
+  - решение пойти в federated multi-region setup, где
+    schema-drift между нодами становится реальной угрозой.
+- **Plan**: миграция, которая:
+  1. `CREATE TYPE request_status AS ENUM (...)` + `CREATE TYPE
+     auth_source AS ENUM ('jwt', 'api_key')`.
+  2. `ALTER TABLE requests ALTER COLUMN status TYPE request_status
+     USING status::request_status` (двух-фазная: сначала backfill
+     bad rows если есть, потом ALTER).
+  3. То же для `auth_source`, `projects.status`.
+  4. Drizzle-сторона: `pgEnum('request_status', [...])` вместо
+     inline `text({ enum: [...] })`. Тип-выводы остаются те же,
+     но БД теперь enforce'ит.
+- **Текущий impact**: нулевой при дисциплине "всё через Drizzle".
+  Риск — единственная raw-SQL миграция, написанная руками, может
+  тихо протащить мусорное значение и заразить отчёты / биллинг.
+
 ## StatsBuffer.emit теряет события при недоступности Redis
 
 - **Now**: на любую ошибку Redis (`redis_timeout`, `redis_error`,
