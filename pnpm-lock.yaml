@@ -49,6 +49,19 @@ importers:
         specifier: ^3.23.8
         version: 3.25.76
 
+  packages/worker:
+    dependencies:
+      '@ai-gateway/core':
+        specifier: workspace:*
+        version: link:../core
+      '@ai-gateway/shared':
+        specifier: workspace:*
+        version: link:../shared
+    devDependencies:
+      tsx:
+        specifier: ^4.19.2
+        version: 4.22.0
+
 packages:
 
   '@ampproject/remapping@2.3.0':
