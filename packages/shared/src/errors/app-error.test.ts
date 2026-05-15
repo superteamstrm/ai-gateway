@@ -4,7 +4,9 @@ import {
   AuthError,
   ForbiddenError,
   NotFoundError,
+  ProviderAuthError,
   ProviderError,
+  ProviderUnavailableError,
   RateLimitError,
   TimeoutError,
   ValidationError,
@@ -17,6 +19,8 @@ const concreteCases = [
   { Ctor: NotFoundError, statusCode: 404, code: 'NOT_FOUND' },
   { Ctor: RateLimitError, statusCode: 429, code: 'RATE_LIMIT' },
   { Ctor: ProviderError, statusCode: 502, code: 'PROVIDER_ERROR' },
+  { Ctor: ProviderAuthError, statusCode: 500, code: 'PROVIDER_AUTH_FAILED' },
+  { Ctor: ProviderUnavailableError, statusCode: 502, code: 'PROVIDER_UNAVAILABLE' },
   { Ctor: TimeoutError, statusCode: 504, code: 'TIMEOUT' },
 ] as const;
 
@@ -66,5 +70,57 @@ describe('AppError hierarchy', () => {
         expect(err.code).toBe('AUTH_FAILED');
       }
     }
+  });
+
+  describe('ProviderAuthError + ProviderUnavailableError', () => {
+    it('ProviderAuthError is instanceof both ProviderAuthError and AppError', () => {
+      const err = new ProviderAuthError('fal key rejected');
+      expect(err).toBeInstanceOf(ProviderAuthError);
+      expect(err).toBeInstanceOf(AppError);
+      expect(err).toBeInstanceOf(Error);
+    });
+
+    it('ProviderUnavailableError is instanceof both ProviderUnavailableError and AppError', () => {
+      const err = new ProviderUnavailableError('fal returned 503');
+      expect(err).toBeInstanceOf(ProviderUnavailableError);
+      expect(err).toBeInstanceOf(AppError);
+      expect(err).toBeInstanceOf(Error);
+    });
+
+    it('ProviderAuthError is NOT an instance of ProviderError (sibling, not subclass)', () => {
+      const err = new ProviderAuthError('boundary check');
+      expect(err).not.toBeInstanceOf(ProviderError);
+      expect(err).not.toBeInstanceOf(ProviderUnavailableError);
+    });
+
+    it('ProviderUnavailableError is NOT an instance of ProviderError', () => {
+      const err = new ProviderUnavailableError('boundary check');
+      expect(err).not.toBeInstanceOf(ProviderError);
+      expect(err).not.toBeInstanceOf(ProviderAuthError);
+    });
+
+    it('ProviderAuthError preserves cause through the constructor', () => {
+      const upstream = new Error('401 from fal');
+      const wrapped = new ProviderAuthError('our fal key is bad', { cause: upstream });
+      expect(wrapped.cause).toBe(upstream);
+    });
+
+    it('ProviderUnavailableError preserves cause through the constructor', () => {
+      const upstream = new Error('503 from fal — gateway timeout upstream');
+      const wrapped = new ProviderUnavailableError('fal unavailable', { cause: upstream });
+      expect(wrapped.cause).toBe(upstream);
+    });
+
+    it("ProviderAuthError surfaces as 500 (our fault, not the client's)", () => {
+      const err = new ProviderAuthError('config check');
+      expect(err.statusCode).toBe(500);
+      expect(err.code).toBe('PROVIDER_AUTH_FAILED');
+    });
+
+    it('ProviderUnavailableError surfaces as 502 (provider down, transparent proxy)', () => {
+      const err = new ProviderUnavailableError('config check');
+      expect(err.statusCode).toBe(502);
+      expect(err.code).toBe('PROVIDER_UNAVAILABLE');
+    });
   });
 });

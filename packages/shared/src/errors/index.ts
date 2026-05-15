@@ -6,5 +6,7 @@ export {
   NotFoundError,
   RateLimitError,
   ProviderError,
+  ProviderAuthError,
+  ProviderUnavailableError,
   TimeoutError,
 } from './app-error.js';
