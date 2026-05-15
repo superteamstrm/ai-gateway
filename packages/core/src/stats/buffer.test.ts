@@ -168,7 +168,7 @@ describe('StatsBuffer', () => {
       expect(deadRedis.lpush).not.toHaveBeenCalled();
     });
 
-    it('lpush rejects after successful llen: emits redis_error', async () => {
+    it('lpush rejects after successful llen: emits redis_error and ran llen BEFORE lpush', async () => {
       const partialFailure = {
         llen: vi.fn(async () => 0),
         lpush: vi.fn(async () => {
@@ -181,6 +181,15 @@ describe('StatsBuffer', () => {
       expect(metrics.inc).toHaveBeenCalledWith('stats_emit_failed_total', {
         reason: 'redis_error',
       });
+
+      // Verify the read-then-write order via vi's global invocationCallOrder
+      // (a monotonic counter shared across all mocks). llen must execute
+      // before lpush so the overflow check actually gates the write.
+      const llenOrder = partialFailure.llen.mock.invocationCallOrder[0];
+      const lpushOrder = partialFailure.lpush.mock.invocationCallOrder[0];
+      expect(llenOrder).toBeDefined();
+      expect(lpushOrder).toBeDefined();
+      expect(llenOrder as number).toBeLessThan(lpushOrder as number);
     });
   });
 
@@ -196,24 +205,41 @@ describe('StatsBuffer', () => {
       await expect(buffer.emit(makeEvent())).resolves.toBeUndefined();
     });
 
-    it('rejects maxLength <= 0 at construction (ValidationError)', () => {
-      expect(
-        () =>
-          new StatsBuffer({
-            redis: {} as RedisClient,
-            metrics: { inc: vi.fn() },
-            maxLength: 0,
-          }),
-      ).toThrow(ValidationError);
-    });
+    it.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 1.5])(
+      'rejects maxLength=%s (ValidationError)',
+      (bad) => {
+        expect(
+          () =>
+            new StatsBuffer({
+              redis: {} as RedisClient,
+              metrics: { inc: vi.fn() },
+              maxLength: bad,
+            }),
+        ).toThrow(ValidationError);
+      },
+    );
 
-    it('rejects timeoutMs <= 0 at construction (ValidationError)', () => {
+    it.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 1.5])(
+      'rejects timeoutMs=%s (ValidationError)',
+      (bad) => {
+        expect(
+          () =>
+            new StatsBuffer({
+              redis: {} as RedisClient,
+              metrics: { inc: vi.fn() },
+              timeoutMs: bad,
+            }),
+        ).toThrow(ValidationError);
+      },
+    );
+
+    it('rejects key="" (empty string) at construction (ValidationError)', () => {
       expect(
         () =>
           new StatsBuffer({
             redis: {} as RedisClient,
             metrics: { inc: vi.fn() },
-            timeoutMs: 0,
+            key: '',
           }),
       ).toThrow(ValidationError);
     });

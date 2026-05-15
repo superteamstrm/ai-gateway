@@ -57,11 +57,24 @@ export class StatsBuffer {
   private readonly timeoutMs: number;
 
   constructor(options: StatsBufferOptions) {
-    if (options.maxLength !== undefined && options.maxLength <= 0) {
-      throw new ValidationError('StatsBuffer: maxLength must be > 0');
+    if (
+      options.maxLength !== undefined &&
+      (!Number.isSafeInteger(options.maxLength) || options.maxLength < 1)
+    ) {
+      throw new ValidationError(
+        `StatsBuffer: maxLength must be a positive integer, got ${String(options.maxLength)}`,
+      );
     }
-    if (options.timeoutMs !== undefined && options.timeoutMs <= 0) {
-      throw new ValidationError('StatsBuffer: timeoutMs must be > 0');
+    if (
+      options.timeoutMs !== undefined &&
+      (!Number.isSafeInteger(options.timeoutMs) || options.timeoutMs < 1)
+    ) {
+      throw new ValidationError(
+        `StatsBuffer: timeoutMs must be a positive integer, got ${String(options.timeoutMs)}`,
+      );
+    }
+    if (options.key !== undefined && options.key.length === 0) {
+      throw new ValidationError('StatsBuffer: key must be a non-empty string');
     }
     this.redis = options.redis;
     this.metrics = options.metrics;
