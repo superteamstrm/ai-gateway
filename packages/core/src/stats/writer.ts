@@ -1,10 +1,12 @@
 import { ValidationError } from '@ai-gateway/shared';
 import type { ClickHouseClient } from '@clickhouse/client';
-import { type LpopBatcher, createLpopBatcher } from '../cache/lpop-batcher.js';
 import type { RedisClient } from '../cache/client.js';
+import { type LpopBatcher, createLpopBatcher } from '../cache/lpop-batcher.js';
 import type { Logger } from '../observability/logger.js';
 import type { MetricsRecorder } from '../observability/metrics/recorder.js';
-import type { RequestEvent } from './types.js';
+import { type RequestEvent, RequestEventSchema } from './types.js';
+
+const SAMPLE_LOG_LENGTH = 200;
 
 const DEFAULT_KEY = 'stats:buffer';
 const DEFAULT_BATCH_SIZE = 500;
@@ -42,12 +44,12 @@ interface ClickHouseRequestEventRow {
  * Translates the camelCase `RequestEvent` into the snake_case shape that
  * ClickHouse expects via JSONEachRow.
  *
- * The trailing `satisfies ClickHouseRequestEventRow` is load-bearing: if a
- * future change adds a field to `RequestEvent` without updating the mapper,
- * TypeScript will not catch it directly — but the `satisfies` check ensures
- * the row shape stays valid against the CH schema. To catch the omission
- * proactively, we destructure every `RequestEvent` field by name; an
- * unhandled field surfaces via `noUnusedLocals` / the linter.
+ * Exhaustiveness: every `RequestEvent` field is destructured explicitly,
+ * and any remaining fields land in `...rest`. The next line asserts
+ * `rest: Record<string, never>`, which fails to typecheck if a future
+ * change adds a field to `RequestEvent` without updating this mapper.
+ * Combined with the trailing `satisfies ClickHouseRequestEventRow`, the
+ * mapper is locked at both ends — neither schema can drift silently.
  */
 function toClickHouseRow(event: RequestEvent): ClickHouseRequestEventRow {
   const {
@@ -71,7 +73,11 @@ function toClickHouseRow(event: RequestEvent): ClickHouseRequestEventRow {
     falRequestId,
     errorCode,
     errorMessage,
+    ...rest
   } = event;
+  // Exhaustiveness check — see JSDoc above.
+  const _exhaustive: Record<string, never> = rest;
+  void _exhaustive;
 
   return {
     ts: toClickHouseTimestamp(ts),
@@ -196,15 +202,9 @@ export class ClickHouseStatsWriter {
 
     const parsed: Array<{ raw: string; event: RequestEvent }> = [];
     for (const item of raw) {
-      try {
-        const event = JSON.parse(item) as RequestEvent;
+      const event = this.parseEvent(item);
+      if (event !== null) {
         parsed.push({ raw: item, event });
-      } catch (err) {
-        this.metrics.inc('worker_stats_parse_failed_total');
-        this.logger.warn(
-          { source: 'stats_writer', err },
-          'Dropping malformed event from stats:buffer (JSON parse failed)',
-        );
       }
     }
 
@@ -220,18 +220,57 @@ export class ClickHouseStatsWriter {
         values: rows,
         format: 'JSONEachRow',
       });
-      this.metrics.inc('worker_stats_written_total');
+      this.metrics.inc('worker_stats_written_total', undefined, parsed.length);
       return { written: parsed.length, reEnqueued: 0, lost: 0 };
     } catch (chError) {
       return this.handleInsertFailure(parsed, chError);
     }
   }
 
+  /**
+   * Parses one raw buffer item into a validated `RequestEvent`, or returns
+   * `null` if JSON.parse fails or Zod schema rejects. Both failure modes
+   * increment `worker_stats_parse_failed_total` (one inc per dropped event)
+   * and emit a warn log with a 200-char sample of the offending payload
+   * for forensics. Items are unrecoverable garbage — never re-pushed.
+   */
+  private parseEvent(item: string): RequestEvent | null {
+    let json: unknown;
+    try {
+      json = JSON.parse(item);
+    } catch (err) {
+      this.metrics.inc('worker_stats_parse_failed_total');
+      this.logger.warn(
+        {
+          source: 'stats_writer',
+          err,
+          sample: item.slice(0, SAMPLE_LOG_LENGTH),
+        },
+        'Dropping malformed event from stats:buffer (JSON parse failed)',
+      );
+      return null;
+    }
+    const result = RequestEventSchema.safeParse(json);
+    if (!result.success) {
+      this.metrics.inc('worker_stats_parse_failed_total');
+      this.logger.warn(
+        {
+          source: 'stats_writer',
+          err: result.error,
+          sample: item.slice(0, SAMPLE_LOG_LENGTH),
+        },
+        'Dropping malformed event from stats:buffer (schema validation failed)',
+      );
+      return null;
+    }
+    return result.data;
+  }
+
   private async handleInsertFailure(
     parsed: Array<{ raw: string; event: RequestEvent }>,
     chError: unknown,
   ): Promise<DrainResult> {
-    this.metrics.inc('worker_stats_repush_total');
+    this.metrics.inc('worker_stats_repush_total', undefined, parsed.length);
     this.logger.warn(
       {
         source: 'stats_writer',
@@ -246,7 +285,7 @@ export class ClickHouseStatsWriter {
       await this.redis.lpush(this.key, ...parsed.map((p) => p.raw));
       return { written: 0, reEnqueued: parsed.length, lost: 0 };
     } catch (redisError) {
-      this.metrics.inc('worker_stats_data_loss_total');
+      this.metrics.inc('worker_stats_data_loss_total', undefined, parsed.length);
       this.logger.error(
         {
           event: 'data_loss',

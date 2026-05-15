@@ -10,8 +10,8 @@ import {
 } from '../clickhouse/index.js';
 import type { Logger } from '../observability/logger.js';
 import type { MetricsRecorder } from '../observability/metrics/recorder.js';
-import { ClickHouseStatsWriter } from './writer.js';
 import type { RequestEvent } from './types.js';
+import { ClickHouseStatsWriter } from './writer.js';
 
 const CLICKHOUSE_TEST_URL = process.env.CLICKHOUSE_TEST_URL;
 
@@ -116,13 +116,10 @@ describe('ClickHouseStatsWriter (integration with real CH)', () => {
   });
 
   it.skipIf(!CLICKHOUSE_TEST_URL)(
-    'drainOnce: 5 events end-to-end → 5 rows in CH, exactly one written metric',
+    'drainOnce: 5 events end-to-end → 5 rows in CH, exactly one written metric inc by 5',
     async () => {
       for (let i = 0; i < 5; i++) {
-        await redis.lpush(
-          'stats:buffer',
-          JSON.stringify(makeEvent({ falRequestId: `req-${i}` })),
-        );
+        await redis.lpush('stats:buffer', JSON.stringify(makeEvent({ falRequestId: `req-${i}` })));
       }
       const result = await writer.drainOnce();
       expect(result).toEqual({ written: 5, reEnqueued: 0, lost: 0 });
@@ -130,9 +127,10 @@ describe('ClickHouseStatsWriter (integration with real CH)', () => {
       const rowsInCh = await countEventsInCh();
       expect(rowsInCh).toBe(5);
 
-      // Exactly one metric call (write counter), no failure metrics.
+      // Exactly one metric call: counter inc'd by parsed.length, not 1.
+      // Rate(worker_stats_written_total) shows event throughput, not drains.
       expect(metrics.inc).toHaveBeenCalledTimes(1);
-      expect(metrics.inc).toHaveBeenCalledWith('worker_stats_written_total');
+      expect(metrics.inc).toHaveBeenCalledWith('worker_stats_written_total', undefined, 5);
     },
   );
 
@@ -159,17 +157,58 @@ describe('ClickHouseStatsWriter (integration with real CH)', () => {
   );
 
   it.skipIf(!CLICKHOUSE_TEST_URL)(
-    'drainOnce drops malformed JSON with worker_stats_parse_failed_total and continues with valid items',
+    'drainOnce drops malformed JSON: parse_failed metric, warn log with sample, valid items still inserted',
     async () => {
-      await redis.lpush('stats:buffer', 'not-valid-json');
+      await redis.lpush('stats:buffer', 'not-valid-json-{');
       await redis.lpush('stats:buffer', JSON.stringify(makeEvent({ falRequestId: 'good' })));
       const result = await writer.drainOnce();
 
-      // One good event written, one parse failure metric.
       expect(result.written).toBe(1);
       expect(metrics.inc).toHaveBeenCalledWith('worker_stats_parse_failed_total');
-      expect(metrics.inc).toHaveBeenCalledWith('worker_stats_written_total');
+      expect(metrics.inc).toHaveBeenCalledWith('worker_stats_written_total', undefined, 1);
       expect(await countEventsInCh()).toBe(1);
+
+      // Warn log captured the bad payload sample (first 200 chars).
+      expect(logger.warn).toHaveBeenCalledWith(
+        expect.objectContaining({
+          source: 'stats_writer',
+          sample: expect.stringContaining('not-valid-json'),
+        }),
+        expect.stringContaining('JSON parse failed'),
+      );
+    },
+  );
+
+  it.skipIf(!CLICKHOUSE_TEST_URL)(
+    'drainOnce drops events that fail RequestEventSchema (e.g. missing required field) before they reach CH',
+    async () => {
+      // Valid JSON but missing required fields (no projectId, model, etc).
+      const schemaInvalid = JSON.stringify({
+        ts: '2026-05-15T10:00:00.000Z',
+        projectName: 'incomplete',
+      });
+      await redis.lpush('stats:buffer', schemaInvalid);
+      await redis.lpush(
+        'stats:buffer',
+        JSON.stringify(makeEvent({ falRequestId: 'good-after-bad' })),
+      );
+
+      const result = await writer.drainOnce();
+
+      expect(result.written).toBe(1);
+      expect(metrics.inc).toHaveBeenCalledWith('worker_stats_parse_failed_total');
+      expect(metrics.inc).toHaveBeenCalledWith('worker_stats_written_total', undefined, 1);
+      // Bad event never reached CH — only 1 row written.
+      expect(await countEventsInCh()).toBe(1);
+
+      // Warn log explicitly mentions schema validation (distinct from JSON parse failure).
+      expect(logger.warn).toHaveBeenCalledWith(
+        expect.objectContaining({
+          source: 'stats_writer',
+          sample: expect.any(String),
+        }),
+        expect.stringContaining('schema validation failed'),
+      );
     },
   );
 });
@@ -207,7 +246,7 @@ describe('ClickHouseStatsWriter (unit — failure paths with mocked CH)', () => 
 
     const result = await writer.drainOnce();
     expect(result).toEqual({ written: 0, reEnqueued: 2, lost: 0 });
-    expect(metrics.inc).toHaveBeenCalledWith('worker_stats_repush_total');
+    expect(metrics.inc).toHaveBeenCalledWith('worker_stats_repush_total', undefined, 2);
 
     // Items are back in the buffer.
     expect(await redis.llen('stats:buffer')).toBe(2);
@@ -261,8 +300,8 @@ describe('ClickHouseStatsWriter (unit — failure paths with mocked CH)', () => 
     const result = await writer.drainOnce();
     expect(result).toEqual({ written: 0, reEnqueued: 0, lost: 2 });
 
-    expect(metrics.inc).toHaveBeenCalledWith('worker_stats_repush_total');
-    expect(metrics.inc).toHaveBeenCalledWith('worker_stats_data_loss_total');
+    expect(metrics.inc).toHaveBeenCalledWith('worker_stats_repush_total', undefined, 2);
+    expect(metrics.inc).toHaveBeenCalledWith('worker_stats_data_loss_total', undefined, 2);
 
     // data_loss log carries the Sentry-ready tag/sample fields plus both
     // underlying errors (chErr and err) for forensics.
@@ -331,9 +370,9 @@ describe('ClickHouseStatsWriter constructor validation', () => {
   it.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY, 1.5])(
     'rejects batchSize=%s (ValidationError)',
     (bad) => {
-      expect(
-        () => new ClickHouseStatsWriter({ ...makeStubOpts(), batchSize: bad }),
-      ).toThrow(ValidationError);
+      expect(() => new ClickHouseStatsWriter({ ...makeStubOpts(), batchSize: bad })).toThrow(
+        ValidationError,
+      );
     },
   );
 
@@ -382,8 +421,8 @@ describe('ClickHouseStatsWriter.drainLoop', () => {
       logger: makeLogger(),
     });
     const controller = new AbortController();
-    expect(
-      writer.drainLoop({ intervalMs: 0, signal: controller.signal }),
-    ).rejects.toThrow(ValidationError);
+    expect(writer.drainLoop({ intervalMs: 0, signal: controller.signal })).rejects.toThrow(
+      ValidationError,
+    );
   });
 });

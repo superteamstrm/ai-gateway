@@ -3,6 +3,14 @@
  * at debug level; Stage 11 will swap in a Prometheus-backed implementation
  * via `createPrometheusMetricsRecorder(registry)`.
  *
+ * **Parameters:**
+ * - `name` — metric identifier, e.g. `worker_stats_written_total`.
+ * - `labels` — bounded enum keys/values (see cardinality discipline below).
+ * - `value` — increment amount, defaults to 1. Use for counters that batch
+ *   per call (e.g. `worker_stats_written_total` is incremented by the number
+ *   of events written, not once per drain). Counter semantics: the rate
+ *   shows event throughput, not call frequency.
+ *
  * **Cardinality discipline (load-bearing for Prometheus):**
  *
  * `labels` keys and values must be bounded enums. Putting unbounded values
@@ -19,5 +27,5 @@
  * Prometheus labels.
  */
 export interface MetricsRecorder {
-  inc(name: string, labels?: Record<string, string>): void;
+  inc(name: string, labels?: Record<string, string>, value?: number): void;
 }

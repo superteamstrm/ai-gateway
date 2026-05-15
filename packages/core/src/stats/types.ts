@@ -1,34 +1,44 @@
+import { z } from 'zod';
+
 /**
- * One row in the `stats:buffer` Redis list, shaped to map onto the ClickHouse
- * `request_events` table at drain time. Field names are TS-friendly camelCase;
- * the ClickHouseStatsWriter (C10) converts to snake_case before INSERT.
+ * Runtime schema for events read off the `stats:buffer` Redis list.
+ * Used by `ClickHouseStatsWriter.drainOnce` to validate parsed JSON
+ * before passing it to the CH mapper (CLAUDE.md §4.3 — Redis is
+ * external data, never bypass Zod). Malformed events are DELed from
+ * the batch, the failure metric is incremented, and a sample of the
+ * raw payload is logged.
+ *
+ * Field names mirror the camelCase `RequestEvent` type. The
+ * `ClickHouseStatsWriter` converts to snake_case before INSERT.
  */
-export interface RequestEvent {
+export const RequestEventSchema = z.object({
   /** ISO-8601 UTC timestamp of request completion. */
-  readonly ts: string;
-  readonly projectId: string;
-  readonly projectName: string;
-  readonly provider: string;
-  readonly model: string;
-  readonly endpoint: string;
-  readonly status: string;
-  readonly httpStatus: number;
-  readonly latencyMs: number;
-  readonly requestBytes: number;
-  readonly responseBytes: number;
-  readonly numImagesInput?: number;
-  readonly numImagesOutput?: number;
+  ts: z.string(),
+  projectId: z.string(),
+  projectName: z.string(),
+  provider: z.string(),
+  model: z.string(),
+  endpoint: z.string(),
+  status: z.string(),
+  httpStatus: z.number(),
+  latencyMs: z.number(),
+  requestBytes: z.number(),
+  responseBytes: z.number(),
+  numImagesInput: z.number().optional(),
+  numImagesOutput: z.number().optional(),
   /** Decimal string from `PricingService.calculateCost`, or null if unpriced. */
-  readonly costUsd?: string | null;
+  costUsd: z.string().nullable().optional(),
   /** Empty string when not priced. */
-  readonly costUnit: string;
+  costUnit: z.string(),
   /** 0 | 1 — matches ClickHouse `is_unpriced UInt8`. */
-  readonly isUnpriced: 0 | 1;
-  readonly authSource: 'jwt' | 'api_key';
-  readonly falRequestId: string;
-  readonly errorCode?: string;
-  readonly errorMessage?: string;
-}
+  isUnpriced: z.union([z.literal(0), z.literal(1)]),
+  authSource: z.enum(['jwt', 'api_key']),
+  falRequestId: z.string(),
+  errorCode: z.string().optional(),
+  errorMessage: z.string().optional(),
+});
+
+export type RequestEvent = Readonly<z.infer<typeof RequestEventSchema>>;
 
 /**
  * Reasons recorded against `stats_emit_failed_total{reason}`. Bounded enum —
