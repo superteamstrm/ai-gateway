@@ -1,0 +1,826 @@
+# AI Gateway — Architecture
+
+Единый прокси-сервер для проксирования AI-запросов из всех приложений компании к внешним AI-провайдерам (на старте — fal.ai, в перспективе — Replicate и другие).
+
+---
+
+## 1. Цели и не-цели
+
+### Цели
+
+- Единая точка входа для всех AI-запросов из приложений и бэкендов компании.
+- Прозрачное проксирование запросов в fal.ai без потери гибкости (поддержка любых моделей и любого формата `input`).
+- Аутентификация:
+  - **Мобильные приложения** — через Firebase JWT (с полной валидацией подписи RS256 через JWKS Google).
+  - **Бэкенды компании** — через наши API-ключи (формат `agw_live_*`).
+- Авторизация — whitelist проектов в Postgres.
+- Учёт использования: какой проект, какую модель, сколько раз, сколько потратил.
+- Загрузка изображений — через fal storage (без собственного хранилища).
+- Автоматическая синхронизация прайс-листа fal.ai (через их Pricing API).
+- Ежедневная сверка биллинга с fal.ai (через их Usage API).
+- Архитектурная заготовка под добавление других провайдеров (Replicate и т.д.) без существенного рефакторинга.
+
+### Не-цели (на старте)
+
+- Унифицированный API над разными провайдерами. Мы явно указываем провайдера в каждом запросе.
+- Хранение результатов генерации (URL fal.ai возвращаем клиенту как есть).
+- Собственное файловое хранилище (R2 / S3). Используем fal storage.
+- Стриминг статуса задач (SSE). Только polling.
+- Webhook-приём от fal.ai. Метрики считаем по факту опроса клиентом + добиваем фоновым воркером.
+- Веб-админка. На MVP — прямой SQL-доступ + Grafana.
+- Staging-окружение. Будет добавлено позже на отдельный VPS.
+- Firebase App Check. Отложено, решение принять позже.
+- Sub-keys per project в fal.ai. На старте — один общий ключ, разделение биллинга по проектам делает наша статистика.
+
+---
+
+## 2. Стек технологий
+
+| Слой | Технология | Версия | Обоснование |
+|---|---|---|---|
+| Язык | TypeScript | 5.6+ | Типизация, экосистема |
+| Runtime | Node.js | 22 LTS | Стабильная LTS, отличный async I/O |
+| Web framework | Fastify | 5.x | Быстрый, нативная поддержка стриминга |
+| Менеджер пакетов | pnpm | 9.x | Скорость, workspaces |
+| Линтер/форматтер | Biome | 1.9+ | Один инструмент, быстрый |
+| Тесты | Vitest | 2.x | Быстрый, ESM-нативный |
+| Контейнеризация | Docker + Compose | — | Стандарт |
+| OLTP БД | Postgres | 16 | Проекты, pricing, API-ключи |
+| ORM | Drizzle ORM | latest | Type-safe, без кодогенерации |
+| Аналитическая БД | ClickHouse | 24.x | Логи запросов, статистика |
+| Кэш / rate limit | Redis | 7.x | JWT-кэш, API-key-кэш, rate limit |
+| CDN / WAF | Cloudflare | — | DDoS, SSL |
+| Мониторинг | Prometheus + Grafana | — | Метрики и дашборды |
+| Ошибки | Sentry | — | Один проект для gateway+worker |
+| ОС | Ubuntu | 24.04 LTS | — |
+
+### Запрещено / не используем
+
+- Express — только Fastify.
+- node-fetch, axios — нативный `fetch` Node.js 22 или `undici`.
+- **Fal клиенты (`@fal-ai/client`, `fal-client` python).** Используем чистый HTTP через `fetch`. Прокси должен быть прозрачным и иметь полный контроль над запросами.
+- **Hetzner Managed Postgres не существует.** Postgres в Docker на VPS. При росте — миграция на Ubicloud или Neon.
+- Собственное файловое хранилище (R2/S3) на старте. Файлы — в fal storage.
+- Синхронные fs-операции в hot path.
+- `any` без TODO-комментария.
+
+---
+
+## 3. Высокоуровневая архитектура
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│  Мобильные клиенты (Firebase JWT)                           │
+│  Бэкенды компании  (API-ключ agw_live_*)                    │
+└─────────────────────────────────────────────────────────────┘
+                          │ HTTPS
+                          ▼
+┌─────────────────────────────────────────────────────────────┐
+│                   Cloudflare (DNS / DDoS / SSL)             │
+└─────────────────────────────────────────────────────────────┘
+                          │
+                          ▼
+┌─────────────────────────────────────────────────────────────┐
+│  Gateway (Fastify, Node.js, TypeScript)                     │
+│  • Auth: JWT (Firebase) ИЛИ API-key (наш)                   │
+│  • Whitelist check                                          │
+│  • Rate limiting                                            │
+│  • Proxy logic (Provider abstraction)                       │
+│  • Image upload → fal storage                               │
+│  • Stats emission                                           │
+└──────┬──────────┬──────────┬───────────────────────────────┘
+       │          │          │
+       ▼          ▼          ▼
+   ┌──────┐  ┌────────┐ ┌──────────┐
+   │Redis │  │Postgres│ │ClickHouse│
+   └──────┘  └────────┘ └──────────┘
+                          ▲
+                          │ батчевая запись
+                          │
+┌─────────────────────────────────────────────────────────────┐
+│  Worker (отдельный процесс)                                 │
+│  • Флаш статистики в ClickHouse                             │
+│  • Опрос висящих job'ов в fal.ai                            │
+│  • Sync прайс-листа fal.ai (раз в сутки)                    │
+│  • Сверка биллинга через fal Usage API (раз в сутки)        │
+└─────────────────────────────────────────────────────────────┘
+                          │
+                          ▼
+              ┌─────────────────────────┐
+              │  fal.ai                 │
+              │  • Queue API            │
+              │  • Storage API (HTTP)   │
+              │  • Pricing API          │
+              │  • Usage API            │
+              └─────────────────────────┘
+```
+
+---
+
+## 4. Структура монорепо
+
+pnpm workspaces. Пакеты в `packages/`.
+
+```
+/
+├── package.json
+├── pnpm-workspace.yaml
+├── tsconfig.base.json
+├── biome.json
+├── docker-compose.yml          # локальная разработка
+├── docker-compose.prod.yml     # production
+├── .env.example
+├── ARCHITECTURE.md
+├── CLAUDE.md
+│
+├── packages/
+│   ├── shared/                 # общие типы, схемы, ошибки
+│   ├── gateway/                # HTTP-сервис
+│   │   └── src/
+│   │       ├── routes/         # тонкие handlers
+│   │       ├── services/       # бизнес-логика
+│   │       ├── repositories/   # доступ к БД
+│   │       ├── providers/      # fal.ai HTTP-клиент
+│   │       └── plugins/        # auth, rate-limit, error
+│   └── worker/                 # фоновые задачи
+│       └── src/jobs/
+│           ├── flush-stats.ts
+│           ├── poll-stale-jobs.ts
+│           ├── sync-fal-pricing.ts
+│           └── reconcile-fal-usage.ts
+│
+├── migrations/
+│   ├── postgres/
+│   └── clickhouse/
+│
+└── ops/
+    ├── grafana/
+    ├── prometheus/
+    └── nginx/
+```
+
+---
+
+## 5. Модель данных
+
+### 5.1 Postgres (OLTP)
+
+#### `projects` — whitelist проектов
+
+```sql
+CREATE TABLE projects (
+  id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  name            TEXT NOT NULL,
+  firebase_aud    TEXT UNIQUE,                    -- NULL если только server-to-server
+  status          TEXT NOT NULL DEFAULT 'active', -- active | disabled
+  fal_api_key     TEXT,                           -- NULL → используем default из env
+  rate_limit_rpm  INT,                            -- override default rate limit
+  notes           TEXT,
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX idx_projects_firebase_aud
+  ON projects(firebase_aud) WHERE firebase_aud IS NOT NULL;
+```
+
+#### `api_keys` — наши API-ключи для бэкендов
+
+```sql
+CREATE TABLE api_keys (
+  id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  project_id   UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  key_hash     TEXT NOT NULL UNIQUE,    -- sha256(plaintext_key)
+  key_prefix   TEXT NOT NULL,           -- 'agw_live_abc12' для отображения
+  label        TEXT NOT NULL,           -- 'cleaner-pro-backend-prod'
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  last_used_at TIMESTAMPTZ,
+  revoked_at   TIMESTAMPTZ              -- soft delete
+);
+
+CREATE INDEX idx_api_keys_hash ON api_keys(key_hash) WHERE revoked_at IS NULL;
+CREATE INDEX idx_api_keys_project ON api_keys(project_id);
+```
+
+Формат ключа: `agw_live_<32_chars_base62>`. Полный ключ показываем при создании **один раз**.
+
+#### `pricing` — цены моделей
+
+Заполняется автоматически воркером `sync-fal-pricing`.
+
+```sql
+CREATE TABLE pricing (
+  id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  provider        TEXT NOT NULL,
+  model           TEXT NOT NULL,
+  unit            TEXT NOT NULL,                 -- 'image' | 'megapixel' | 'second' | 'token'
+  unit_price_usd  NUMERIC(12, 8) NOT NULL,
+  source          TEXT NOT NULL DEFAULT 'auto',  -- 'auto' | 'manual'
+  effective_from  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  notes           TEXT,
+  UNIQUE(provider, model, effective_from)
+);
+
+CREATE INDEX idx_pricing_lookup
+  ON pricing(provider, model, effective_from DESC);
+```
+
+#### `requests` — метаданные запросов для отслеживания статуса
+
+```sql
+CREATE TABLE requests (
+  id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  project_id        UUID NOT NULL REFERENCES projects(id),
+  provider          TEXT NOT NULL,
+  model             TEXT NOT NULL,
+  external_id       TEXT,                  -- fal request_id
+  status            TEXT NOT NULL,
+  auth_source       TEXT NOT NULL,         -- 'jwt' | 'api_key'
+  created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  completed_at      TIMESTAMPTZ,
+  last_polled_at    TIMESTAMPTZ
+);
+
+CREATE INDEX idx_requests_status
+  ON requests(status) WHERE status IN ('queued', 'in_progress');
+CREATE INDEX idx_requests_project
+  ON requests(project_id, created_at DESC);
+CREATE INDEX idx_requests_external_id ON requests(external_id);
+```
+
+#### `billing_reconciliation` — результат сверки с fal Usage API
+
+```sql
+CREATE TABLE billing_reconciliation (
+  id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  date            DATE NOT NULL UNIQUE,
+  our_cost_usd    NUMERIC(12, 4) NOT NULL,
+  fal_cost_usd    NUMERIC(12, 4) NOT NULL,
+  delta_usd       NUMERIC(12, 4) NOT NULL,
+  delta_percent   NUMERIC(6, 3) NOT NULL,
+  reconciled_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  details         JSONB
+);
+```
+
+### 5.2 ClickHouse (аналитика)
+
+#### `request_events`
+
+```sql
+CREATE TABLE request_events (
+  ts                  DateTime64(3) DEFAULT now64(3),
+  project_id          String,
+  project_name        String,
+  provider            LowCardinality(String),
+  model               String,
+  endpoint            LowCardinality(String),
+  status              LowCardinality(String),
+  http_status         UInt16,
+  latency_ms          UInt32,
+  request_bytes       UInt32,
+  response_bytes      UInt32,
+  num_images_input    UInt16 DEFAULT 0,
+  num_images_output   UInt16 DEFAULT 0,
+  cost_usd            Nullable(Decimal(12, 6)),
+  cost_unit           LowCardinality(String),
+  is_unpriced         UInt8,
+  auth_source         LowCardinality(String),    -- 'jwt' | 'api_key'
+  fal_request_id      String,
+  error_code          LowCardinality(String) DEFAULT '',
+  error_message       String DEFAULT ''
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(ts)
+ORDER BY (project_id, ts);
+```
+
+### 5.3 Redis (горячий слой)
+
+| Ключ | Тип | TTL | Назначение |
+|---|---|---|---|
+| `jwt:{token_hash}` | String (JSON) | до `exp` JWT | Кэш валидации JWT |
+| `jwks:google` | String (JSON) | по `Cache-Control` | Публичные ключи JWKS |
+| `apikey:{key_hash}` | String (JSON) | 60s | Кэш валидации API-ключа |
+| `project:{id}` | String (JSON) | 60s | Кэш записи проекта |
+| `pricing:{provider}:{model}` | String (JSON) | 5 min | Кэш цены модели |
+| `fal:storage:token` | String (JSON) | ~50 min | Токен для загрузки в fal storage |
+| `ratelimit:{project_id}` | Sorted Set | sliding 60s | Rate limit per project |
+| `stats:buffer` | List | — | Буфер событий перед флашем |
+
+---
+
+## 6. API контракты
+
+Префикс `/v1`. Body — JSON.
+
+### 6.1 Аутентификация
+
+Заголовок: `Authorization: Bearer <token>`.
+
+- Токен начинается с `agw_live_` или `agw_test_` → API-ключ.
+- Иначе → Firebase JWT.
+
+### 6.2 Submit job
+
+```
+POST /v1/queue/submit
+Authorization: Bearer <jwt | api-key>
+Content-Type: application/json
+
+{
+  "provider": "fal",
+  "model": "fal-ai/hidream-o1-image/edit",
+  "input": {
+    "prompt": "...",
+    "reference_image_urls": ["https://v3b.fal.media/files/..."]
+  }
+}
+```
+
+**Ответ (202):**
+```json
+{
+  "request_id": "uuid",
+  "status": "queued",
+  "status_url": "/v1/queue/status/uuid",
+  "result_url":  "/v1/queue/result/uuid"
+}
+```
+
+### 6.3 Get status
+
+```
+GET /v1/queue/status/:request_id
+Authorization: Bearer <jwt | api-key>
+```
+
+### 6.4 Get result
+
+```
+GET /v1/queue/result/:request_id
+```
+
+Возвращает то, что вернул fal.ai, или `425 Too Early` если не готово.
+
+### 6.5 Upload image
+
+```
+POST /v1/images/upload
+Authorization: Bearer <jwt | api-key>
+Content-Type: multipart/form-data
+file: <binary>
+```
+
+**Ответ:**
+```json
+{
+  "url": "https://v3b.fal.media/files/abc123/...",
+  "provider": "fal"
+}
+```
+
+Прокси загружает файл в fal storage и возвращает fal-URL. У нас никакого хранения файлов.
+
+### 6.6 Stats
+
+```
+GET /v1/stats/me?from=2026-05-01&to=2026-05-14
+```
+
+### 6.7 Health
+
+```
+GET /health        # liveness
+GET /health/ready  # readiness
+```
+
+---
+
+## 7. Аутентификация и авторизация
+
+Два механизма по префиксу токена.
+
+### 7.1 Firebase JWT (мобильные клиенты)
+
+#### Flow
+
+1. Получаем `Authorization: Bearer <token>`.
+2. Если **не** начинается с `agw_` → JWT.
+3. `sha256(token)` → ищем в Redis `jwt:{hash}`.
+4. Hit — используем результат.
+5. Miss:
+   - Парсим header, берём `kid`.
+   - Грузим JWKS Google (Redis кэш `jwks:google`).
+   - **Верифицируем подпись RS256** через `jose.jwtVerify`. Обязательно.
+   - Проверяем claims:
+     - `exp` > now
+     - `iat` < now + 5s
+     - `iss` = `https://securetoken.google.com/{aud}`
+     - `aud` непустой
+     - `sub` непустой
+   - `SELECT * FROM projects WHERE firebase_aud = $1 AND status = 'active'`.
+   - Нет — `403`.
+   - Кэшируем результат в Redis с TTL = (`exp` - now).
+6. Прикрепляем `AuthenticatedContext { project, source: 'jwt', user_id: token.sub }`.
+
+JWKS endpoint: `https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com`.
+Используем `jose.createRemoteJWKSet` — он сам кэширует.
+
+### 7.2 API-ключи (бэкенды)
+
+#### Формат
+
+`agw_live_<32_chars>` для prod, `agw_test_<32_chars>` для тестовых.
+
+При создании:
+1. 32 случайных символа (base62) через `crypto.randomBytes`.
+2. Полный ключ показываем **один раз**.
+3. В БД: `sha256(full_key)`, prefix, label.
+
+#### Flow валидации
+
+1. Если префикс `agw_live_` или `agw_test_`:
+2. `sha256(token)` → Redis `apikey:{hash}`.
+3. Hit — результат.
+4. Miss:
+   ```sql
+   SELECT k.*, p.*
+   FROM api_keys k
+   JOIN projects p ON k.project_id = p.id
+   WHERE k.key_hash = $1
+     AND k.revoked_at IS NULL
+     AND p.status = 'active';
+   ```
+   - Нет — `401`.
+   - Кэшируем 60s.
+5. Асинхронно обновляем `last_used_at` (через очередь).
+6. Прикрепляем `AuthenticatedContext { project, source: 'api_key', key_id }`.
+
+### 7.3 Управление API-ключами
+
+На MVP — через CLI скрипт:
+
+```bash
+pnpm tsx scripts/create-api-key.ts \
+  --project-id <uuid> \
+  --label "cleaner-pro-backend-prod"
+```
+
+Скрипт генерит ключ, считает хэш, делает INSERT, выводит полный ключ один раз.
+
+Отзыв ключа — SQL:
+```sql
+UPDATE api_keys SET revoked_at = NOW() WHERE id = $1;
+```
+
+### 7.4 Rate limiting
+
+Sliding window 60 секунд через Redis Sorted Set.
+
+- Default: 60 RPM на проект.
+- Override через `projects.rate_limit_rpm`.
+- На превышение — `429` + `Retry-After`.
+- Лимит **общий** для проекта (JWT и API-key суммируются).
+
+---
+
+## 8. Pricing и биллинг
+
+### 8.1 Автосинхронизация прайс-листа
+
+Воркер `sync-fal-pricing` раз в сутки в 03:00 UTC:
+
+1. `GET https://api.fal.ai/v1/models/pricing` со пагинацией.
+2. Для каждой модели:
+   - Если в `pricing` нет записи с `source='auto'` для `(provider='fal', model)` — INSERT.
+   - Если цена изменилась — INSERT новой записи (история сохраняется).
+3. Записи с `source='manual'` не трогаем.
+
+### 8.2 Расчёт стоимости
+
+При завершении запроса:
+1. Ищем активную запись в `pricing` (последняя по `effective_from <= now()`).
+2. Считаем по `unit`:
+   - `image` × выходных изображений
+   - `megapixel` × мегапикселей
+   - `second` × длительности генерации
+3. Не найдена — `is_unpriced=1, cost_usd=NULL`. Алерт.
+
+### 8.3 Сверка с fal Usage API
+
+Воркер `reconcile-fal-usage` раз в сутки в 04:00 UTC:
+
+1. `GET https://api.fal.ai/v1/models/usage?start_date=<вчера>&end_date=<вчера>`.
+2. Агрегирует fal-данные по модели → `sum(cost)`.
+3. Из ClickHouse — наша сумма за тот же день.
+4. Пишет дельту в `billing_reconciliation`.
+5. `|delta_percent| > 5%` → алерт.
+
+### 8.4 Для клиентов
+
+В `/v1/stats/me` — наша подсчитанная стоимость. На UI: "оценочная, точная по итогам месяца от fal.ai".
+
+---
+
+## 9. Загрузка изображений
+
+Используем fal storage. Своего хранилища нет.
+
+### 9.1 Flow
+
+Клиент шлёт изображение на `POST /v1/images/upload`. Наш прокси делает два HTTP-запроса к fal:
+
+**Шаг 1 — получаем токен загрузки** (кэшируется в Redis):
+
+```http
+POST https://rest.alpha.fal.ai/storage/auth/token?storage_type=fal-cdn-v3
+Authorization: Key <FAL_API_KEY>
+
+→ { "token": "...", "base_url": "https://v3b.fal.media" }
+```
+
+**Шаг 2 — загружаем файл:**
+
+```http
+POST {base_url}/files/upload
+Authorization: Bearer {token}
+Content-Type: <image/jpeg | image/png>
+Body: <file binary>
+
+→ { "access_url": "https://v3b.fal.media/files/..." }
+```
+
+Возвращаем клиенту `access_url`. Клиент использует его в `input` последующих submit-запросов.
+
+### 9.2 Валидация на нашей стороне
+
+Перед загрузкой в fal проверяем:
+
+- Размер ≤ 20 MB (Fastify body limit).
+- MIME по **сигнатуре** файла (magic bytes), не по заголовку. Принимаем jpeg, png.
+- Сохраняем метрику в ClickHouse (project_id, размер, MIME).
+
+### 9.3 TTL файлов в fal
+
+По умолчанию fal CDN хранит файлы минимум 7 дней. Можно управлять через заголовок `X-Fal-Object-Lifecycle-Preference` per request.
+
+### 9.4 Кэш токена загрузки
+
+Токен из шага 1 кэшируется в Redis с TTL ~50 минут (точный TTL смотреть в ответе fal). Это снимает нагрузку с auth-эндпоинта и ускоряет загрузку.
+
+### 9.5 Безопасность
+
+- API-ключ fal остаётся на нашем прокси, не светится клиенту.
+- Никакого resize/conversion — клиент сам отвечает за корректность.
+
+### 9.6 На будущее — мультипровайдер
+
+Когда добавим Replicate, нужно решить, как загружать файлы для него:
+- Replicate тоже принимает base64 data URI и публичные URL.
+- Можно использовать наш fal-URL как универсальный (Replicate его скачает).
+- Либо реализовать стратегию загрузки per provider.
+
+Решение принимаем в момент добавления Replicate.
+
+---
+
+## 10. Очереди
+
+Используем queue API fal.ai. Своей не строим.
+
+### 10.1 Lifecycle
+
+```
+queued (POST /submit) → in_progress → completed (terminal)
+                                    → failed
+                                    → timeout (выставляется воркером)
+```
+
+### 10.2 Polling клиентом
+
+Клиент опрашивает `/v1/queue/status/:request_id`. Рекомендованный backoff: 2s, 4s, 8s, 16s, далее каждые 30s.
+
+### 10.3 Воркер `poll-stale-jobs`
+
+Раз в 5 минут:
+- Выбирает requests со `status IN ('queued', 'in_progress')`, `created_at < now() - 10min`, `last_polled_at IS NULL OR < now() - 5min`.
+- Опрашивает статус у fal.ai.
+- Обновляет Postgres, эмитит метрику при терминальном статусе.
+- Таймаутит requests старше 1 часа → `status='timeout'`.
+
+---
+
+## 11. Логирование, метрики, мониторинг
+
+### 11.1 Логи
+
+- `pino`, JSON, info+ в prod.
+- **Не логируем**: тело, JWT/API-ключ, секреты, контент файлов.
+- **Логируем**: project_id, request_id, model, provider, status, latency, error, auth_source.
+
+### 11.2 Метрики Prometheus
+
+- `gateway_requests_total{project, provider, model, status, auth_source}`
+- `gateway_request_duration_seconds`
+- `gateway_active_connections`
+- `gateway_auth_cache_hits_total{type=jwt|api_key}`
+- `gateway_provider_errors_total{provider}`
+- `gateway_image_upload_bytes_total{project}`
+- `worker_jobs_processed_total{job_name, status}`
+- `worker_stats_buffer_size`
+
+### 11.3 Sentry
+
+Один проект, теги `service=gateway|worker`, `env=prod`.
+
+### 11.4 Grafana дашборды
+
+- Overview (RPS, latency, errors).
+- По проектам.
+- По моделям.
+- Provider health.
+- Worker state.
+- Unpriced models.
+- Billing reconciliation тренд.
+
+### 11.5 Алерты
+
+- Error rate > 5% / 5 min.
+- Latency p95 на `/submit` > 5s.
+- Worker stats не флашил > 5 min.
+- Unpriced model появилась.
+- Reconciliation delta > 5%.
+- `sync-fal-pricing` упал.
+- fal storage upload error rate > 1%.
+- Диск > 80%.
+
+---
+
+## 12. Безопасность
+
+- TLS через Cloudflare.
+- `FAL_API_KEY` (default) — в env прокси.
+- `projects.fal_api_key` (override) — plain text в Postgres на старте. TODO: pgcrypto когда появится первый override.
+- Наши API-ключи — только хэши в БД. Полный ключ виден владельцу один раз.
+- SQL — параметризованные.
+- Body limit: 25 MB на upload, 1 MB на остальные.
+- `@fastify/helmet` для security-заголовков.
+- CORS:
+  - Для мобилок не нужен.
+  - Для бэкендов с web-частью — добавим `projects.allowed_origins` когда понадобится.
+
+---
+
+## 13. Деплой
+
+### 13.1 Окружение
+
+Только **prod** на старте. Hetzner Cloud, Ubuntu 24.04 LTS, CPX31 (4 vCPU, 8 GB RAM).
+
+Staging — позже на отдельном VPS.
+
+### 13.2 Docker Compose
+
+Сервисы на одном хосте:
+- `gateway` × 2 (zero-downtime деплой)
+- `worker` × 1
+- `postgres` (Docker, NVMe volume)
+- `redis` (Docker)
+- `clickhouse` (Docker, NVMe volume)
+- `nginx` / `caddy` (reverse-proxy, балансирует gateway)
+- `prometheus`, `grafana`
+
+### 13.3 CI/CD
+
+GitHub Actions:
+- push в `main` → build Docker image → push → ssh-деплой `docker compose pull && docker compose up -d`.
+- Миграции БД — отдельный шаг до старта новых контейнеров.
+
+### 13.4 Backup
+
+- Postgres: `pg_dump` ежедневно → S3-совместимое хранилище (Backblaze B2 / R2 / любое), retention 30 дней.
+- ClickHouse: `BACKUP` еженедельно → туда же, retention 30 дней.
+
+### 13.5 Масштабирование
+
+Код stateless. Готовы:
+- Добавить ещё VPS → балансировщик.
+- Вынести БД на отдельные машины.
+- Перенести Postgres на Ubicloud / Neon.
+
+---
+
+## 14. План разработки
+
+### Этап 0: Подготовка
+- [ ] Репозиторий, ARCHITECTURE.md, CLAUDE.md.
+- [ ] Локальный docker-compose (Postgres, Redis, ClickHouse).
+- [ ] Зарегистрировать домен для API.
+- [ ] Sentry проект.
+
+### Этап 1: Скаффолдинг
+- [ ] pnpm workspaces, TS, Biome, Vitest.
+- [ ] Пакеты shared, gateway, worker.
+- [ ] Fastify-сервер с `/health`.
+- [ ] Dockerfile.
+
+### Этап 2: Auth (JWT + API-key)
+- [ ] Миграции `projects`, `api_keys`.
+- [ ] JwtService с кэшем.
+- [ ] ApiKeyService с кэшем.
+- [ ] Скрипт `create-api-key`.
+- [ ] Plugin `auth` (маршрутизация по префиксу).
+- [ ] Тесты на оба пути.
+
+### Этап 3: Pricing + ClickHouse
+- [ ] Миграции `pricing`, `request_events`.
+- [ ] PricingService с кэшем.
+- [ ] Stats buffer + ClickHouse-writer.
+- [ ] Тесты.
+
+### Этап 4: Provider abstraction + fal.ai
+- [ ] Interface `Provider`.
+- [ ] FalProvider (queue submit/status/result через HTTP).
+- [ ] Тесты с моком HTTP.
+
+### Этап 5: Queue endpoints
+- [ ] `/v1/queue/submit`, `/status`, `/result`.
+- [ ] Полный flow с тестами.
+
+### Этап 6: Image upload через fal storage
+- [ ] StorageService с кэшем токена.
+- [ ] `/v1/images/upload` (валидация MIME по сигнатуре, два HTTP-запроса к fal).
+- [ ] Тесты.
+
+### Этап 7: Rate limiting
+- [ ] Sliding window через Redis.
+
+### Этап 8: Worker — базовые job'ы
+- [ ] flush-stats, poll-stale-jobs.
+
+### Этап 9: Worker — fal.ai интеграция
+- [ ] sync-fal-pricing.
+- [ ] reconcile-fal-usage.
+- [ ] Алерты при дельте.
+
+### Этап 10: Stats API
+- [ ] `/v1/stats/me`.
+
+### Этап 11: Observability
+- [ ] Prometheus.
+- [ ] Grafana dashboards.
+- [ ] Sentry integration.
+
+### Этап 12: Deployment
+- [ ] GitHub Actions.
+- [ ] Production docker-compose.
+- [ ] Cloudflare DNS.
+- [ ] Smoke-тест.
+
+### Этап 13: Pilot
+- [ ] Подключить Cleaner Pro.
+- [ ] Неделя наблюдения.
+- [ ] Постепенный rollout.
+
+---
+
+## 15. Конвенции
+
+Подробные правила — в `CLAUDE.md`. Кратко:
+
+- Бизнес-логика в `services/`. Routes тонкие. SQL только в `repositories/`.
+- TS strict, branded types, Zod на границах.
+- Custom error classes из `shared/errors/`. Никаких голых `throw new Error`.
+- Pino логи. Никогда: тела, токены, ключи.
+- TDD для критичных: JWT, API-key, pricing, provider clients, storage.
+- Conventional Commits.
+- Перед коммитом: `pnpm lint && pnpm test && pnpm tsc --noEmit`.
+
+---
+
+## 16. Закрытые вопросы и решения
+
+| # | Вопрос | Решение |
+|---|---|---|
+| 1 | `aud` в Firebase JWT | Каждое приложение в своём Firebase-проекте, `aud` = Firebase project ID. |
+| 2 | API-ключи fal.ai | Один общий `FAL_API_KEY` в env. Поле `projects.fal_api_key` опционально переопределяет. |
+| 3 | Pricing | Автосинхронизация из fal Pricing API ежедневно. Ручной override через `source='manual'`. |
+| 4 | Аутентификация | Два механизма: Firebase JWT для мобилок, наши API-ключи (`agw_live_*`) для бэкендов. Маршрутизация по префиксу токена. |
+| 5 | Firebase App Check | Отложено. Решение позже. |
+| 6 | Sentry проекты | Один общий для gateway + worker. |
+| 7 | Hetzner Managed Postgres | Не существует. Postgres в Docker. Миграция на Ubicloud / Neon при росте. |
+| 8 | Файловое хранилище | Используем fal storage через HTTP API. Своего нет. |
+| 9 | Fal SDK vs HTTP | Только HTTP через нативный `fetch`. Никаких SDK fal в нашем коде. |
+
+### Открытые вопросы (на будущее)
+
+- [ ] Точный домен для API — выбрать перед prod-деплоем.
+- [ ] Шифрование `projects.fal_api_key` через `pgcrypto` — добавить, когда появится первый override.
+- [ ] Firebase App Check — пересмотреть после месяца в проде.
+- [ ] Sub-keys per project в fal.ai — пересмотреть, если потребуется детализированный fal-биллинг.
+- [ ] Стратегия загрузки файлов при добавлении Replicate.
+
+---
+
+*Документ актуализируется по мере развития. Изменения — через PR с указанием рационала.*
