@@ -7,6 +7,9 @@ export default defineConfig({
     environment: 'node',
     globals: false,
     pool: 'forks',
+    // Integration tests share Postgres + Redis; running test files in parallel
+    // would race on truncate/insert. Each file is fast, sequential is fine.
+    fileParallelism: false,
     passWithNoTests: true,
     coverage: {
       provider: 'v8',
