@@ -43,6 +43,21 @@ should bring it back into scope.
   `ORDER BY (project_id, ts)`, и downstream аналитика всё равно агрегирует по
   временным окнам — порядок прихода батча в CH не имеет значения.
 
+## Multi-statement ClickHouse миграции не атомарны
+
+- **Now**: `runClickHouseMigrations` выполняет statements из одного файла
+  последовательно через `client.command`, затем INSERT'ит запись в
+  `_migrations`. ClickHouse не имеет настоящих транзакций — между N-м
+  statement и `INSERT _migrations` нет атомарности. Сейчас покрыто
+  инвариантом DDL-idempotent (`CREATE TABLE IF NOT EXISTS`, `ALTER TABLE
+  IF EXISTS`).
+- **Trigger**: появятся миграции с зависимыми statements, где идемпотентность
+  через `IF NOT EXISTS` не покрывает (DML, MUTATIONS, attach/detach,
+  `INSERT ... SELECT`).
+- **Plan**: либо чанки по одному statement на файл, либо runner с staging
+  table и две-фазным commit. Решение принять, когда такие миграции
+  понадобятся.
+
 ## StatsBuffer.emit теряет события при недоступности Redis
 
 - **Now**: на любую ошибку Redis (`redis_timeout`, `redis_error`,

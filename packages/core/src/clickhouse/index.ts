@@ -5,3 +5,4 @@ export type {
   ClickHouseMigrationResult,
   RunClickHouseMigrationsOptions,
 } from './migrate.js';
+export { connectTestClickHouse, truncateAllClickHouseTables } from './testing.js';
