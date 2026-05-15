@@ -18,8 +18,16 @@ describe.skipIf(!CLICKHOUSE_TEST_URL)('runClickHouseMigrations', () => {
   });
 
   afterAll(async () => {
+    // Drop everything (including ad-hoc test tables left by the last `it`)
+    // and re-apply real migrations so the next test file starts on the
+    // documented baseline schema. Without this restore, downstream files
+    // would find an empty test DB and fail when they query request_events.
+    await dropAllTables();
     await connection.close();
     await rm(migrationsDir, { recursive: true, force: true });
+    if (CLICKHOUSE_TEST_URL) {
+      await runClickHouseMigrations(CLICKHOUSE_TEST_URL);
+    }
   });
 
   beforeEach(async () => {

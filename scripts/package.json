@@ -6,7 +6,9 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "create-api-key": "tsx --env-file-if-exists=../.env create-api-key.ts",
-    "seed-dev": "tsx --env-file-if-exists=../.env seed-dev.ts"
+    "seed-dev": "tsx --env-file-if-exists=../.env seed-dev.ts",
+    "migrate-clickhouse": "tsx --env-file-if-exists=../.env migrate-clickhouse.ts",
+    "migrate-clickhouse:test": "tsx --env-file-if-exists=../.env migrate-clickhouse.ts --test"
   },
   "dependencies": {
     "@ai-gateway/core": "workspace:*",

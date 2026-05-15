@@ -18,6 +18,10 @@
     "test:watch": "vitest",
     "migrate": "pnpm --filter @ai-gateway/core migrate",
     "migrate:test": "pnpm --filter @ai-gateway/core migrate:test",
+    "migrate:clickhouse": "pnpm --filter @ai-gateway/scripts migrate-clickhouse",
+    "migrate:clickhouse:test": "pnpm --filter @ai-gateway/scripts migrate-clickhouse:test",
+    "migrate:all": "pnpm migrate && pnpm migrate:clickhouse",
+    "migrate:test:all": "pnpm migrate:test && pnpm migrate:clickhouse:test",
     "create-api-key": "pnpm --filter @ai-gateway/scripts create-api-key",
     "seed:dev": "pnpm --filter @ai-gateway/scripts seed-dev"
   },
