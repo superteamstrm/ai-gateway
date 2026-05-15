@@ -89,6 +89,23 @@ should bring it back into scope.
   `PricingService`. Increment `<service>_cache_corruption_total{type}` on bad
   values. Mechanical refactor; can land alongside the timeouts task above.
 
+## StatsBuffer.emit overflow check (LLEN + LPUSH) is not atomic
+
+- **Now**: `emit` reads `LLEN`, branches on overflow, then `LPUSH`es if
+  under the cap — two separate Redis commands. N concurrent `emit` calls
+  can all observe `LLEN < maxLength` simultaneously and each proceed to
+  `LPUSH`, briefly exceeding `maxLength` by up to N (N is bounded by
+  in-flight HTTP request concurrency).
+- **Trigger**: sustained breach >5% over `maxLength` in production
+  (`stats_emit_failed_total{reason='buffer_overflow'}` rate climbing or
+  `LLEN` consistently above the configured cap).
+- **Plan**: replace the two-command sequence with a Lua script that does
+  the LLEN-check + LPUSH atomically in a single Redis round-trip. Optional
+  bonus: same script can trim if a hard cap is needed later.
+- **Current impact**: minimal. Over-cap by a handful of items per
+  concurrent burst is bounded by request concurrency; the metric still
+  records every drop accurately.
+
 ## StatsBuffer.emit теряет события при недоступности Redis
 
 - **Now**: на любую ошибку Redis (`redis_timeout`, `redis_error`,
