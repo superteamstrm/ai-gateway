@@ -1,0 +1,45 @@
+# Source control
+.git
+.gitignore
+.gitattributes
+
+# Local-only env files (secrets must be injected at runtime)
+.env
+.env.local
+.env.*.local
+
+# Node modules and build outputs (re-installed/rebuilt inside the image)
+node_modules
+**/node_modules
+dist
+**/dist
+coverage
+**/coverage
+.pnpm-store
+
+# Editor and OS junk
+.vscode
+.idea
+*.swp
+.DS_Store
+
+# Tests and test fixtures are not shipped in production images
+**/*.test.ts
+**/*.spec.ts
+
+# Documentation (kept in repo, not in image)
+*.md
+**/*.md
+
+# Operator-only tooling, not part of the runtime image
+docker-compose.yml
+docker-compose.*.yml
+.dockerignore
+ops/
+scripts/
+
+# Logs and caches
+*.log
+npm-debug.log*
+.turbo
+.cache
