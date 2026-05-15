@@ -1,0 +1,67 @@
+import { sql } from 'drizzle-orm';
+import { index, jsonb, pgTable, text, timestamp, uuid } from 'drizzle-orm/pg-core';
+import { projects } from './projects.js';
+
+/**
+ * Per-submission metadata that drives status polling, result fetching,
+ * billing reconciliation, and Stage 8 sweepers.
+ *
+ * Column choices reflect ARCHITECTURE.md §5.1 + §6.2:
+ *
+ * - `status_url` / `response_url`: TEXT NOT NULL explicit columns, not
+ *   buried in JSONB. They're touched on every poll/result call; typed
+ *   access is cleaner than JSONB + per-read validation. Always stored
+ *   exactly as the provider returned them — never reconstructed (fal
+ *   canonicalizes app_id, see docs/fal-api-notes.md).
+ * - `provider_metadata`: JSONB pocket for provider-specific extras
+ *   (queue_position, logs, etc.) that don't warrant typed columns.
+ *   Defaults to `{}` so the column is never NULL.
+ * - `metric_emitted_at`: NULL until the first observer claims it via
+ *   the atomic emit-lock (see `RequestsRepo.acquireMetricEmitLock`).
+ *   Once set, neither the /v1/queue/status route nor the Stage 8
+ *   sweeper will emit gateway_requests_total or
+ *   gateway_request_duration_seconds for this request again.
+ * - `external_id`: nullable because we accept (rare) submits where
+ *   the provider call succeeds but we lose visibility — the row
+ *   may exist without a known external id during recovery scenarios.
+ *   On the normal path it's always populated.
+ *
+ * Indexes (ARCHITECTURE.md §5.1):
+ * - Partial on `status` for the in-flight scan that drives
+ *   `poll-stale-jobs` (Stage 8).
+ * - `(project_id, created_at DESC)` for per-tenant listings.
+ * - `external_id` for reconciliation lookups by provider id.
+ */
+export const requests = pgTable(
+  'requests',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    projectId: uuid('project_id')
+      .notNull()
+      .references(() => projects.id, { onDelete: 'restrict' }),
+    provider: text('provider').notNull(),
+    model: text('model').notNull(),
+    externalId: text('external_id'),
+    status: text('status', {
+      enum: ['queued', 'in_progress', 'completed', 'failed', 'timeout'],
+    }).notNull(),
+    authSource: text('auth_source', { enum: ['jwt', 'api_key'] }).notNull(),
+    statusUrl: text('status_url').notNull(),
+    responseUrl: text('response_url').notNull(),
+    providerMetadata: jsonb('provider_metadata').notNull().default(sql`'{}'::jsonb`),
+    metricEmittedAt: timestamp('metric_emitted_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    completedAt: timestamp('completed_at', { withTimezone: true }),
+    lastPolledAt: timestamp('last_polled_at', { withTimezone: true }),
+  },
+  (table) => [
+    index('idx_requests_status')
+      .on(table.status)
+      .where(sql`${table.status} IN ('queued', 'in_progress')`),
+    index('idx_requests_project').on(table.projectId, sql`${table.createdAt} DESC`),
+    index('idx_requests_external_id').on(table.externalId),
+  ],
+);
+
+export type RequestRow = typeof requests.$inferSelect;
+export type NewRequestRow = typeof requests.$inferInsert;

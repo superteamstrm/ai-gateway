@@ -4,3 +4,12 @@ export { createPricingRepo } from './pricing-repo.js';
 export type { PricingRepo, PricingRepoDbClient } from './pricing-repo.js';
 export { createProjectsRepo } from './projects-repo.js';
 export type { ProjectsRepo, ProjectsRepoDbClient } from './projects-repo.js';
+export { createRequestsRepo } from './requests-repo.js';
+export type {
+  InFlightStatus,
+  RequestStatus,
+  RequestsRepo,
+  RequestsRepoDbClient,
+  TerminalStatus,
+  UpdateStatusInput,
+} from './requests-repo.js';
