@@ -1,10 +1,35 @@
 import type { ApiKeyService, JwtService, MetricsRecorder } from '@ai-gateway/core';
 import { noopMetricsRecorder } from '@ai-gateway/core';
 import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastify';
+import { type SerializerFn, stdSerializers } from 'pino';
 import { type ShutdownLifecycle, registerShutdownHooks } from './lifecycle.js';
 import { authPlugin } from './plugins/auth.js';
 import { errorHandlerPlugin } from './plugins/error.js';
 import { registerHealthRoutes } from './routes/health.js';
+
+/**
+ * Default pino serializers attached to every Fastify logger created by
+ * `buildApp`. Just `cause` for now — Fastify wires its own request /
+ * response / error serializers and they conflict with pino's
+ * `stdSerializers.{req,res,err}` signatures (Fastify expects
+ * `FastifyRequest`, pino expects `IncomingMessage`).
+ *
+ * Why `cause`: when any log call includes `cause: someError`, pino
+ * renders the full nested error (message, type, stack) instead of
+ * coercing it to `[object Object]`. ARCHITECTURE.md §10.5 requires
+ * this — `errorHandlerPlugin` emits `cause: err.cause` on AppError
+ * 5xx; without this serializer the field is opaque in logs and
+ * useless for Sentry. Note that pino auto-serializes `Error`
+ * instances on the `err` key — so we don't need an explicit
+ * serializer for that field.
+ *
+ * Exported for tests that build their own pino/Fastify instances
+ * and want the same `cause` serialization path the production app
+ * sees.
+ */
+export const defaultLogSerializers: Record<string, SerializerFn> = {
+  cause: stdSerializers.err,
+};
 
 export interface AuthServices {
   readonly jwtService: Pick<JwtService, 'verify'>;
@@ -31,9 +56,14 @@ export interface AppOptions {
   shutdownDrainTimeoutMs?: number;
 }
 
+const defaultLoggerOptions: FastifyServerOptions['logger'] = {
+  level: 'info',
+  serializers: defaultLogSerializers,
+};
+
 export async function buildApp(options: AppOptions = {}): Promise<FastifyInstance> {
-  const app = Fastify({
-    logger: options.logger ?? { level: 'info' },
+  const app: FastifyInstance = Fastify({
+    logger: options.logger ?? defaultLoggerOptions,
     bodyLimit: options.bodyLimit ?? 1_048_576,
   });
 
