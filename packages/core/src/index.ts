@@ -5,5 +5,6 @@ export * from './db/index.js';
 export * from './observability/index.js';
 export * from './pricing/index.js';
 export * from './providers/index.js';
+export * from './queue/index.js';
 export * from './repositories/index.js';
 export * from './stats/index.js';

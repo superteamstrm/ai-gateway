@@ -1,3 +1,4 @@
+import { type ProjectId, toProjectId, toRequestId } from '@ai-gateway/shared';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { projects } from '../db/schema/projects.js';
 import { requests } from '../db/schema/requests.js';
@@ -12,8 +13,8 @@ describe.skipIf(!POSTGRES_TEST_URL)('RequestsRepo (integration)', () => {
 
   // Two distinct projects so cross-project isolation tests have something
   // real to point at instead of nondeterministic UUIDs.
-  let projectA: string;
-  let projectB: string;
+  let projectA: ProjectId;
+  let projectB: ProjectId;
 
   beforeAll(() => {
     db = connectTestDb();
@@ -33,8 +34,8 @@ describe.skipIf(!POSTGRES_TEST_URL)('RequestsRepo (integration)', () => {
     if (!inserted[0] || !inserted[1]) {
       throw new Error('seed: expected two projects');
     }
-    projectA = inserted[0].id;
-    projectB = inserted[1].id;
+    projectA = toProjectId(inserted[0].id);
+    projectB = toProjectId(inserted[1].id);
   });
 
   const validBase = () => ({
@@ -104,7 +105,7 @@ describe.skipIf(!POSTGRES_TEST_URL)('RequestsRepo (integration)', () => {
   describe('findById', () => {
     it('returns the row when id+project match', async () => {
       const inserted = await repo.insert({ projectId: projectA, ...validBase() });
-      const found = await repo.findById(inserted.id, projectA);
+      const found = await repo.findById(toRequestId(inserted.id), projectA);
       expect(found?.id).toBe(inserted.id);
     });
 
@@ -113,130 +114,123 @@ describe.skipIf(!POSTGRES_TEST_URL)('RequestsRepo (integration)', () => {
       // returns the same response as not-found, so probing for
       // existence by random UUID can't leak whether it exists.
       const inserted = await repo.insert({ projectId: projectA, ...validBase() });
-      const found = await repo.findById(inserted.id, projectB);
+      const found = await repo.findById(toRequestId(inserted.id), projectB);
       expect(found).toBeNull();
     });
 
     it('returns null when id is unknown', async () => {
-      const found = await repo.findById('11111111-1111-1111-1111-111111111111', projectA);
+      const found = await repo.findById(
+        toRequestId('11111111-1111-1111-1111-111111111111'),
+        projectA,
+      );
       expect(found).toBeNull();
     });
   });
 
   describe('updateStatusAndPolled', () => {
-    it('updates status and stamps last_polled_at; leaves completed_at NULL for non-terminal', async () => {
+    it('returns true and updates status + last_polled_at; leaves completed_at NULL for non-terminal', async () => {
       const inserted = await repo.insert({ projectId: projectA, ...validBase() });
 
       const polledAt = new Date('2026-05-15T12:00:00Z');
-      await repo.updateStatusAndPolled({
-        id: inserted.id,
+      const applied = await repo.updateStatusAndPolled({
+        id: toRequestId(inserted.id),
         status: 'in_progress',
         lastPolledAt: polledAt,
       });
+      expect(applied).toBe(true);
 
-      const row = await repo.findById(inserted.id, projectA);
+      const row = await repo.findById(toRequestId(inserted.id), projectA);
       expect(row?.status).toBe('in_progress');
       expect(row?.lastPolledAt?.toISOString()).toBe(polledAt.toISOString());
       expect(row?.completedAt).toBeNull();
     });
 
-    it('sets completed_at when status flips to terminal', async () => {
+    it('returns true and sets completed_at when status flips to terminal', async () => {
       const inserted = await repo.insert({ projectId: projectA, ...validBase() });
       const completedAt = new Date('2026-05-15T12:00:05Z');
-      await repo.updateStatusAndPolled({
-        id: inserted.id,
+      const applied = await repo.updateStatusAndPolled({
+        id: toRequestId(inserted.id),
         status: 'completed',
         lastPolledAt: completedAt,
         completedAt,
       });
-      const row = await repo.findById(inserted.id, projectA);
+      expect(applied).toBe(true);
+      const row = await repo.findById(toRequestId(inserted.id), projectA);
       expect(row?.status).toBe('completed');
       expect(row?.completedAt?.toISOString()).toBe(completedAt.toISOString());
     });
 
-    it('does not overwrite terminal status (race protection: completed → timeout attempt)', async () => {
+    it('returns false (and no-ops) when row already terminal: race protection signal', async () => {
       // Race scenario in production: the /v1/queue/status route and
       // the Stage 8 sweeper both poll fal at the same time. Route
       // sees COMPLETED with a real result, writes status='completed'.
       // Sweeper has a stale view (took longer to dispatch its fal
       // call) and times out the request locally → tries to write
-      // status='timeout'. Without the WHERE clause filter on the
-      // current status, the second writer would clobber the first
-      // and we'd lose the actual completion record.
+      // status='timeout'. The first writer wins; the second receives
+      // `false` so QueueService can log a stale-observer warning
+      // (S5 wiring) — observability without false alarms.
       const inserted = await repo.insert({ projectId: projectA, ...validBase() });
 
       // Observer A finishes first with 'completed'.
       const completedAt = new Date('2026-05-15T12:00:05Z');
-      await repo.updateStatusAndPolled({
-        id: inserted.id,
+      const appliedA = await repo.updateStatusAndPolled({
+        id: toRequestId(inserted.id),
         status: 'completed',
         lastPolledAt: completedAt,
         completedAt,
       });
+      expect(appliedA).toBe(true);
 
       // Observer B arrives late with a stale view, tries to time it out.
-      await repo.updateStatusAndPolled({
-        id: inserted.id,
+      const appliedB = await repo.updateStatusAndPolled({
+        id: toRequestId(inserted.id),
         status: 'timeout',
         lastPolledAt: new Date('2026-05-15T12:01:00Z'),
         completedAt: new Date('2026-05-15T12:01:00Z'),
       });
+      expect(appliedB).toBe(false);
 
       // Observer A's record is preserved verbatim.
-      const row = await repo.findById(inserted.id, projectA);
+      const row = await repo.findById(toRequestId(inserted.id), projectA);
       expect(row?.status).toBe('completed');
       expect(row?.completedAt?.toISOString()).toBe(completedAt.toISOString());
       expect(row?.lastPolledAt?.toISOString()).toBe(completedAt.toISOString());
     });
 
-    it('does not overwrite completed with failed (terminal-to-terminal also no-op)', async () => {
-      // Same row-immutability guarantee applies between any two
-      // terminal statuses. A buggy retry that re-classifies a
-      // completed request as failed must not be able to corrupt
-      // the source of truth.
+    it('returns false on terminal-to-terminal attempt (completed → failed)', async () => {
       const inserted = await repo.insert({ projectId: projectA, ...validBase() });
 
       const completedAt = new Date('2026-05-15T12:00:05Z');
       await repo.updateStatusAndPolled({
-        id: inserted.id,
+        id: toRequestId(inserted.id),
         status: 'completed',
         lastPolledAt: completedAt,
         completedAt,
       });
 
-      // Adversary attempts terminal-to-terminal overwrite.
-      await repo.updateStatusAndPolled({
-        id: inserted.id,
+      const applied = await repo.updateStatusAndPolled({
+        id: toRequestId(inserted.id),
         status: 'failed',
         lastPolledAt: new Date('2026-05-15T12:02:00Z'),
         completedAt: new Date('2026-05-15T12:02:00Z'),
       });
+      expect(applied).toBe(false);
 
-      const row = await repo.findById(inserted.id, projectA);
+      const row = await repo.findById(toRequestId(inserted.id), projectA);
       expect(row?.status).toBe('completed');
       expect(row?.completedAt?.toISOString()).toBe(completedAt.toISOString());
     });
 
-    it('omitting completedAt leaves an already-set completed_at intact', async () => {
-      // Regression guard: an in-flight update after terminal should never
-      // clobber completed_at. Drizzle's set({...}) writes only supplied
-      // keys, but a careless future change could break this.
-      const inserted = await repo.insert({ projectId: projectA, ...validBase() });
-      const completedAt = new Date('2026-05-15T12:00:05Z');
-      await repo.updateStatusAndPolled({
-        id: inserted.id,
+    it('returns false for unknown id (no row matches WHERE)', async () => {
+      // Distinguishes "wrong id" from "right id but terminal" at the
+      // caller (QueueService can short-circuit follow-up findById in
+      // the missing case).
+      const applied = await repo.updateStatusAndPolled({
+        id: toRequestId('33333333-3333-3333-3333-333333333333'),
         status: 'completed',
-        lastPolledAt: completedAt,
-        completedAt,
+        lastPolledAt: new Date(),
       });
-      // Second sweep ticks last_polled_at without re-setting completedAt.
-      await repo.updateStatusAndPolled({
-        id: inserted.id,
-        status: 'completed',
-        lastPolledAt: new Date('2026-05-15T12:30:00Z'),
-      });
-      const row = await repo.findById(inserted.id, projectA);
-      expect(row?.completedAt?.toISOString()).toBe(completedAt.toISOString());
+      expect(applied).toBe(false);
     });
   });
 
@@ -244,10 +238,10 @@ describe.skipIf(!POSTGRES_TEST_URL)('RequestsRepo (integration)', () => {
     it('returns true on first call, stamps metric_emitted_at', async () => {
       const inserted = await repo.insert({ projectId: projectA, ...validBase() });
 
-      const won = await repo.acquireMetricEmitLock(inserted.id);
+      const won = await repo.acquireMetricEmitLock(toRequestId(inserted.id));
       expect(won).toBe(true);
 
-      const row = await repo.findById(inserted.id, projectA);
+      const row = await repo.findById(toRequestId(inserted.id), projectA);
       expect(row?.metricEmittedAt).toBeInstanceOf(Date);
     });
 
@@ -256,9 +250,9 @@ describe.skipIf(!POSTGRES_TEST_URL)('RequestsRepo (integration)', () => {
       // sweeper both observe a transition, only one of them emits.
       const inserted = await repo.insert({ projectId: projectA, ...validBase() });
 
-      expect(await repo.acquireMetricEmitLock(inserted.id)).toBe(true);
-      expect(await repo.acquireMetricEmitLock(inserted.id)).toBe(false);
-      expect(await repo.acquireMetricEmitLock(inserted.id)).toBe(false);
+      expect(await repo.acquireMetricEmitLock(toRequestId(inserted.id))).toBe(true);
+      expect(await repo.acquireMetricEmitLock(toRequestId(inserted.id))).toBe(false);
+      expect(await repo.acquireMetricEmitLock(toRequestId(inserted.id))).toBe(false);
     });
 
     it('parallel attempts: exactly one wins (concurrency stress)', async () => {
@@ -269,14 +263,16 @@ describe.skipIf(!POSTGRES_TEST_URL)('RequestsRepo (integration)', () => {
       // for a read-then-write pattern) breaks loudly.
       const inserted = await repo.insert({ projectId: projectA, ...validBase() });
       const results = await Promise.all(
-        Array.from({ length: 20 }, () => repo.acquireMetricEmitLock(inserted.id)),
+        Array.from({ length: 20 }, () => repo.acquireMetricEmitLock(toRequestId(inserted.id))),
       );
       const winners = results.filter((r) => r === true);
       expect(winners).toHaveLength(1);
     });
 
     it('returns false for unknown id (no row → nothing to lock)', async () => {
-      const won = await repo.acquireMetricEmitLock('22222222-2222-2222-2222-222222222222');
+      const won = await repo.acquireMetricEmitLock(
+        toRequestId('22222222-2222-2222-2222-222222222222'),
+      );
       expect(won).toBe(false);
     });
   });

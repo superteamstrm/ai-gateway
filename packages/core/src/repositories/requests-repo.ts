@@ -1,4 +1,4 @@
-import { ProviderError } from '@ai-gateway/shared';
+import { type ProjectId, ProviderError, type RequestId } from '@ai-gateway/shared';
 import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import type { DbClient } from '../db/client.js';
 import type * as schema from '../db/schema/index.js';
@@ -12,7 +12,7 @@ export type InFlightStatus = 'queued' | 'in_progress';
 export type RequestStatus = InFlightStatus | TerminalStatus;
 
 export interface UpdateStatusInput {
-  readonly id: string;
+  readonly id: RequestId;
   readonly status: RequestStatus;
   /**
    * Must be supplied when `status` is terminal. `completed_at` reads
@@ -34,7 +34,7 @@ export interface RequestsRepo {
    * for both cases avoids leaking existence (ARCHITECTURE.md §6.3
    * design point #2 from D1).
    */
-  findById(id: string, projectId: string): Promise<RequestRow | null>;
+  findById(id: RequestId, projectId: ProjectId): Promise<RequestRow | null>;
 
   /**
    * Updates status + last_polled_at (+ completed_at if terminal) in one
@@ -54,11 +54,13 @@ export interface RequestsRepo {
    * primitives — terminal protection works at the row state level,
    * emit-lock works at the side-effect level.
    *
-   * Callers that need to know whether the UPDATE actually fired
-   * (e.g. for stale-observer logging) should add a follow-up
-   * `findById` or use a future Promise<boolean> variant.
+   * Returns `true` when the UPDATE matched (row was in-flight),
+   * `false` when terminal protection silently no-op'd the call —
+   * QueueService logs the false case as a stale-observer warning
+   * so operators can spot livelock between the route and the
+   * Stage 8 sweeper.
    */
-  updateStatusAndPolled(input: UpdateStatusInput): Promise<void>;
+  updateStatusAndPolled(input: UpdateStatusInput): Promise<boolean>;
 
   /**
    * Atomic single-writer lock for terminal-event metric emission.
@@ -73,7 +75,7 @@ export interface RequestsRepo {
    * the /v1/queue/status route and the Stage 8 sweeper —
    * documented in ARCHITECTURE.md §11.2.
    */
-  acquireMetricEmitLock(id: string): Promise<boolean>;
+  acquireMetricEmitLock(id: RequestId): Promise<boolean>;
 }
 
 export function createRequestsRepo(client: RequestsRepoDbClient): RequestsRepo {
@@ -115,10 +117,16 @@ export function createRequestsRepo(client: RequestsRepoDbClient): RequestsRepo {
       // already 'completed' / 'failed' / 'timeout' silently no-ops
       // here. Stage 8 sweeper relies on this to be safe to call on
       // any row regardless of current state.
-      await client.db
+      //
+      // RETURNING id is the cheapest way to know whether the UPDATE
+      // matched — saves a follow-up SELECT for callers that need the
+      // observability signal.
+      const result = await client.db
         .update(requests)
         .set(patch)
-        .where(and(eq(requests.id, input.id), inArray(requests.status, ['queued', 'in_progress'])));
+        .where(and(eq(requests.id, input.id), inArray(requests.status, ['queued', 'in_progress'])))
+        .returning({ id: requests.id });
+      return result.length > 0;
     },
 
     async acquireMetricEmitLock(id) {

@@ -1,0 +1,268 @@
+import {
+  type Clock,
+  NotFoundError,
+  ProviderError,
+  type RequestId,
+  TooEarlyError,
+  toRequestId,
+} from '@ai-gateway/shared';
+import type { Logger } from '../observability/logger.js';
+import { noopMetricsRecorder } from '../observability/metrics/noop.js';
+import type { MetricsRecorder } from '../observability/metrics/recorder.js';
+import type { QueueProvider } from '../providers/types.js';
+import type { RequestsRepo } from '../repositories/requests-repo.js';
+import {
+  type GetResultInput,
+  type GetResultOutput,
+  type GetStatusInput,
+  type GetStatusOutput,
+  type SubmitInput,
+  type SubmitOutput,
+  isTerminalStatus,
+  projectIdOf,
+} from './types.js';
+
+export interface QueueServiceOptions {
+  readonly provider: QueueProvider;
+  readonly requestsRepo: RequestsRepo;
+  /**
+   * Default fal.ai API key from `config.FAL_API_KEY` (mandatory env).
+   * Used when the project doesn't carry its own `falApiKey` override.
+   */
+  readonly defaultFalApiKey: string;
+  readonly clock: Clock;
+  readonly logger?: Logger;
+  /**
+   * Used in S9 to emit `gateway_requests_total` /
+   * `gateway_request_duration_seconds` on terminal transitions
+   * observed in `getStatus`. Defaults to noop so unit tests don't
+   * need to wire one explicitly.
+   */
+  readonly metrics?: MetricsRecorder;
+}
+
+/**
+ * Orchestrates the three queue operations on top of the provider
+ * abstraction and the `requests` table. Stage 5 — see
+ * ARCHITECTURE.md §6.2-§6.4.
+ *
+ * Single QueueService instance per process; per-call apiKey resolution
+ * happens here (CLAUDE.md project decision #2):
+ *
+ *   apiKey = project.falApiKey ?? config.FAL_API_KEY
+ *
+ * The provider doesn't know about projects — it just receives an
+ * already-resolved key.
+ */
+export class QueueService {
+  private readonly provider: QueueProvider;
+  private readonly requestsRepo: RequestsRepo;
+  private readonly defaultFalApiKey: string;
+  private readonly clock: Clock;
+  private readonly logger: Logger | undefined;
+  // Reserved for S9 — emit-lock + counter/histogram wiring. Stored now
+  // so the public constructor signature is stable across the S5/S9
+  // boundary.
+  protected readonly metrics: MetricsRecorder;
+
+  constructor(options: QueueServiceOptions) {
+    this.provider = options.provider;
+    this.requestsRepo = options.requestsRepo;
+    this.defaultFalApiKey = options.defaultFalApiKey;
+    this.clock = options.clock;
+    this.logger = options.logger;
+    this.metrics = options.metrics ?? noopMetricsRecorder;
+  }
+
+  /**
+   * POST /v1/queue/submit — section §6.2.
+   *
+   * Order of operations (open design decision #1 from D1, resolved
+   * "A"): provider.submit FIRST, then INSERT. Trade-off acknowledged
+   * — if INSERT fails after a successful submit, the provider job is
+   * orphaned. Mitigation lives in TODO #15 (Stage 8 sweeper). The
+   * alternative (INSERT 'pending' → submit → UPDATE 'queued') is
+   * safer but costs an extra round-trip in the hot path; ship the
+   * simpler version first.
+   */
+  async submit(input: SubmitInput): Promise<SubmitOutput> {
+    const apiKey = this.resolveApiKey(input.project);
+
+    const upstream = await this.provider.submit({
+      apiKey,
+      model: input.model,
+      input: input.input,
+      signal: input.signal,
+    });
+
+    let row: Awaited<ReturnType<RequestsRepo['insert']>>;
+    try {
+      row = await this.requestsRepo.insert({
+        projectId: projectIdOf(input.project),
+        provider: input.provider,
+        model: input.model,
+        externalId: upstream.requestId,
+        status: 'queued',
+        authSource: input.authSource,
+        statusUrl: upstream.statusUrl,
+        responseUrl: upstream.responseUrl,
+      });
+    } catch (err) {
+      // Provider call already succeeded → fal has a job we can't track.
+      // Surface as error log with cause; orphan-detection (TODO #15)
+      // handles the lifecycle. Re-throw so the route returns 502 —
+      // the client should NOT see a queued-success response if our
+      // book-keeping failed.
+      this.logger?.error(
+        {
+          provider: input.provider,
+          model: input.model,
+          externalId: upstream.requestId,
+          err,
+        },
+        'queue submit: provider call succeeded but DB insert failed (orphan)',
+      );
+      throw new ProviderError('Failed to persist accepted submission', { cause: err });
+    }
+
+    const requestId = toRequestId(row.id);
+    this.logger?.debug(
+      {
+        provider: input.provider,
+        model: input.model,
+        requestId,
+        externalId: upstream.requestId,
+        authSource: input.authSource,
+      },
+      'queue submit ok',
+    );
+
+    return {
+      requestId,
+      status: 'queued',
+      statusUrl: `/v1/queue/status/${requestId}`,
+      resultUrl: `/v1/queue/result/${requestId}`,
+    };
+  }
+
+  /**
+   * GET /v1/queue/status/:request_id — section §6.3.
+   *
+   * Lookup is tenant-scoped (cross-project → 404, same response as
+   * unknown id; ARCHITECTURE.md §6.3 / D1 design decision #2).
+   *
+   * Terminal rows return the cached status without re-polling fal.
+   * Non-terminal rows trigger a sync poll (D1 design decision #3 —
+   * sync-poll wins for client experience; throttle is TODO #16).
+   *
+   * S9 will add metric emission on transition-to-terminal here, using
+   * `requestsRepo.acquireMetricEmitLock`. The scaffolding is in
+   * place; counter/histogram calls land in S9.
+   */
+  async getStatus(input: GetStatusInput): Promise<GetStatusOutput> {
+    const row = await this.requestsRepo.findById(input.requestId, projectIdOf(input.project));
+    if (!row) throw new NotFoundError(`Request ${input.requestId} not found`);
+
+    // Already terminal — no need to bother fal again.
+    if (isTerminalStatus(row.status)) {
+      return this.toStatusDto(input.requestId, row.status);
+    }
+
+    // Non-terminal: sync-poll upstream.
+    const apiKey = this.resolveApiKey(input.project);
+    const upstream = await this.provider.pollStatus({
+      apiKey,
+      statusUrl: row.statusUrl,
+      signal: input.signal,
+    });
+
+    const now = this.clock.now();
+    const becameTerminal = isTerminalStatus(upstream.status);
+
+    const applied = await this.requestsRepo.updateStatusAndPolled({
+      id: input.requestId,
+      status: upstream.status,
+      lastPolledAt: now,
+      ...(becameTerminal ? { completedAt: now } : {}),
+    });
+
+    if (!applied) {
+      // Terminal-protection kicked in — another observer reached a
+      // terminal status between our findById and our UPDATE. The DB
+      // is now the source of truth; re-read it and return THAT,
+      // not the upstream view we just collected.
+      this.logger?.warn(
+        {
+          requestId: input.requestId,
+          observedStatus: upstream.status,
+        },
+        'queue getStatus: terminal-protection no-op (stale observer)',
+      );
+      const fresh = await this.requestsRepo.findById(input.requestId, projectIdOf(input.project));
+      if (!fresh) {
+        // Cannot happen in practice — the row existed at the start
+        // of this call. If it disappeared, surface as 404 rather
+        // than fabricating a status.
+        throw new NotFoundError(`Request ${input.requestId} not found`);
+      }
+      return this.toStatusDto(input.requestId, fresh.status);
+    }
+
+    return this.toStatusDto(input.requestId, upstream.status);
+  }
+
+  /**
+   * GET /v1/queue/result/:request_id — section §6.4.
+   *
+   * Returns 404 (NotFoundError) on missing/cross-project,
+   * 425 (TooEarlyError) when status is still 'queued' | 'in_progress',
+   * and fal's raw response output on 'completed'. For 'failed' /
+   * 'timeout' we throw NotFoundError today — there's no useful
+   * "result" to return for those terminal states on MVP. fal does
+   * carry diagnostic data for failed jobs that we may want to
+   * surface later; punt to a follow-up.
+   */
+  async getResult(input: GetResultInput): Promise<GetResultOutput> {
+    const row = await this.requestsRepo.findById(input.requestId, projectIdOf(input.project));
+    if (!row) throw new NotFoundError(`Request ${input.requestId} not found`);
+
+    if (row.status === 'queued' || row.status === 'in_progress') {
+      throw new TooEarlyError(
+        `Request ${input.requestId} not yet complete (status: ${row.status})`,
+      );
+    }
+    if (row.status !== 'completed') {
+      // failed | timeout — no result to fetch.
+      throw new NotFoundError(
+        `Request ${input.requestId} ended in ${row.status}; no result available`,
+      );
+    }
+
+    const apiKey = this.resolveApiKey(input.project);
+    const upstream = await this.provider.fetchResult({
+      apiKey,
+      responseUrl: row.responseUrl,
+      signal: input.signal,
+    });
+
+    return { output: upstream.output };
+  }
+
+  /**
+   * Resolves the per-call provider API key. Per-project override wins;
+   * otherwise the env default loaded by `config.FAL_API_KEY`
+   * (mandatory in `gateway/config.ts` since S1).
+   */
+  protected resolveApiKey(project: { readonly falApiKey: string | null }): string {
+    return project.falApiKey ?? this.defaultFalApiKey;
+  }
+
+  private toStatusDto(requestId: RequestId, status: GetStatusOutput['status']): GetStatusOutput {
+    return {
+      requestId,
+      status,
+      statusUrl: `/v1/queue/status/${requestId}`,
+      resultUrl: `/v1/queue/result/${requestId}`,
+    };
+  }
+}
