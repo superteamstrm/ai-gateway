@@ -341,8 +341,7 @@ ORDER BY (project_id, ts);
 
 | Ключ | Тип | TTL | Назначение |
 |---|---|---|---|
-| `jwt:{token_hash}` | String (JSON) | до `exp` JWT | Кэш валидации JWT |
-| `jwks:google` | String (JSON) | по `Cache-Control` | Публичные ключи JWKS |
+| `jwt:{token_hash}` | String (JSON) | до `exp` JWT | Кэш результата валидации JWT |
 | `apikey:{key_hash}` | String (JSON) | 60s | Кэш валидации API-ключа |
 | `project:{id}` | String (JSON) | 60s | Кэш записи проекта |
 | `pricing:{provider}:{model}` | String (JSON) | 5 min | Кэш цены модели |
@@ -453,7 +452,7 @@ GET /health/ready  # readiness
 4. Hit — используем результат.
 5. Miss:
    - Парсим header, берём `kid`.
-   - Грузим JWKS Google (Redis кэш `jwks:google`).
+   - Получаем нужный ключ из `jose.createRemoteJWKSet` (in-memory кэш, см. ниже).
    - **Верифицируем подпись RS256** через `jose.jwtVerify`. Обязательно.
    - Проверяем claims:
      - `exp` > now
@@ -467,7 +466,9 @@ GET /health/ready  # readiness
 6. Прикрепляем `AuthenticatedContext { project, source: 'jwt', user_id: token.sub }`.
 
 JWKS endpoint: `https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com`.
-Используем `jose.createRemoteJWKSet` — он сам кэширует.
+Кэш JWKS — **только in-memory** внутри `jose.createRemoteJWKSet` (один инстанс на процесс, TTL по `Cache-Control` ответа Google). В Redis JWKS **не кладём** — это публичные ключи, расходы на распределённый кэш не оправданы, а инвалидация по `kid` уже встроена в jose.
+
+Redis для JWT используется ровно одной строкой кэша: `jwt:{sha256(token)}` — это результат полной валидации (`AuthenticatedContext` или маркер "невалиден"), а не сами ключи.
 
 ### 7.2 API-ключи (бэкенды)
 
