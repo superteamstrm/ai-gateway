@@ -47,23 +47,30 @@ AI Gateway — единый прокси-сервер для AI-запросов
 ### 3.1 Где что лежит
 
 ```
-packages/shared/      — общие типы, схемы, ошибки
-packages/gateway/     — HTTP-сервис (Fastify)
-  src/routes/         — тонкие handlers (≤30 строк)
-  src/services/       — бизнес-логика
-  src/repositories/   — доступ к БД
-  src/providers/      — клиенты внешних провайдеров (fal.ai HTTP)
-  src/plugins/        — Fastify-плагины (auth, rate-limit, error)
-  src/config.ts       — env-парсинг через Zod
-packages/worker/      — фоновые задачи
+packages/shared/         — типы, схемы, ошибки. Без инфраструктуры.
+packages/core/           — бизнес-логика с инфраструктурой.
+  src/services/          — бизнес-логика
+  src/repositories/      — доступ к Postgres/ClickHouse
+  src/providers/         — HTTP-клиенты внешних провайдеров (fal.ai)
+packages/gateway/        — тонкий HTTP-слой (Fastify).
+  src/routes/            — тонкие handlers (≤30 строк)
+  src/plugins/           — auth, rate-limit, error
+  src/config.ts          — env-парсинг через Zod
+packages/worker/         — тонкий фоновый слой.
+  src/index.ts           — entry point, инициализация зависимостей
+  src/scheduler.ts       — cron-планировщик
+  src/jobs/              — тонкие job-функции
 ```
+
+Иерархия зависимостей: `shared → core → gateway`, `shared → core → worker`. Никаких циклов. `gateway` и `worker` друг про друга не знают.
 
 ### 3.2 Слои не пересекаются
 
-- Route → Service → Repository → DB
-- Никаких SQL вне `repositories/`.
-- Никаких `fetch()` к внешним провайдерам вне `providers/`.
+- Route → Service (`core`) → Repository (`core`) → DB.
+- Никакого SQL вне `core/repositories/`.
+- Никаких `fetch()` к внешним провайдерам вне `core/providers/`.
 - Route НЕ обращается к Repository напрямую — только через Service.
+- Job в `worker/` НЕ обращается к Repository напрямую — только через Service из `core`.
 
 ### 3.3 Запреты на структуру
 

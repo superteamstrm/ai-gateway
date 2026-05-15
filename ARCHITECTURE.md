@@ -134,20 +134,26 @@ pnpm workspaces. Пакеты в `packages/`.
 ├── CLAUDE.md
 │
 ├── packages/
-│   ├── shared/                 # общие типы, схемы, ошибки
-│   ├── gateway/                # HTTP-сервис
+│   ├── shared/                 # типы, схемы, ошибки — без инфраструктуры
+│   ├── core/                   # бизнес-логика с инфраструктурой
 │   │   └── src/
-│   │       ├── routes/         # тонкие handlers
-│   │       ├── services/       # бизнес-логика
-│   │       ├── repositories/   # доступ к БД
-│   │       ├── providers/      # fal.ai HTTP-клиент
-│   │       └── plugins/        # auth, rate-limit, error
-│   └── worker/                 # фоновые задачи
-│       └── src/jobs/
-│           ├── flush-stats.ts
-│           ├── poll-stale-jobs.ts
-│           ├── sync-fal-pricing.ts
-│           └── reconcile-fal-usage.ts
+│   │       ├── services/       # бизнес-логика (JWT, API-key, pricing, ...)
+│   │       ├── repositories/   # доступ к Postgres/ClickHouse
+│   │       └── providers/      # клиенты внешних провайдеров (fal.ai HTTP)
+│   ├── gateway/                # тонкий HTTP-слой
+│   │   └── src/
+│   │       ├── routes/         # тонкие handlers (≤30 строк)
+│   │       ├── plugins/        # auth, rate-limit, error
+│   │       └── config.ts       # env-парсинг через Zod
+│   └── worker/                 # тонкий фоновый слой
+│       └── src/
+│           ├── index.ts        # entry point, инициализация зависимостей
+│           ├── scheduler.ts    # cron-планировщик
+│           └── jobs/
+│               ├── flush-stats.ts
+│               ├── poll-stale-jobs.ts
+│               ├── sync-fal-pricing.ts
+│               └── reconcile-fal-usage.ts
 │
 ├── migrations/
 │   ├── postgres/
@@ -163,7 +169,23 @@ pnpm workspaces. Пакеты в `packages/`.
     └── nginx/
 ```
 
-### 4.1 `scripts/`
+### 4.1 Иерархия пакетов
+
+Жёсткое слоение без циклов:
+
+```
+shared ──► core ──► gateway
+                └─► worker
+```
+
+- **`shared`** — pure-TS типы, Zod-схемы, error-классы. Зависимостей на инфраструктуру (Postgres, Redis, ClickHouse, HTTP-клиенты) **нет**. Любая утилита, требующая сетевого/IO-доступа, идёт в `core`.
+- **`core`** — бизнес-логика и доступ к инфраструктуре: сервисы (`JwtService`, `ApiKeyService`, `PricingService`, `StorageService`, ...), репозитории (Drizzle ORM + Postgres, `@clickhouse/client`), провайдеры (HTTP-клиент fal.ai). Не знает про HTTP-фреймворк и cron.
+- **`gateway`** — тонкий HTTP-слой на Fastify: `routes/`, `plugins/`, `config.ts`. Импортирует сервисы из `core`. Никакого SQL, никаких `fetch` к внешним провайдерам — только через `core`.
+- **`worker`** — тонкий фоновый слой: `jobs/`, `scheduler.ts`, `index.ts`. Импортирует те же сервисы/репозитории/провайдеры из `core`. Никакой бизнес-логики внутри `jobs/` — только оркестрация: получить зависимости, вызвать сервис, обработать результат.
+
+`gateway` не знает про `worker` и наоборот, оба знают только про `core`. Это даёт переиспользование бизнес-логики, упрощает тестирование и оставляет возможность независимо масштабировать процессы.
+
+### 4.2 `scripts/`
 
 Операционные инструменты, **не часть приложений** (`gateway`/`worker`) и **не попадают** в их Docker-образы. Запускаются с машины разработчика или с CI-раннера из корня репозитория:
 
