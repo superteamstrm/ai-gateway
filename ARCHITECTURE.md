@@ -187,7 +187,7 @@ shared ──► core ──► gateway
 
 ### 4.2 `scripts/`
 
-Операционные инструменты, **не часть приложений** (`gateway`/`worker`) и **не попадают** в их Docker-образы. Запускаются с машины разработчика или с CI-раннера из корня репозитория:
+Операционные инструменты в виде workspace-пакета `@ai-gateway/scripts` для управления зависимостями (`@ai-gateway/core`, `zod`, `tsx`). **Не попадают** в Docker-образы `gateway` / `worker` (исключены через `.dockerignore`). Запускаются с машины разработчика или с CI-раннера из корня репозитория:
 
 ```bash
 pnpm tsx scripts/create-api-key.ts --project-id <uuid> --label <label>
