@@ -153,11 +153,31 @@ pnpm workspaces. Пакеты в `packages/`.
 │   ├── postgres/
 │   └── clickhouse/
 │
+├── scripts/                    # операционные скрипты (CLI, миграции CH)
+│   ├── create-api-key.ts
+│   └── migrate-clickhouse.ts
+│
 └── ops/
     ├── grafana/
     ├── prometheus/
     └── nginx/
 ```
+
+### 4.1 `scripts/`
+
+Операционные инструменты, **не часть приложений** (`gateway`/`worker`) и **не попадают** в их Docker-образы. Запускаются с машины разработчика или с CI-раннера из корня репозитория:
+
+```bash
+pnpm tsx scripts/create-api-key.ts --project-id <uuid> --label <label>
+pnpm tsx scripts/migrate-clickhouse.ts
+```
+
+Зависимости и правила:
+
+- `tsx` — в корневом `devDependencies`.
+- Скрипты импортируют только из workspace-пакетов (`@ai-gateway/shared`, при необходимости — общие утилиты подключения к БД).
+- Никаких бизнес-фич в `scripts/`: только тонкие обёртки над сервисами/репозиториями или одноразовые операции (миграции, бэкфилы).
+- Конфигурация — через те же env-переменные и `config.ts`, что и приложения. Никаких параллельных способов чтения env.
 
 ---
 
