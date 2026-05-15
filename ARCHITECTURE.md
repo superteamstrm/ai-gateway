@@ -307,6 +307,19 @@ CREATE TABLE billing_reconciliation (
 
 ### 5.2 ClickHouse (аналитика)
 
+#### `_migrations` — трекинг применённых миграций
+
+```sql
+CREATE TABLE _migrations (
+  name       String,
+  applied_at DateTime DEFAULT now()
+)
+ENGINE = MergeTree
+ORDER BY applied_at;
+```
+
+Миграции — `.sql` файлы в `migrations/clickhouse/` с timestamp-prefix именами (`0000_*.sql`, `0001_*.sql`, ...). Раннер — `packages/core/src/clickhouse/migrate.ts`: создаёт `_migrations` если нет, читает файлы, фильтрует уже применённые по `name`, выполняет multi-statement (split по `--> statement-breakpoint`, как у Drizzle для консистентности), INSERT в `_migrations` сразу после успеха. ClickHouse не имеет настоящих транзакций — если `INSERT _migrations` упадёт после успешной миграции, повторный запуск увидит схему уже применённой и попытается ещё раз. На MVP принимаем (миграции idempotent через `IF NOT EXISTS`).
+
 #### `request_events`
 
 ```sql
@@ -344,10 +357,11 @@ ORDER BY (project_id, ts);
 | `jwt:{token_hash}` | String (JSON) | до `exp` JWT | Кэш результата валидации JWT |
 | `apikey:{key_hash}` | String (JSON) | 60s | Кэш валидации API-ключа |
 | `project:{id}` | String (JSON) | 60s | Кэш записи проекта |
-| `pricing:{provider}:{model}` | String (JSON) | 5 min | Кэш цены модели |
+| `pricing:{provider}:{model}` | String (JSON) | 5 min | Кэш positive цены модели |
+| `pricing:unpriced:{provider}:{model}` | String (literal `null`) | 60s | Negative cache — модель отсутствует в `pricing`. На транзит unpriced → priced ключ удаляется в `PricingService.getPrice` (см. §8.2). |
 | `fal:storage:token` | String (JSON) | ~50 min | Токен для загрузки в fal storage |
 | `ratelimit:{project_id}` | Sorted Set | sliding 60s | Rate limit per project |
-| `stats:buffer` | List | — | Буфер событий перед флашем |
+| `stats:buffer` | List | — | Буфер `RequestEvent` (JSON), `LPUSH` от gateway (awaitable, 50ms timeout, swallow на overflow/dead Redis), `LPOP COUNT` батчами от worker. Overflow guard: `LLEN >= 100000` → drop + `stats_emit_failed_total{reason='buffer_overflow'}`. |
 
 ---
 
@@ -555,13 +569,25 @@ Auth-плагин регистрируется через Fastify `app.register(
 
 ### 8.2 Расчёт стоимости
 
-При завершении запроса:
-1. Ищем активную запись в `pricing` (последняя по `effective_from <= now()`).
-2. Считаем по `unit`:
-   - `image` × выходных изображений
-   - `megapixel` × мегапикселей
-   - `second` × длительности генерации
-3. Не найдена — `is_unpriced=1, cost_usd=NULL`. Алерт.
+`PricingService.getPrice(provider, model)` ищет активную запись в `pricing` (последняя по `effective_from <= now()`) с positive cache (`pricing:*` TTL 5 мин) и negative cache (`pricing:unpriced:*` TTL 1 мин). На transition unpriced → priced (модель появилась в `pricing` после ранее закэшированного `null`) negative ключ удаляется в момент SET'а positive.
+
+`PricingService.calculateCost(price, usage)` возвращает union-тип:
+
+```ts
+const PriceUnit = z.enum(['image', 'megapixel', 'second', 'token']);
+
+type CostCalculation =
+  | { costUsd: string; isUnpriced: false; errorReason: null }
+  | { costUsd: null;   isUnpriced: true;  errorReason: 'no_price' | `missing_metric:${PriceUnit}` };
+```
+
+Всё через **Decimal.js** (никаких `number`/float). Multiplication по `unit`:
+- `image` × `usage.numImagesOutput`
+- `megapixel` × `usage.megapixels` (Decimal string)
+- `second` × `usage.seconds` (Decimal string)
+- `token` × `usage.tokens`
+
+Отсутствие соответствующей метрики в `usage` → `errorReason: 'missing_metric:<unit>'`, `costUsd: null`, событие пишется с `is_unpriced=1`. Отсутствие price → `errorReason: 'no_price'`, метрика `pricing_unpriced_total{provider}` инкрементится в `getPrice` (не в `calculateCost`).
 
 ### 8.3 Сверка с fal Usage API
 
@@ -677,14 +703,32 @@ queued (POST /submit) → in_progress → completed (terminal)
 
 ### 11.2 Метрики Prometheus
 
-- `gateway_requests_total{project, provider, model, status, auth_source}`
-- `gateway_request_duration_seconds`
-- `gateway_active_connections`
-- `gateway_auth_cache_hits_total{type=jwt|api_key}`
-- `gateway_provider_errors_total{provider}`
-- `gateway_image_upload_bytes_total{project}`
-- `worker_jobs_processed_total{job_name, status}`
-- `worker_stats_buffer_size`
+Сервисы не зависят от prom-client напрямую. Они принимают `MetricsRecorder` через конструктор:
+
+```ts
+export interface MetricsRecorder {
+  inc(name: string, labels?: Record<string, string>): void;
+}
+```
+
+Stage 3 предоставляет `noopMetricsRecorder` (truly no-op, для тестов) и `createPinoMetricsRecorder(logger)` (продакшен-дефолт, пишет `debug` события — даёт видимость без Prometheus). Stage 11 добавит `createPrometheusMetricsRecorder(registry)`; callers не меняются.
+
+**Cardinality discipline**: `labels` keys и values — bounded enums. Разрешено: `reason`, `unit`, `provider`, `status`, `auth_source`. **Запрещено**: `project_id`, `request_id`, `model`, любые UUID/unbounded строки. Высокая cardinality убивает Prometheus TSDB.
+
+Известные метрики (Stage 3 эмиттит первые 5, Stage 11 добавит остальные):
+
+| Metric | Labels | Источник |
+|---|---|---|
+| `pricing_unpriced_total` | `provider` | PricingService |
+| `stats_emit_failed_total` | `reason` ('redis_timeout', 'redis_error', 'buffer_overflow', 'serialization_error') | StatsBuffer |
+| `worker_stats_repush_total` | — | ClickHouseStatsWriter |
+| `worker_stats_data_loss_total` | — | ClickHouseStatsWriter |
+| `stats_shutdown_flush_failed_total` | `reason` ('timeout') | Gateway onClose hook |
+| `gateway_requests_total` | `provider`, `status`, `auth_source` | Stage 5+ |
+| `gateway_request_duration_seconds` | (histogram) | Stage 5+ |
+| `gateway_auth_cache_hits_total` | `type` ('jwt'\|'api_key') | Stage 5+ |
+| `gateway_provider_errors_total` | `provider` | Stage 5+ |
+| `worker_jobs_processed_total` | `job_name`, `status` | Stage 8+ |
 
 ### 11.3 Sentry
 
@@ -813,10 +857,18 @@ GitHub Actions:
 - [ ] Тесты на оба пути (JWT с реальным RS256 keypair и моком JWKS; API-key — реальный Postgres `gateway_test` + реальный Redis).
 
 ### Этап 3: Pricing + ClickHouse
-- [ ] Миграции `pricing`, `request_events`.
-- [ ] PricingService с кэшем.
-- [ ] Stats buffer + ClickHouse-writer.
-- [ ] Тесты.
+- [ ] ClickHouse client + Decimal.js + `MetricsRecorder` interface (`observability/metrics/`).
+- [ ] CH migration runner (`clickhouse/migrate.ts`) с `_migrations` tracking + smoke-test (re-run = no-op).
+- [ ] `request_events` schema (миграция `0000_request_events.sql`) + CLI wiring (`scripts/migrate-clickhouse.ts`, root `migrate:clickhouse[:test]`, `migrate:all`, `migrate:test:all`).
+- [ ] CH test helpers (`clickhouse/testing.ts`: `connectTestClickHouse`, `truncateAllClickHouseTables` с исключением `_migrations`).
+- [ ] Drizzle-схема `pricing` + миграция `0001_*.sql`.
+- [ ] `PricingRepo.findActive(provider, model)` (integration test против gateway_test).
+- [ ] `PricingService` с positive/negative cache (DEL unpriced при transition), Decimal.js `calculateCost` с `errorReason` union.
+- [ ] `lpopBatch` Redis-утилита (`cache/lpop-batch.ts`) с feature-detect count→loop fallback.
+- [ ] `StatsBuffer.emit` (50ms timeout через `Promise.race`, swallow errors, overflow guard, `MetricsRecorder` через DI).
+- [ ] `ClickHouseStatsWriter` (batched LPOP через `lpopBatch`, INSERT, re-push на CH-error, data_loss reporting на re-push fail).
+- [ ] Gateway onClose hooks (LIFO: db → redis → statsWriter; sub-timeout 5s для drain, swallow + metric).
+- [ ] `installShutdownHandlers` (SIGTERM/SIGINT в `index.ts`, 15s overall timeout через `setTimeout.unref()`, exit injected для тестов).
 
 ### Этап 4: Provider abstraction + fal.ai
 - [ ] Interface `Provider`.

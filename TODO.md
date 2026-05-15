@@ -28,3 +28,31 @@ should bring it back into scope.
   signature stays the same; only the implementation moves from
   `await repo.updateLastUsed(id)` to `await redis.xadd(...)` + a worker job
   consuming the stream.
+
+## StatsWriter re-push нарушает FIFO буфера
+
+- **Now**: при ошибке INSERT в ClickHouse `ClickHouseStatsWriter` делает
+  best-effort `LPUSH` обратно в `stats:buffer`. Эти события попадают в
+  ГОЛОВУ списка, тогда как `LPOP` уже мог забрать более новые события из
+  головы первым. FIFO нарушается.
+- **Trigger**: появятся события с зависимым порядком (например, start/complete
+  пары с парной обработкой даунстримом).
+- **Plan**: dead-letter list (`stats:buffer:dead`) с отдельным worker job
+  для retry, либо Redis Streams (нативная гарантия порядка + acknowledgement).
+- **Текущий impact**: нулевой. ClickHouse сортирует строки по `ts` в
+  `ORDER BY (project_id, ts)`, и downstream аналитика всё равно агрегирует по
+  временным окнам — порядок прихода батча в CH не имеет значения.
+
+## StatsBuffer.emit теряет события при недоступности Redis
+
+- **Now**: на любую ошибку Redis (`redis_timeout`, `redis_error`,
+  `buffer_overflow`, `serialization_error`) `StatsBuffer.emit` swallow'ит
+  ошибку и инкрементит `stats_emit_failed_total{reason=…}`. Событие
+  утеряно.
+- **Trigger**: `rate(stats_emit_failed_total{reason='redis_error'})`
+  устойчиво выше X событий/минута в проде (точное X определим, когда увидим
+  baseline).
+- **Plan**: writeahead log на диск (append-only файл с ротацией) либо
+  прямой fallback INSERT в ClickHouse в обход буфера.
+- **Текущий impact**: статистика неполная при инциденте Redis, но **запросы
+  не теряются** (метрика гейтит только observability, не критический путь).
