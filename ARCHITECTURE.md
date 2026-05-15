@@ -271,16 +271,20 @@ CREATE INDEX idx_pricing_lookup
 
 ```sql
 CREATE TABLE requests (
-  id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  project_id        UUID NOT NULL REFERENCES projects(id),
-  provider          TEXT NOT NULL,
-  model             TEXT NOT NULL,
-  external_id       TEXT,                  -- fal request_id
-  status            TEXT NOT NULL,
-  auth_source       TEXT NOT NULL,         -- 'jwt' | 'api_key'
-  created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  completed_at      TIMESTAMPTZ,
-  last_polled_at    TIMESTAMPTZ
+  id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  project_id          UUID NOT NULL REFERENCES projects(id),
+  provider            TEXT NOT NULL,
+  model               TEXT NOT NULL,
+  external_id         TEXT,                                       -- провайдер's request_id
+  status              TEXT NOT NULL,
+  auth_source         TEXT NOT NULL,                              -- 'jwt' | 'api_key'
+  status_url          TEXT NOT NULL,                              -- от fal как есть, не реконструируем
+  response_url        TEXT NOT NULL,                              -- от fal как есть
+  provider_metadata   JSONB NOT NULL DEFAULT '{}'::jsonb,         -- резерв под провайдер-специфику
+  metric_emitted_at   TIMESTAMPTZ,                                -- single-emit guard (см. §11.2)
+  created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  completed_at        TIMESTAMPTZ,
+  last_polled_at      TIMESTAMPTZ
 );
 
 CREATE INDEX idx_requests_status
@@ -289,6 +293,11 @@ CREATE INDEX idx_requests_project
   ON requests(project_id, created_at DESC);
 CREATE INDEX idx_requests_external_id ON requests(external_id);
 ```
+
+**О колонках**:
+- `status_url` / `response_url` — explicit TEXT NOT NULL, потому что обе обязательны для poll/result flow и используются на каждом запросе. Хранение в JSONB означало бы лишнюю валидацию-на-чтении и потерю типизации. **Никогда не реконструируем URL сами**: fal канонизирует app_id (`fal-ai/flux/dev` → `fal-ai/flux`), и наш реконструированный URL может вернуть 405. Подробности — `docs/fal-api-notes.md`.
+- `provider_metadata` — JSONB-карман для всего, что специфично провайдеру и не нужно типизированно (логи, queue_position, и т.п. при добавлении Replicate / других provider'ов). На MVP пустой объект.
+- `metric_emitted_at` — NULL до первого emit, NOW() после. Защита от двойного emit между `/v1/queue/status` route'ом и Stage 8 sweeper'ом. Single-writer pattern через atomic `UPDATE ... WHERE metric_emitted_at IS NULL RETURNING id` (см. §11.2).
 
 #### `billing_reconciliation` — результат сверки с fal Usage API
 
@@ -406,7 +415,10 @@ Content-Type: application/json
 **Внутренняя бухгалтерия**: на submit мы сохраняем в `requests` table:
 - `id` — наш UUID (показываем клиенту в `request_id`)
 - `external_id` — UUID от fal (его `request_id` в ответе)
-- `status_url` / `response_url` — URL'ы, которые fal вернул. Хранятся в `requests.metadata JSONB` (см. §5.1). **Никогда не реконструируем URL сами**: fal канонизирует app_id (`fal-ai/flux/dev` → `fal-ai/flux`), и наш реконструированный URL может вернуть 405. Подробности — `docs/fal-api-notes.md`.
+- `status_url` / `response_url` — TEXT NOT NULL columns. URL'ы, которые fal вернул, хранятся как есть (см. §5.1).
+- `provider_metadata` — JSONB-карман на резерв (пустой объект на MVP).
+
+**Resolve `apiKey`**: `apiKey = project.fal_api_key ?? config.FAL_API_KEY`. `FAL_API_KEY` обязателен в env (`z.string().min(1)`); без него процесс не стартует. Per-project override через `projects.fal_api_key` — опциональный (см. §12 и §16, вопрос 2).
 
 ### 6.3 Get status
 
@@ -742,8 +754,28 @@ provider.submit({ apiKey: project.falApiKey ?? DEFAULT_FAL_API_KEY, model, input
 Раз в 5 минут:
 - Выбирает requests со `status IN ('queued', 'in_progress')`, `created_at < now() - 10min`, `last_polled_at IS NULL OR < now() - 5min`.
 - Опрашивает статус у fal.ai.
-- Обновляет Postgres, эмитит метрику при терминальном статусе.
+- Обновляет Postgres, эмитит метрику при терминальном статусе (через тот же emit-lock, см. §11.2).
 - Таймаутит requests старше 1 часа → `status='timeout'`.
+
+### 10.5 Error envelope контракт
+
+Все ошибки, идущие наружу через `gateway/plugins/error.ts`, имеют единый shape:
+
+```json
+{ "error": { "code": "VALIDATION", "message": "..." } }
+```
+
+**Никогда** в response body:
+- `cause` (Error.cause из AppError) — может содержать stack trace / внутренние детали.
+- `stack`.
+- Произвольные поля из `err.cause` (включая body провайдера, request payload).
+
+**Всегда** в `request.log`:
+- AppError 5xx → `request.log.error({ err, cause: err.cause }, message)`.
+- AppError 4xx → `request.log.warn({ err }, message)` (без cause — обычно валидационная диагностика, шум для алертов).
+- Unknown error → `request.log.error({ err }, 'Unhandled error')` (генерим `INTERNAL_ERROR` envelope).
+
+Это разделение обеспечивает Sentry pickup (через pino → Sentry transport на Stage 11) с полным контекстом без утечек наружу.
 
 ---
 
@@ -778,10 +810,26 @@ Stage 3 предоставляет `noopMetricsRecorder` (truly no-op, для т
 | `worker_stats_repush_total` | — | ClickHouseStatsWriter |
 | `worker_stats_data_loss_total` | — | ClickHouseStatsWriter |
 | `stats_shutdown_flush_failed_total` | `reason` ('timeout') | Gateway onClose hook |
-| `gateway_requests_total` | `provider`, `status`, `auth_source` | Stage 5+ |
-| `gateway_request_duration_seconds` | (histogram) | Stage 5+ |
+| `gateway_requests_total` | `provider`, `status` (terminal), `auth_source` | Stage 5+ |
+| `gateway_request_duration_seconds` | `provider`, `status` (histogram) | Stage 5+ |
 | `gateway_auth_cache_hits_total` | `type` ('jwt'\|'api_key') | Stage 5+ |
 | `gateway_provider_errors_total` | `provider` | Stage 5+ |
+
+**Single-emit guard для terminal-метрик** (`gateway_requests_total`, `gateway_request_duration_seconds`):
+
+И `/v1/queue/status` route, и Stage 8 sweeper наблюдают transition в terminal status. Чтобы один и тот же request не учитывался дважды, обе точки emit'а закрыты single-writer pattern на колонке `requests.metric_emitted_at`:
+
+```sql
+UPDATE requests
+SET metric_emitted_at = NOW()
+WHERE id = $1 AND metric_emitted_at IS NULL
+RETURNING id;
+```
+
+- Возвращена строка → мы выиграли race → эмитим counter+histogram.
+- Пусто → другой writer уже emit'нул → пропускаем.
+
+Запрос атомарен на уровне Postgres MVCC. Repo экспонирует это как `acquireMetricEmitLock(id): Promise<boolean>`.
 | `worker_jobs_processed_total` | `job_name`, `status` | Stage 8+ |
 
 ### 11.3 Sentry
@@ -936,8 +984,24 @@ GitHub Actions:
 - [ ] **Без** retries для `submit` (non-idempotent, §10.3).
 
 ### Этап 5: Queue endpoints
-- [ ] `/v1/queue/submit`, `/status`, `/result`.
-- [ ] Полный flow с тестами.
+- [ ] D1: docs — explicit URL columns + provider_metadata + metric_emitted_at + error envelope contract + FAL_API_KEY mandatory (this commit).
+- [ ] S1: `FAL_API_KEY` mandatory env var в `gateway/config.ts` (Zod `.min(1)`, процесс не стартует без него).
+- [ ] S2: error plugin — `request.log.error/warn` для AppError с `cause`, response body unchanged (`{ error: { code, message } }`).
+- [ ] S3: `requests` Drizzle schema + миграция + `RequestsRepo` (`create`, `findById(id, projectId)`, `updateStatusAndPolled`, `acquireMetricEmitLock`).
+- [ ] S4: `TooEarlyError` (425/`TOO_EARLY`) в `shared/errors/`.
+- [ ] S5: `Clock` interface в `shared/clock.ts` + `QueueService` (`submit`/`getStatus`/`getResult`).
+- [ ] S6: route `POST /v1/queue/submit` + integration test.
+- [ ] S7: route `GET /v1/queue/status/:id` + integration test.
+- [ ] S8: route `GET /v1/queue/result/:id` + integration test.
+- [ ] S9: метрики `gateway_requests_total` + `gateway_request_duration_seconds`, single-emit guard через `acquireMetricEmitLock`.
+- [ ] S10: live e2e smoke (`AGW_LIVE_API_KEY` default path + `FIREBASE_JWT_FOR_LIVE_TEST` дополнительный JWT path).
+- **Не в Stage 5**: `/v1/images/upload` (Stage 6), rate limiting (Stage 7), poll-stale-jobs (Stage 8), cancel endpoint (deferred).
+- **Открытые решения** (закрыты до старта S5):
+  1. Write-order: `provider.submit → INSERT` (orphan risk → TODO #15).
+  2. Cross-project access → 404 (info-hiding).
+  3. `/status` sync-poll fal (Redis throttle → TODO #16).
+  4. MetricsRecorder вызывается уже в S9 (Prometheus экспортер — Stage 11).
+  5. `RequestId` branded type — переиспользуем из `shared/ids/`.
 
 ### Этап 6: Image upload через fal storage
 - [ ] StorageService с кэшем токена.
@@ -995,7 +1059,7 @@ GitHub Actions:
 | # | Вопрос | Решение |
 |---|---|---|
 | 1 | `aud` в Firebase JWT | Каждое приложение в своём Firebase-проекте, `aud` = Firebase project ID. |
-| 2 | API-ключи fal.ai | Один общий `FAL_API_KEY` в env. Поле `projects.fal_api_key` опционально переопределяет. |
+| 2 | API-ключи fal.ai | `FAL_API_KEY` — **mandatory env var** (без него процесс не стартует). Поле `projects.fal_api_key` — опциональный per-project override; разрешает onboarding нового проекта без admin-вмешательства. Route resolves `apiKey = project.fal_api_key ?? config.FAL_API_KEY`. |
 | 3 | Pricing | Автосинхронизация из fal Pricing API ежедневно. Ручной override через `source='manual'`. |
 | 4 | Аутентификация | Два механизма: Firebase JWT для мобилок, наши API-ключи (`agw_live_*`) для бэкендов. Маршрутизация по префиксу токена. |
 | 5 | Firebase App Check | Отложено. Решение позже. |

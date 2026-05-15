@@ -195,6 +195,50 @@ should bring it back into scope.
 - **Текущий impact**: нулевой. Дополнительный consumer запустит
   миграцию в момент его создания.
 
+## Submit orphan detection — fal job без DB row
+
+- **Now**: Stage 5 идёт по варианту "provider.submit → INSERT requests"
+  (see Stage 5 plan, open point #1). Если INSERT падает после
+  успешного `provider.submit`, у fal остаётся job, который мы
+  оплатили, но у нас нет соответствующей строки в `requests` →
+  оркестрация невозможна, `poll-stale-jobs` его не найдёт (он
+  выбирает по `status IN ('queued', 'in_progress')`).
+- **Trigger**: Stage 8 worker. Параллельно — если в проде увидим
+  divergence между `submit success count` (provider-side) и
+  `requests INSERT count` (DB-side).
+- **Plan**: новая job `detect-orphan-fal-jobs` (раз в 15 мин)
+  — `GET https://queue.fal.run/<...listing endpoint...>` или
+  scan последних submit-логов provider'а; cross-reference с
+  `requests.external_id`. Что не нашлось — эмитим
+  `worker_orphan_fal_jobs_total{provider}` + структурированный
+  error log для алерта оператора. На MVP delete не делаем
+  (TTL fal storage сам подтянет).
+- **Текущий impact**: нулевой пока INSERT не падает. Postgres-сосед
+  локально, p99 INSERT <5ms, вероятность edge-case низкая, но
+  ненулевая в долгосрочной перспективе.
+
+## `/v1/queue/status` aggressive-polling — Redis throttle
+
+- **Now**: Stage 5 sync-poll'ит fal на каждом `/v1/queue/status`
+  вызове для non-terminal requests. ARCHITECTURE.md §10.2
+  рекомендует клиенту backoff 2s/4s/8s/16s, далее 30s — но
+  ничего не запрещает клиенту опрашивать чаще. Без throttle
+  агрессивный клиент может амплифицировать нагрузку на fal в
+  N× (N = частота клиента).
+- **Trigger**: один из:
+  - наблюдение в проде: rate(`gateway_requests_total{status='queued'}`
+    per project) > 30 req/min на конкретном `request_id`.
+  - первая жалоба от fal на превышение rate limit'а с нашей стороны.
+- **Plan**: в `QueueService.getStatus`, перед вызовом
+  `provider.pollStatus`, прочитать `status:throttle:{request_id}`
+  из Redis. Если есть свежий cached status — вернуть его (TTL ~2s).
+  Если нет — вызвать pollStatus, записать результат с TTL 2s.
+  Эффект: даже при 100 req/sec от клиента, fal видит максимум
+  1 запрос в 2с per request_id. Sliding-window throttle на
+  project_id — отдельная история (Stage 7 RateLimitService).
+- **Текущий impact**: пилотный клиент (Cleaner Pro) ожидается
+  с разумным polling — пока не делаем.
+
 ## StatsBuffer.emit теряет события при недоступности Redis
 
 - **Now**: на любую ошибку Redis (`redis_timeout`, `redis_error`,
