@@ -140,6 +140,27 @@ should bring it back into scope.
 - **Open question**: rotation strategy if `FAL_KEY_ENCRYPTION_KEY`
   itself needs to be rotated. Defer until override exists.
 
+## Error code `TIMEOUT` is ambiguous across surfaces
+
+- **Now**: `TimeoutError (504, code='TIMEOUT')` is the single class for
+  every wall-time-exceeded scenario. Today it's only used for outbound
+  `fetch` calls to fal (provider timeout), but the code name doesn't
+  carry that context.
+- **Trigger**: a second distinct timeout scenario lands — most likely
+  Stage 6 (image upload to fal storage has its own per-call timeout
+  expectation that's different from queue ops) or Stage 9 (cron-job
+  budgets for sync-fal-pricing / reconcile-fal-usage need their own
+  failure semantics that operators page on differently).
+- **Plan**: split into named codes — `PROVIDER_TIMEOUT` (any fetch to
+  an external provider), `STORAGE_TIMEOUT` (fal storage upload),
+  `JOB_TIMEOUT` (our own scheduled tasks). Add specific classes
+  (`ProviderTimeoutError`, etc.) that all extend `TimeoutError` for
+  backward-compatible catch behavior. Keep `TimeoutError` as the base
+  so existing `instanceof TimeoutError` checks continue to work.
+- **Текущий impact**: нулевой — single use site means no ambiguity in
+  alerts yet. Adding the dimension when there's literally one bucket
+  would be premature.
+
 ## `assertSameOrigin` / `retryFetch` / `computeBackoffMs` живут в провайдер-локальном helpers.ts
 
 - **Now**: Stage 4 кладёт эти три helper-функции в
