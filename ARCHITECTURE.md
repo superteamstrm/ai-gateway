@@ -526,6 +526,19 @@ Sliding window 60 секунд через Redis Sorted Set.
 - На превышение — `429` + `Retry-After`.
 - Лимит **общий** для проекта (JWT и API-key суммируются).
 
+### 7.5 Область применения
+
+Auth-плагин регистрируется через Fastify `app.register(authPlugin, { prefix: '/v1' })`. Покрытие:
+
+| Маршрут | Auth |
+|---|---|
+| `GET /health` | публичный |
+| `GET /health/ready` | публичный |
+| `*/v1/*` | обязателен `Authorization: Bearer <token>` |
+| `GET /metrics` (Prometheus, появится в §11) | публичный, защищён сетевым уровнем (bind на loopback / приватная сеть) |
+
+Маршрутизация JWT vs API-key — по префиксу токена: `agw_live_` или `agw_test_` → `ApiKeyService`, иначе → `JwtService`. Префиксная маршрутизация **в плагине**, не в роутах — роуты не знают, как клиент аутентифицирован, кроме `request.authContext.source`.
+
 ---
 
 ## 8. Pricing и биллинг
@@ -752,6 +765,20 @@ GitHub Actions:
 - Вынести БД на отдельные машины.
 - Перенести Postgres на Ubicloud / Neon.
 
+### 13.6 Seeds
+
+Три уровня данных, три способа загрузки:
+
+| Слой | Инструмент | Идемпотентность |
+|---|---|---|
+| Тесты | программные фикстуры в `beforeEach` (insert → TRUNCATE → insert) | гарантирована изоляцией тестов |
+| Dev (local) | `pnpm tsx scripts/seed-dev.ts` | `INSERT ... ON CONFLICT DO NOTHING` |
+| Prod | ручной SQL на хосте через `psql` (этап 13 Pilot) | на стороне оператора |
+
+`seed-dev.ts` создаёт **только предсказуемые dev-проекты** (например, `dev-firebase-app`, `dev-server-app`) с фиксированными UUID, и генерит по одному `agw_test_*` ключу на проект, выводя plaintext один раз. Реальные production-проекты в скрипте **не закодированы** — иначе риск случайного выкатывания тестовых ключей в прод.
+
+На MVP первые prod-проекты (включая Cleaner Pro) добавляются вручную SQL'ем в момент пилота. Когда появится веб-админка (вне MVP), сидинг dev-окружения переедет туда.
+
 ---
 
 ## 14. План разработки
@@ -773,12 +800,17 @@ GitHub Actions:
 - [ ] Dockerfile (multi-stage) для `gateway` и `worker`.
 
 ### Этап 2: Auth (JWT + API-key)
-- [ ] Миграции `projects`, `api_keys`.
-- [ ] JwtService с кэшем.
-- [ ] ApiKeyService с кэшем.
-- [ ] Скрипт `create-api-key`.
-- [ ] Plugin `auth` (маршрутизация по префиксу).
-- [ ] Тесты на оба пути.
+- [ ] Drizzle ORM + drizzle-kit, фабрика `createDbClient`.
+- [ ] Drizzle-схемы `projects`, `api_keys` + первая миграция (через `drizzle-kit generate`).
+- [ ] `pnpm migrate` и `pnpm migrate:test` поверх `gateway` / `gateway_test`.
+- [ ] Helpers для test DB (`connectTestDb`, `truncateAllTables`) + `beforeEach` truncate во всех integration-тестах.
+- [ ] Redis-фабрика `createRedisClient`.
+- [ ] `JwtService` с in-memory JWKS-кэшем (`jose.createRemoteJWKSet`) и Redis-кэшем результата.
+- [ ] `ApiKeyService` с SHA-256 хэшем и Redis-кэшем.
+- [ ] `scripts/create-api-key.ts` CLI.
+- [ ] `scripts/seed-dev.ts` — dev-проекты, идемпотентно (см. §13.6).
+- [ ] Fastify plugin `auth` + глобальный error handler `AppError → HTTP`.
+- [ ] Тесты на оба пути (JWT с реальным RS256 keypair и моком JWKS; API-key — реальный Postgres `gateway_test` + реальный Redis).
 
 ### Этап 3: Pricing + ClickHouse
 - [ ] Миграции `pricing`, `request_events`.
