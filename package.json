@@ -18,7 +18,8 @@
     "test:watch": "vitest",
     "migrate": "pnpm --filter @ai-gateway/core migrate",
     "migrate:test": "pnpm --filter @ai-gateway/core migrate:test",
-    "create-api-key": "pnpm --filter @ai-gateway/scripts create-api-key"
+    "create-api-key": "pnpm --filter @ai-gateway/scripts create-api-key",
+    "seed:dev": "pnpm --filter @ai-gateway/scripts seed-dev"
   },
   "devDependencies": {
     "@biomejs/biome": "1.9.4",

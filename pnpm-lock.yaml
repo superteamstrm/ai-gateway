@@ -107,6 +107,9 @@ importers:
       '@ai-gateway/shared':
         specifier: workspace:*
         version: link:../packages/shared
+      drizzle-orm:
+        specifier: ^0.36.4
+        version: 0.36.4(@types/pg@8.20.0)(pg@8.20.0)
       zod:
         specifier: ^3.23.8
         version: 3.25.76
