@@ -71,6 +71,12 @@ export class JwtService {
     if (typeof exp !== 'number') {
       throw new AuthError('JWT missing exp claim');
     }
+    // jose does not validate iat by default (only when maxTokenAge is set).
+    // CLAUDE.md §7.1 requires iat < now + 5s — guard against future-iat tokens.
+    const iat = payload.iat;
+    if (typeof iat === 'number' && iat > Math.floor(this.now() / 1000) + 5) {
+      throw new AuthError('JWT iat is in the future');
+    }
 
     const expectedIss = `https://securetoken.google.com/${aud}`;
     if (iss !== expectedIss) {

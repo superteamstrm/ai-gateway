@@ -113,9 +113,26 @@ describe('JwtService', () => {
     await expect(h.service.verify(token)).rejects.toThrow(AuthError);
   });
 
+  it('rejects a JWT with aud as an array (only single-string aud is accepted)', async () => {
+    const token = await h.signJwt({ ...defaultPayload(h), aud: [TEST_AUD, 'second-aud'] });
+    await expect(h.service.verify(token)).rejects.toThrow(AuthError);
+  });
+
   it('rejects a JWT with missing sub claim', async () => {
     const { sub: _sub, ...rest } = defaultPayload(h);
     const token = await h.signJwt(rest);
+    await expect(h.service.verify(token)).rejects.toThrow(AuthError);
+  });
+
+  it('rejects a JWT with an empty-string sub claim', async () => {
+    const token = await h.signJwt({ ...defaultPayload(h), sub: '' });
+    await expect(h.service.verify(token)).rejects.toThrow(AuthError);
+  });
+
+  it('rejects a JWT with iat too far in the future (jose clockTolerance=5s)', async () => {
+    const nowSec = Math.floor(h.fixedNowMs / 1000);
+    // 60 seconds ahead — well beyond the 5-second tolerance.
+    const token = await h.signJwt({ ...defaultPayload(h), iat: nowSec + 60 });
     await expect(h.service.verify(token)).rejects.toThrow(AuthError);
   });
 
