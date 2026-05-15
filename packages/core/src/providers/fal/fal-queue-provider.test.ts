@@ -63,14 +63,7 @@ describe('FalQueueProvider constructor', () => {
     });
   });
 
-  describe('method stubs (C5/C6 placeholders)', () => {
-    it('pollStatus throws ProviderError "not yet implemented"', async () => {
-      const provider = new FalQueueProvider();
-      await expect(
-        provider.pollStatus({ apiKey: 'k', statusUrl: 'https://queue.fal.run/x' }),
-      ).rejects.toThrow(ProviderError);
-    });
-
+  describe('method stubs (C6 placeholder)', () => {
     it('fetchResult throws ProviderError "not yet implemented"', async () => {
       const provider = new FalQueueProvider();
       await expect(
@@ -355,5 +348,288 @@ describe('FalQueueProvider.submit', () => {
       }),
       expect.any(String),
     );
+  });
+});
+
+const STATUS_URL =
+  'https://queue.fal.run/fal-ai/flux/requests/019e2be1-70c1-7160-a15b-c01922d6e9d3/status';
+
+function makeMetrics() {
+  return { inc: vi.fn() };
+}
+
+function statusBody(status: string, inferenceTime?: number) {
+  return {
+    status,
+    request_id: '019e2be1-70c1-7160-a15b-c01922d6e9d3',
+    ...(inferenceTime !== undefined ? { metrics: { inference_time: inferenceTime } } : {}),
+  };
+}
+
+describe('FalQueueProvider.pollStatus', () => {
+  it('happy path: GET statusUrl with Authorization, maps IN_QUEUE → queued', async () => {
+    const fetchFn = vi.fn(async () => jsonResponse(200, statusBody('IN_QUEUE'))) as typeof fetch;
+    const provider = new FalQueueProvider({ fetchFn });
+
+    const result = await provider.pollStatus({
+      apiKey: 'key-id:secret',
+      statusUrl: STATUS_URL,
+    });
+    expect(result).toEqual({ status: 'queued', metrics: { inferenceTimeSec: undefined } });
+
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    const [url, init] = (fetchFn as ReturnType<typeof vi.fn>).mock.calls[0] ?? [];
+    expect(url).toBe(STATUS_URL);
+    expect(init?.method).toBe('GET');
+    expect((init?.headers as Record<string, string>)?.Authorization).toBe('Key key-id:secret');
+  });
+
+  describe('status enum mapping', () => {
+    it.each([
+      ['IN_QUEUE', 'queued'],
+      ['IN_PROGRESS', 'in_progress'],
+      ['COMPLETED', 'completed'],
+      ['FAILED', 'failed'],
+    ] as const)('%s → %s', async (falStatus, expected) => {
+      const fetchFn = vi.fn(async () => jsonResponse(200, statusBody(falStatus))) as typeof fetch;
+      const provider = new FalQueueProvider({ fetchFn });
+      const result = await provider.pollStatus({ apiKey: 'k', statusUrl: STATUS_URL });
+      expect(result.status).toBe(expected);
+    });
+  });
+
+  describe('metrics.inferenceTimeSec via Decimal', () => {
+    it('preserves full precision (Decimal.toFixed, no scientific notation)', async () => {
+      const fetchFn = vi.fn(async () =>
+        jsonResponse(200, statusBody('COMPLETED', 0.025153160095214844)),
+      ) as typeof fetch;
+      const provider = new FalQueueProvider({ fetchFn });
+      const result = await provider.pollStatus({ apiKey: 'k', statusUrl: STATUS_URL });
+      expect(result.metrics.inferenceTimeSec).toBe('0.025153160095214844');
+    });
+
+    it('expands very small numbers from scientific notation', async () => {
+      const fetchFn = vi.fn(async () =>
+        jsonResponse(200, statusBody('COMPLETED', 1e-10)),
+      ) as typeof fetch;
+      const provider = new FalQueueProvider({ fetchFn });
+      const result = await provider.pollStatus({ apiKey: 'k', statusUrl: STATUS_URL });
+      // Plain notation, not "1e-10" — PricingService.Decimal accepts both,
+      // but normalized form is friendlier in logs / DB rows.
+      expect(result.metrics.inferenceTimeSec).toBe('0.0000000001');
+    });
+
+    it('returns undefined when fal omits metrics.inference_time', async () => {
+      const fetchFn = vi.fn(async () => jsonResponse(200, statusBody('IN_QUEUE'))) as typeof fetch;
+      const provider = new FalQueueProvider({ fetchFn });
+      const result = await provider.pollStatus({ apiKey: 'k', statusUrl: STATUS_URL });
+      expect(result.metrics.inferenceTimeSec).toBeUndefined();
+    });
+  });
+
+  describe('error mapping', () => {
+    it('404 → NotFoundError, no retry-exhausted metric (4xx is non-retryable)', async () => {
+      const fetchFn = vi.fn(async () => jsonResponse(404, { status: 'NOT_FOUND' })) as typeof fetch;
+      const metrics = makeMetrics();
+      const provider = new FalQueueProvider({ fetchFn, metrics });
+      await expect(
+        provider.pollStatus({ apiKey: 'k', statusUrl: STATUS_URL }),
+      ).rejects.toBeInstanceOf(NotFoundError);
+      expect(metrics.inc).not.toHaveBeenCalled();
+      expect(fetchFn).toHaveBeenCalledTimes(1);
+    });
+
+    it('401 → ProviderAuthError, single attempt', async () => {
+      const fetchFn = vi.fn(async () => jsonResponse(401, { detail: 'key bad' })) as typeof fetch;
+      const provider = new FalQueueProvider({ fetchFn });
+      await expect(
+        provider.pollStatus({ apiKey: 'k', statusUrl: STATUS_URL }),
+      ).rejects.toBeInstanceOf(ProviderAuthError);
+      expect(fetchFn).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('retry behavior', () => {
+    it('5xx then 200: succeeds, exactly logger.warn × 1 + retry_attempt × 1, no error/exhausted', async () => {
+      let calls = 0;
+      const fetchFn = vi.fn(async () => {
+        calls++;
+        return calls === 1 ? jsonResponse(503, {}) : jsonResponse(200, statusBody('IN_PROGRESS'));
+      }) as typeof fetch;
+      const metrics = makeMetrics();
+      const logger = makeLogger();
+      const provider = new FalQueueProvider({
+        fetchFn,
+        metrics,
+        logger,
+        retryAttempts: 3,
+        retryBaseDelayMs: 1,
+        retryMaxDelayMs: 5,
+      });
+
+      const result = await provider.pollStatus({ apiKey: 'k', statusUrl: STATUS_URL });
+      expect(result.status).toBe('in_progress');
+      expect(fetchFn).toHaveBeenCalledTimes(2);
+
+      // Exactly one retry attempt was emitted (attempt 0 failed, attempt 1 succeeded).
+      const retryAttemptCalls = metrics.inc.mock.calls.filter(
+        ([name]: [string]) => name === 'provider_retry_attempt_total',
+      );
+      expect(retryAttemptCalls).toHaveLength(1);
+      expect(retryAttemptCalls[0]?.[1]).toEqual({ provider: 'fal', operation: 'pollStatus' });
+
+      // No exhausted metric.
+      const exhaustedCalls = metrics.inc.mock.calls.filter(
+        ([name]: [string]) => name === 'provider_retry_exhausted_total',
+      );
+      expect(exhaustedCalls).toHaveLength(0);
+
+      // Exactly one warn log (for the retry decision), zero error logs.
+      expect(logger.warn).toHaveBeenCalledTimes(1);
+      expect(logger.error).not.toHaveBeenCalled();
+    });
+
+    it('5xx × N (exhausted): warn × (N-1), error × 1, retry_attempt × (N-1), retry_exhausted × 1', async () => {
+      const fetchFn = vi.fn(async () => jsonResponse(503, {})) as typeof fetch;
+      const metrics = makeMetrics();
+      const logger = makeLogger();
+      const ATTEMPTS = 3;
+      const provider = new FalQueueProvider({
+        fetchFn,
+        metrics,
+        logger,
+        retryAttempts: ATTEMPTS,
+        retryBaseDelayMs: 1,
+        retryMaxDelayMs: 5,
+      });
+
+      await expect(
+        provider.pollStatus({ apiKey: 'k', statusUrl: STATUS_URL }),
+      ).rejects.toBeInstanceOf(ProviderUnavailableError);
+      expect(fetchFn).toHaveBeenCalledTimes(ATTEMPTS);
+
+      const retryAttemptCalls = metrics.inc.mock.calls.filter(
+        ([name]: [string]) => name === 'provider_retry_attempt_total',
+      );
+      expect(retryAttemptCalls).toHaveLength(ATTEMPTS - 1);
+
+      const exhaustedCalls = metrics.inc.mock.calls.filter(
+        ([name]: [string]) => name === 'provider_retry_exhausted_total',
+      );
+      expect(exhaustedCalls).toHaveLength(1);
+      expect(exhaustedCalls[0]?.[1]).toEqual({ provider: 'fal', operation: 'pollStatus' });
+
+      expect(logger.warn).toHaveBeenCalledTimes(ATTEMPTS - 1);
+      expect(logger.error).toHaveBeenCalledTimes(1);
+    });
+
+    it('Network error (ECONNREFUSED) retried then succeeds: warn × 1, exhausted × 0', async () => {
+      let calls = 0;
+      const networkErr = new TypeError('fetch failed');
+      (networkErr as TypeError & { cause: { code: string } }).cause = { code: 'ECONNREFUSED' };
+      const fetchFn = vi.fn(async () => {
+        calls++;
+        if (calls === 1) throw networkErr;
+        return jsonResponse(200, statusBody('COMPLETED', 0.5));
+      }) as typeof fetch;
+      const metrics = makeMetrics();
+      const provider = new FalQueueProvider({
+        fetchFn,
+        metrics,
+        retryAttempts: 3,
+        retryBaseDelayMs: 1,
+        retryMaxDelayMs: 5,
+      });
+      const result = await provider.pollStatus({ apiKey: 'k', statusUrl: STATUS_URL });
+      expect(result.status).toBe('completed');
+      expect(
+        metrics.inc.mock.calls.filter(([n]: [string]) => n === 'provider_retry_attempt_total'),
+      ).toHaveLength(1);
+      expect(
+        metrics.inc.mock.calls.filter(([n]: [string]) => n === 'provider_retry_exhausted_total'),
+      ).toHaveLength(0);
+    });
+
+    it('Network error exhausted (always ECONNREFUSED) → ProviderError + retry_exhausted × 1', async () => {
+      const networkErr = new TypeError('fetch failed');
+      (networkErr as TypeError & { cause: { code: string } }).cause = { code: 'ECONNREFUSED' };
+      const fetchFn = vi.fn(async () => {
+        throw networkErr;
+      }) as typeof fetch;
+      const metrics = makeMetrics();
+      const provider = new FalQueueProvider({
+        fetchFn,
+        metrics,
+        retryAttempts: 3,
+        retryBaseDelayMs: 1,
+        retryMaxDelayMs: 5,
+      });
+      await expect(
+        provider.pollStatus({ apiKey: 'k', statusUrl: STATUS_URL }),
+      ).rejects.toBeInstanceOf(ProviderError);
+      expect(
+        metrics.inc.mock.calls.filter(([n]: [string]) => n === 'provider_retry_exhausted_total'),
+      ).toHaveLength(1);
+    });
+
+    it('Non-retryable error (TimeoutError) — single attempt, no retry, no exhausted metric', async () => {
+      const fetchFn = vi.fn(async () => {
+        const err = new Error('timeout');
+        err.name = 'TimeoutError';
+        throw err;
+      }) as typeof fetch;
+      const metrics = makeMetrics();
+      const provider = new FalQueueProvider({
+        fetchFn,
+        metrics,
+        retryAttempts: 3,
+        retryBaseDelayMs: 1,
+        retryMaxDelayMs: 5,
+      });
+      await expect(
+        provider.pollStatus({ apiKey: 'k', statusUrl: STATUS_URL }),
+      ).rejects.toBeInstanceOf(TimeoutError);
+      expect(fetchFn).toHaveBeenCalledTimes(1);
+      expect(metrics.inc).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('URL origin guard on statusUrl', () => {
+    it('rejects statusUrl from different origin with ProviderError', async () => {
+      const fetchFn = vi.fn() as typeof fetch;
+      const provider = new FalQueueProvider({ fetchFn });
+      await expect(
+        provider.pollStatus({ apiKey: 'k', statusUrl: 'https://evil.com/requests/abc/status' }),
+      ).rejects.toBeInstanceOf(ProviderError);
+      expect(fetchFn).not.toHaveBeenCalled();
+    });
+
+    it('rejects malformed statusUrl with ValidationError', async () => {
+      const fetchFn = vi.fn() as typeof fetch;
+      const provider = new FalQueueProvider({ fetchFn });
+      await expect(
+        provider.pollStatus({ apiKey: 'k', statusUrl: 'not a url' }),
+      ).rejects.toBeInstanceOf(ValidationError);
+    });
+  });
+
+  describe('response validation', () => {
+    it('malformed schema (missing required status) → ProviderError', async () => {
+      const fetchFn = vi.fn(async () => jsonResponse(200, { request_id: 'abc' })) as typeof fetch;
+      const provider = new FalQueueProvider({ fetchFn });
+      await expect(
+        provider.pollStatus({ apiKey: 'k', statusUrl: STATUS_URL }),
+      ).rejects.toBeInstanceOf(ProviderError);
+    });
+
+    it('unknown status enum value → ProviderError', async () => {
+      const fetchFn = vi.fn(async () =>
+        jsonResponse(200, { status: 'UNKNOWN_STATUS', request_id: 'abc' }),
+      ) as typeof fetch;
+      const provider = new FalQueueProvider({ fetchFn });
+      await expect(
+        provider.pollStatus({ apiKey: 'k', statusUrl: STATUS_URL }),
+      ).rejects.toBeInstanceOf(ProviderError);
+    });
   });
 });

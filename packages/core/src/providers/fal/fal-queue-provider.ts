@@ -7,7 +7,11 @@ import {
   TimeoutError,
   ValidationError,
 } from '@ai-gateway/shared';
+import { Decimal } from 'decimal.js';
 import type { Logger } from '../../observability/logger.js';
+import { noopMetricsRecorder } from '../../observability/metrics/noop.js';
+import type { MetricsRecorder } from '../../observability/metrics/recorder.js';
+import type { ProviderStatus } from '../types.js';
 import type {
   QueueFetchResultInput,
   QueueFetchResultOutput,
@@ -17,8 +21,20 @@ import type {
   QueueSubmitInput,
   QueueSubmitResult,
 } from '../types.js';
-import { FalSubmitResponseSchema } from './fal-schemas.js';
-import { assertSameOrigin } from './helpers.js';
+import { type FalStatus, FalStatusResponseSchema, FalSubmitResponseSchema } from './fal-schemas.js';
+import {
+  type RetryFetchAttempt,
+  assertSameOrigin,
+  isRetryableNetworkError,
+  retryFetch,
+} from './helpers.js';
+
+const FAL_STATUS_MAP: Record<FalStatus, ProviderStatus> = {
+  IN_QUEUE: 'queued',
+  IN_PROGRESS: 'in_progress',
+  COMPLETED: 'completed',
+  FAILED: 'failed',
+};
 
 const DEFAULT_BASE_URL = 'https://queue.fal.run';
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -38,6 +54,12 @@ export interface FalQueueProviderOptions {
   /** Backoff cap in ms. */
   readonly retryMaxDelayMs?: number;
   readonly logger?: Logger;
+  /**
+   * Metrics recorder. Defaults to noopMetricsRecorder. Stage 11 wires a
+   * Prometheus-backed recorder in production. Used for retry observability
+   * (`provider_retry_attempt_total`, `provider_retry_exhausted_total`).
+   */
+  readonly metrics?: MetricsRecorder;
   /**
    * Injectable fetch implementation for tests. Defaults to globalThis.fetch.
    * Tests pass a `vi.fn()` that returns mock `Response` objects without
@@ -61,6 +83,7 @@ export class FalQueueProvider implements QueueProvider {
   protected readonly retryBaseDelayMs: number;
   protected readonly retryMaxDelayMs: number;
   protected readonly logger?: Logger;
+  protected readonly metrics: MetricsRecorder;
   protected readonly fetchFn: typeof fetch;
 
   constructor(options: FalQueueProviderOptions = {}) {
@@ -94,6 +117,7 @@ export class FalQueueProvider implements QueueProvider {
     }
 
     this.logger = options.logger;
+    this.metrics = options.metrics ?? noopMetricsRecorder;
     this.fetchFn = options.fetchFn ?? globalThis.fetch.bind(globalThis);
   }
 
@@ -179,14 +203,136 @@ export class FalQueueProvider implements QueueProvider {
     };
   }
 
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  async pollStatus(_input: QueuePollStatusInput): Promise<QueueStatusResult> {
-    throw new ProviderError('FalQueueProvider.pollStatus not yet implemented (Stage 4 C5)');
+  async pollStatus(input: QueuePollStatusInput): Promise<QueueStatusResult> {
+    const parsedUrl = assertSameOrigin(input.statusUrl, this.baseOrigin);
+    const start = Date.now();
+
+    let response: Response;
+    try {
+      response = await retryFetch({
+        request: () =>
+          this.fetchFn(parsedUrl.toString(), {
+            method: 'GET',
+            headers: { Authorization: `Key ${input.apiKey}` },
+            signal: this.makeAbortSignal(input.signal),
+          }),
+        shouldRetryResponse: (r) => r.status >= 500 && r.status < 600,
+        isRetryableError: isRetryableNetworkError,
+        maxAttempts: this.retryAttempts,
+        baseDelayMs: this.retryBaseDelayMs,
+        maxDelayMs: this.retryMaxDelayMs,
+        signal: input.signal,
+        onAttempt: (info) => this.onRetryAttempt(info, 'pollStatus'),
+      });
+    } catch (err) {
+      // retryFetch threw — either retryable error exhausted, or
+      // non-retryable error on a single attempt.
+      if (isRetryableNetworkError(err)) {
+        this.recordExhaustion('pollStatus', Date.now() - start, { err });
+      }
+      throw this.mapNetworkError(err, 'pollStatus');
+    }
+
+    if (!response.ok) {
+      if (response.status >= 500 && response.status < 600) {
+        this.recordExhaustion('pollStatus', Date.now() - start, {
+          finalStatus: response.status,
+        });
+      }
+      throw await this.mapHttpError(response, 'pollStatus');
+    }
+
+    const body = await this.readJsonBody(response, 'pollStatus');
+    const parsed = FalStatusResponseSchema.safeParse(body);
+    if (!parsed.success) {
+      throw new ProviderError('fal pollStatus response did not match schema', {
+        cause: parsed.error,
+      });
+    }
+
+    this.logger?.debug(
+      {
+        provider: 'fal',
+        operation: 'pollStatus',
+        durationMs: Date.now() - start,
+        status: parsed.data.status,
+      },
+      'fal pollStatus ok',
+    );
+
+    const inferenceTime = parsed.data.metrics?.inference_time;
+    return {
+      status: FAL_STATUS_MAP[parsed.data.status],
+      metrics: {
+        // Decimal.toFixed() normalizes scientific notation and preserves
+        // full precision for downstream PricingService cost math
+        // (UsageMetrics.seconds: string for `unit: 'second'` models).
+        inferenceTimeSec:
+          inferenceTime !== undefined ? new Decimal(inferenceTime).toFixed() : undefined,
+      },
+    };
   }
 
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
   async fetchResult(_input: QueueFetchResultInput): Promise<QueueFetchResultOutput> {
     throw new ProviderError('FalQueueProvider.fetchResult not yet implemented (Stage 4 C6)');
+  }
+
+  /**
+   * Shared retry-attempt observer for pollStatus and fetchResult. Emits
+   * the `provider_retry_attempt_total` metric and a warn log only when the
+   * attempt failed AND there's at least one more attempt to try. Success
+   * attempts are silent (we don't want one info log per request — see
+   * MetricsRecorder cardinality discipline JSDoc).
+   */
+  protected onRetryAttempt(info: RetryFetchAttempt, operation: string): void {
+    const failed =
+      info.err !== undefined || (info.response !== undefined && info.response.status >= 500);
+    const willRetry = failed && info.attempt < info.totalAttempts - 1;
+    if (!willRetry) return;
+
+    this.metrics.inc('provider_retry_attempt_total', {
+      provider: 'fal',
+      operation,
+    });
+    this.logger?.warn(
+      {
+        provider: 'fal',
+        operation,
+        attempt: info.attempt,
+        totalAttempts: info.totalAttempts,
+        err: info.err,
+        responseStatus: info.response?.status,
+        durationMs: info.durationMs,
+      },
+      `fal ${operation} attempt failed, will retry`,
+    );
+  }
+
+  /**
+   * Shared retry-exhausted reporter. Emits `provider_retry_exhausted_total`
+   * and an error log. Called after retryFetch returns the last retryable
+   * response (5xx that we couldn't recover from) OR after a retryable
+   * error caused the whole loop to fail.
+   */
+  protected recordExhaustion(
+    operation: string,
+    durationMs: number,
+    extra: Record<string, unknown>,
+  ): void {
+    this.metrics.inc('provider_retry_exhausted_total', {
+      provider: 'fal',
+      operation,
+    });
+    this.logger?.error(
+      {
+        provider: 'fal',
+        operation,
+        totalAttempts: this.retryAttempts,
+        durationMs,
+        ...extra,
+      },
+      `fal ${operation} exhausted retries`,
+    );
   }
 
   /**
