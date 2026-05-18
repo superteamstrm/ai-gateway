@@ -1077,7 +1077,7 @@ GitHub Actions:
 - [ ] C1: `StorageProvider` interface (`upload({ apiKey, file, mimeType }) → { url }`) в `core/providers/types.ts`. `FalStorageProvider` scaffolding (ctor с baseUrls, options validation). Class JSDoc явно warning "Bearer vs Key" — token step uses `Key`, upload step uses `Bearer`.
 - [ ] C2: token issuance + Redis `StorageTokenCache` (atomic `CachedStorageToken` структура: token + base_url + expires_at вместе; TTL = min(expires_at - 5min, 24h)).
 - [ ] C3: upload (step 2): multipart-форвардинг через native FormData, retry policy (step 1 retried 3× full jitter, step 2 НЕ retried — non-idempotent, double-uploaded blob = двойная плата за хранение).
-- [ ] C4: переиспользуем `ValidationError` (400) для MIME-rejection. Reason в `cause` payload. **Не** новый класс.
+- [x] C4: **SKIPPED** — decision is "reuse `ValidationError` (400)" per D1 open decision #4. No new class, no new code. Reason for rejection goes into `cause` payload + log message — never into response body. Security stance: client doesn't learn WHY their upload was rejected (e.g. "this is actually a .exe disguised as image/png"), only THAT it was. Operators see full reason in logs.
 - [ ] C5: MIME-валидация helper в `core/upload/` через `file-type` библиотеку. Allowlist: image/jpeg, image/png, image/webp.
 - [ ] C6: route `POST /v1/images/upload` + `@fastify/multipart` plugin с strict limits `{fileSize: 20MB, files: 1, fields: 0, parts: 1}`. Body limit на этот route переопределяет global 1MB.
 - [ ] C7: DI wiring (`di.ts` добавляет `FalStorageProvider` + `UploadService`), `app.ts` `AppOptions.uploadService`.
