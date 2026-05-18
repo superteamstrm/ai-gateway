@@ -12,7 +12,10 @@ import type { Logger } from '../../observability/logger.js';
 import { noopMetricsRecorder } from '../../observability/metrics/noop.js';
 import type { MetricsRecorder } from '../../observability/metrics/recorder.js';
 import type { StorageProvider, StorageUploadInput, StorageUploadResult } from '../types.js';
-import { FalStorageTokenResponseSchema } from './fal-storage-schemas.js';
+import {
+  FalStorageTokenResponseSchema,
+  FalStorageUploadResponseSchema,
+} from './fal-storage-schemas.js';
 import type { CachedStorageToken, StorageTokenCache } from './storage-token-cache.js';
 
 const DEFAULT_TOKEN_BASE_URL = 'https://rest.alpha.fal.ai';
@@ -132,8 +135,80 @@ export class FalStorageProvider implements StorageProvider {
     this.tokenCache = options.tokenCache;
   }
 
-  async upload(_input: StorageUploadInput): Promise<StorageUploadResult> {
-    throw new ValidationError('FalStorageProvider.upload not yet implemented (Stage 6 C3)');
+  /**
+   * Two-step upload per ARCHITECTURE.md §9.1:
+   *
+   *   1. getOrIssueToken() — cached or fresh token + base_url.
+   *   2. POST {base_url}/files/upload with multipart body and
+   *      `Authorization: Bearer <token>`.
+   *
+   * Step 2 is NOT retried — multipart upload is non-idempotent
+   * (each retry creates a new blob, doubles storage cost). Step 1
+   * is retried internally by getOrIssueToken (idempotent token
+   * issue, full-jitter exp backoff).
+   *
+   * Origin pin: the upload URL is built from the cached `baseUrl`
+   * which originated in fal's token response. We don't accept
+   * arbitrary URLs here — the provider boundary controls the
+   * destination, so caller-supplied URL spoofing is impossible.
+   */
+  async upload(input: StorageUploadInput): Promise<StorageUploadResult> {
+    const cached = await this.getOrIssueToken(input.apiKey, input.signal);
+
+    const url = `${cached.baseUrl.replace(/\/$/, '')}/files/upload`;
+    const start = Date.now();
+    const filename = input.filename ?? defaultFilenameFor(input.mimeType);
+
+    // Native FormData + Blob from the file bytes. fetch's
+    // FormData support generates the multipart envelope and the
+    // boundary header automatically — do NOT set Content-Type
+    // manually, that would override the boundary and break fal's
+    // parser.
+    const form = new FormData();
+    form.append('file', new Blob([input.file], { type: input.mimeType }), filename);
+
+    let response: Response;
+    try {
+      response = await this.fetchFn(url, {
+        method: 'POST',
+        headers: {
+          // Step 2: Bearer scheme (NOT Key — see class JSDoc).
+          Authorization: `${cached.tokenType} ${cached.token}`,
+        },
+        body: form,
+        signal: this.makeAbortSignal(this.uploadTimeoutMs, input.signal),
+      });
+    } catch (err) {
+      throw this.mapNetworkError(err, 'upload');
+    }
+
+    if (!response.ok) {
+      throw await this.mapHttpError(response, 'upload');
+    }
+
+    const body = await this.readJsonBody(response, 'upload');
+    const parsed = FalStorageUploadResponseSchema.safeParse(body);
+    if (!parsed.success) {
+      throw new ProviderError('fal storage upload response did not match schema', {
+        cause: parsed.error,
+      });
+    }
+
+    this.logger?.debug(
+      {
+        provider: 'fal',
+        operation: 'upload',
+        durationMs: Date.now() - start,
+        bytes: input.file.byteLength,
+        mimeType: input.mimeType,
+      },
+      'fal upload ok',
+    );
+
+    return {
+      url: parsed.data.access_url,
+      provider: 'fal',
+    };
   }
 
   /**
@@ -341,6 +416,23 @@ export class FalStorageProvider implements StorageProvider {
     } catch {
       return null;
     }
+  }
+}
+
+/**
+ * Sensible filename extension per allowed MIME. fal renames stored
+ * blobs to `.bin` anyway (see §9.1 caveat), but a meaningful
+ * filename in the multipart envelope is friendlier to log and
+ * helps debugging if fal's API ever changes to honor it.
+ */
+function defaultFilenameFor(mimeType: 'image/jpeg' | 'image/png' | 'image/webp'): string {
+  switch (mimeType) {
+    case 'image/jpeg':
+      return 'upload.jpg';
+    case 'image/png':
+      return 'upload.png';
+    case 'image/webp':
+      return 'upload.webp';
   }
 }
 

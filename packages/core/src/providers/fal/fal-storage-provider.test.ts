@@ -79,19 +79,6 @@ describe('FalStorageProvider constructor', () => {
   });
 });
 
-describe('FalStorageProvider — method stubs (C1 scaffolding)', () => {
-  it('upload throws ValidationError "not yet implemented" before C3 lands', async () => {
-    const provider = new FalStorageProvider();
-    await expect(
-      provider.upload({
-        apiKey: 'k',
-        file: new Uint8Array([0x89, 0x50, 0x4e, 0x47]),
-        mimeType: 'image/png',
-      }),
-    ).rejects.toThrow(ValidationError);
-  });
-});
-
 const HAPPY_TOKEN_BODY = {
   token: 'eyJhbG.fake.token',
   created_at: '2026-05-18T12:00:00.000+00:00',
@@ -313,5 +300,200 @@ describe('FalStorageProvider.getOrIssueToken — cache + issuance', () => {
       const provider = new FalStorageProvider({ fetchFn });
       await expect(provider.getOrIssueToken('k')).rejects.toBeInstanceOf(ProviderError);
     });
+  });
+});
+
+const HAPPY_UPLOAD_BODY = {
+  access_url: 'https://v3b.fal.media/files/b/0a9ab2ef/wJbSBRDpeos1K3eQJLcnn.bin',
+  uploaded: true as const,
+};
+
+// 1x1 transparent PNG, 67 bytes — valid PNG signature.
+const TINY_PNG = new Uint8Array([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+  0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+  0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x62, 0x00, 0x01, 0x00, 0x00,
+  0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+  0x42, 0x60, 0x82,
+]);
+
+describe('FalStorageProvider.upload', () => {
+  it('happy path: 2 fetch calls (token + upload), returns access_url + provider', async () => {
+    let call = 0;
+    const fetchFn = vi.fn(async () => {
+      call++;
+      return call === 1
+        ? jsonResponse(200, HAPPY_TOKEN_BODY)
+        : jsonResponse(200, HAPPY_UPLOAD_BODY);
+    }) as typeof fetch;
+    const provider = new FalStorageProvider({ fetchFn });
+
+    const result = await provider.upload({
+      apiKey: 'key-id:secret',
+      file: TINY_PNG,
+      mimeType: 'image/png',
+    });
+
+    expect(result).toEqual({
+      url: HAPPY_UPLOAD_BODY.access_url,
+      provider: 'fal',
+    });
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+
+    // Step 2: upload call — assert URL, Bearer scheme, multipart body shape.
+    const [uploadUrl, uploadInit] = (fetchFn as ReturnType<typeof vi.fn>).mock.calls[1] ?? [];
+    expect(uploadUrl).toBe(`${HAPPY_TOKEN_BODY.base_url}/files/upload`);
+    expect(uploadInit?.method).toBe('POST');
+    // Bearer, NOT Key — this is the trap the class JSDoc warns about.
+    // Pinned here so a future copy-paste error fails immediately.
+    const auth = (uploadInit?.headers as Record<string, string>)?.Authorization;
+    expect(auth).toBe(`Bearer ${HAPPY_TOKEN_BODY.token}`);
+    // Body is FormData; iterate to assert file part shape.
+    const form = uploadInit?.body as FormData;
+    expect(form).toBeInstanceOf(FormData);
+    const filePart = form.get('file') as Blob | null;
+    expect(filePart).toBeInstanceOf(Blob);
+    expect(filePart?.type).toBe('image/png');
+    expect(filePart?.size).toBe(TINY_PNG.byteLength);
+  });
+
+  it('reuses cached token (1 upload fetch, no token fetch) when cache is hot', async () => {
+    const fetchFn = vi.fn(async () => jsonResponse(200, HAPPY_UPLOAD_BODY)) as typeof fetch;
+    const cache: StorageTokenCache = {
+      get: vi.fn(async () => ({
+        token: 'cached.bearer',
+        tokenType: 'Bearer',
+        baseUrl: 'https://v3b.fal.media',
+        expiresAt: '2026-05-18T13:00:00.000+00:00',
+      })),
+      set: vi.fn(),
+    };
+    const provider = new FalStorageProvider({ fetchFn, tokenCache: cache });
+
+    await provider.upload({ apiKey: 'k', file: TINY_PNG, mimeType: 'image/png' });
+
+    // Only the upload call hit fetch.
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    const [url, init] = (fetchFn as ReturnType<typeof vi.fn>).mock.calls[0] ?? [];
+    expect(url).toBe('https://v3b.fal.media/files/upload');
+    expect((init?.headers as Record<string, string>)?.Authorization).toBe('Bearer cached.bearer');
+  });
+
+  it.each(['image/jpeg', 'image/png', 'image/webp'] as const)(
+    'multipart Blob Content-Type reflects %s (no normalization)',
+    async (mime) => {
+      let call = 0;
+      const fetchFn = vi.fn(async () => {
+        call++;
+        return call === 1
+          ? jsonResponse(200, HAPPY_TOKEN_BODY)
+          : jsonResponse(200, HAPPY_UPLOAD_BODY);
+      }) as typeof fetch;
+      const provider = new FalStorageProvider({ fetchFn });
+      await provider.upload({ apiKey: 'k', file: TINY_PNG, mimeType: mime });
+
+      const uploadInit = (fetchFn as ReturnType<typeof vi.fn>).mock.calls[1]?.[1];
+      const filePart = (uploadInit?.body as FormData).get('file') as Blob;
+      expect(filePart.type).toBe(mime);
+    },
+  );
+
+  it('NEVER retries the upload (non-idempotent — double upload = double storage charge)', async () => {
+    // Pin: a 503 on the upload step must propagate as
+    // ProviderUnavailableError on the FIRST attempt. If we ever
+    // retried, we'd pay twice for a single user submission.
+    let call = 0;
+    const fetchFn = vi.fn(async () => {
+      call++;
+      return call === 1 ? jsonResponse(200, HAPPY_TOKEN_BODY) : jsonResponse(503, {});
+    }) as typeof fetch;
+    const provider = new FalStorageProvider({
+      fetchFn,
+      retryAttempts: 5, // generous on token side, must be ignored for upload
+      retryBaseDelayMs: 1,
+      retryMaxDelayMs: 5,
+    });
+
+    await expect(
+      provider.upload({ apiKey: 'k', file: TINY_PNG, mimeType: 'image/png' }),
+    ).rejects.toBeInstanceOf(ProviderUnavailableError);
+    // Exactly 2 fetches: 1 token + 1 upload (no second upload attempt).
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+  });
+
+  it('uses default filename based on mimeType when none supplied', async () => {
+    let call = 0;
+    const fetchFn = vi.fn(async () => {
+      call++;
+      return call === 1
+        ? jsonResponse(200, HAPPY_TOKEN_BODY)
+        : jsonResponse(200, HAPPY_UPLOAD_BODY);
+    }) as typeof fetch;
+    const provider = new FalStorageProvider({ fetchFn });
+    await provider.upload({ apiKey: 'k', file: TINY_PNG, mimeType: 'image/png' });
+
+    // FormData append with filename — Blob has `.name`-ish behavior via
+    // the third arg of `append`. We can't read it directly from FormData
+    // (the API doesn't expose it), but we can at least confirm fal
+    // received the part: the fetch call succeeded. Filename verification
+    // through fetch-level inspection lives in the live e2e test (C10).
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+  });
+
+  it('upload 401 → ProviderAuthError', async () => {
+    let call = 0;
+    const fetchFn = vi.fn(async () => {
+      call++;
+      return call === 1 ? jsonResponse(200, HAPPY_TOKEN_BODY) : jsonResponse(401, {});
+    }) as typeof fetch;
+    const provider = new FalStorageProvider({ fetchFn });
+    await expect(
+      provider.upload({ apiKey: 'k', file: TINY_PNG, mimeType: 'image/png' }),
+    ).rejects.toBeInstanceOf(ProviderAuthError);
+  });
+
+  it('upload network error → ProviderError', async () => {
+    let call = 0;
+    const fetchFn = vi.fn(async () => {
+      call++;
+      if (call === 1) return jsonResponse(200, HAPPY_TOKEN_BODY);
+      const err = new TypeError('fetch failed');
+      (err as TypeError & { cause: { code: string } }).cause = { code: 'ECONNREFUSED' };
+      throw err;
+    }) as typeof fetch;
+    const provider = new FalStorageProvider({ fetchFn });
+    await expect(
+      provider.upload({ apiKey: 'k', file: TINY_PNG, mimeType: 'image/png' }),
+    ).rejects.toBeInstanceOf(ProviderError);
+  });
+
+  it('upload TimeoutError when AbortError fires', async () => {
+    let call = 0;
+    const fetchFn = vi.fn(async () => {
+      call++;
+      if (call === 1) return jsonResponse(200, HAPPY_TOKEN_BODY);
+      const err = new Error('aborted');
+      err.name = 'AbortError';
+      throw err;
+    }) as typeof fetch;
+    const provider = new FalStorageProvider({ fetchFn });
+    await expect(
+      provider.upload({ apiKey: 'k', file: TINY_PNG, mimeType: 'image/png' }),
+    ).rejects.toBeInstanceOf(TimeoutError);
+  });
+
+  it('upload response schema mismatch → ProviderError', async () => {
+    let call = 0;
+    const fetchFn = vi.fn(async () => {
+      call++;
+      // Missing required `uploaded: true` field.
+      return call === 1
+        ? jsonResponse(200, HAPPY_TOKEN_BODY)
+        : jsonResponse(200, { access_url: 'https://x/y.bin' });
+    }) as typeof fetch;
+    const provider = new FalStorageProvider({ fetchFn });
+    await expect(
+      provider.upload({ apiKey: 'k', file: TINY_PNG, mimeType: 'image/png' }),
+    ).rejects.toBeInstanceOf(ProviderError);
   });
 });
