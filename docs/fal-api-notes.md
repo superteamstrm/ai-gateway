@@ -165,8 +165,9 @@ Successful response (HTTP 200):
 
 Notes:
 - TTL is ~30 days (observed: 2026-05-18 → 2026-06-17). Our Redis
-  cache key `fal:storage:token` should use the `expires_at`
-  field minus a safety margin (~5 seconds) for the TTL.
+  cache key `fal:storage:token` uses `min(expires_at - 5min, 24h)`
+  to cap the cache window (see ARCHITECTURE.md §9.4 rationale on
+  the 24h cap).
 - `token_type` is **Bearer**, NOT `Key`. Different from the queue
   API which uses `Authorization: Key <...>`. Don't reuse the same
   prefix; cross-stack confusion is the kind of bug that takes 2h
@@ -175,35 +176,54 @@ Notes:
   the returned value, never hardcode. Today returns
   `https://v3b.fal.media`; future runs may vary.
 
-### Step 2 — upload: POST `{base_url}/files/upload`
+### Step 2 — upload: POST `{base_url}/files/upload` (RAW BYTES)
 
 ```
 POST https://v3b.fal.media/files/upload
 Authorization: Bearer <token-from-step-1>
-Content-Type: multipart/form-data; boundary=...
-
---boundary
-Content-Disposition: form-data; name="file"; filename="cat.png"
 Content-Type: image/png
 
-<binary bytes>
---boundary--
+<raw file bytes>
 ```
 
-Single `file` field. Multipart `Content-Type` of the part hints the
-MIME, but fal renames the stored object to `.bin` regardless — the
-returned `access_url` ends in `.bin` even for `image/png`. The CDN
-serves whatever bytes were uploaded; downstream consumers
-content-sniff or trust the `image_url` extension we passed at
-queue-submit time, not the storage URL extension.
+**Raw bytes in the body, NOT multipart/form-data.** Verified live on
+2026-05-18 — this is the most surprising part of fal storage's API
+and easy to get wrong from documentation alone.
+
+Comparison verified live:
+
+| Upload method | CDN Content-Type | URL extension | Bytes preserved |
+|---|---|---|---|
+| Raw bytes + `Content-Type: image/png` | `image/png` | `.png` | ✅ identical |
+| `multipart/form-data` with `file` field | `multipart/form-data` | `.bin` | ❌ stored as envelope |
 
 Successful response (HTTP 200):
 ```json
 {
-  "access_url": "https://v3b.fal.media/files/b/0a9ab2ef/wJbSBRDpeos1K3eQJLcnn.bin",
+  "access_url": "https://v3b.fal.media/files/b/0a9ab2ef/aFoqCol2udSgfDJm-AKeM.png",
   "uploaded": true
 }
 ```
+
+The returned `access_url` is publicly fetchable (no Authorization
+required) — confirmed via `curl -I`. Downstream queue submits use
+it as `image_url` in the model input.
+
+#### Why this matters
+
+If we upload as multipart, the CDN serves back the entire multipart
+envelope (boundary lines + Content-Disposition + Content-Type
+headers + file bytes) as a single opaque blob. Model workers
+consuming that URL get back text starting with `--boundary--` and
+fail to decode the image. The model's queue submit succeeds, the
+model fails with an opaque error, money paid. Specifically:
+
+- 67-byte PNG uploaded as `-F file=@tiny.png` → CDN returns 264
+  bytes with `Content-Type: multipart/form-data` and `.bin`
+  extension.
+- 67-byte PNG uploaded as `--data-binary @tiny.png -H "Content-Type:
+  image/png"` → CDN returns 67 bytes with `Content-Type: image/png`
+  and `.png` extension.
 
 The `access_url` is what we return to clients as `{ url, provider:
 "fal" }`. Public, no auth required to fetch (verified by tail of

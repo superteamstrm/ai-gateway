@@ -162,16 +162,19 @@ export class FalStorageProvider implements StorageProvider {
 
     const url = `${cached.baseUrl.replace(/\/$/, '')}/files/upload`;
     const start = Date.now();
-    const filename = input.filename ?? defaultFilenameFor(input.mimeType);
 
-    // Native FormData + Blob from the file bytes. fetch's
-    // FormData support generates the multipart envelope and the
-    // boundary header automatically — do NOT set Content-Type
-    // manually, that would override the boundary and break fal's
-    // parser.
-    const form = new FormData();
-    form.append('file', new Blob([input.file], { type: input.mimeType }), filename);
-
+    // fal storage /files/upload expects RAW BYTES in the request body
+    // with the file's MIME in `Content-Type`. NOT multipart/form-data
+    // — a multipart upload causes fal to store the entire envelope
+    // (boundaries, Content-Disposition headers, file bytes) as a
+    // single opaque blob with `Content-Type: multipart/form-data` and
+    // `.bin` extension. Any downstream model consuming the access_url
+    // gets back multipart bytes, not the image. Verified against the
+    // live fal API on 2026-05-18 (see docs/fal-api-notes.md).
+    //
+    // With raw-bytes upload, fal preserves the Content-Type AND adds
+    // a meaningful extension to the access_url (.png for image/png
+    // etc.).
     let response: Response;
     try {
       response = await this.fetchFn(url, {
@@ -179,8 +182,9 @@ export class FalStorageProvider implements StorageProvider {
         headers: {
           // Step 2: Bearer scheme (NOT Key — see class JSDoc).
           Authorization: `${cached.tokenType} ${cached.token}`,
+          'Content-Type': input.mimeType,
         },
-        body: form,
+        body: input.file,
         signal: this.makeAbortSignal(this.uploadTimeoutMs, input.signal),
       });
     } catch (err) {
@@ -452,23 +456,6 @@ export class FalStorageProvider implements StorageProvider {
     } catch {
       return null;
     }
-  }
-}
-
-/**
- * Sensible filename extension per allowed MIME. fal renames stored
- * blobs to `.bin` anyway (see §9.1 caveat), but a meaningful
- * filename in the multipart envelope is friendlier to log and
- * helps debugging if fal's API ever changes to honor it.
- */
-function defaultFilenameFor(mimeType: 'image/jpeg' | 'image/png' | 'image/webp'): string {
-  switch (mimeType) {
-    case 'image/jpeg':
-      return 'upload.jpg';
-    case 'image/png':
-      return 'upload.png';
-    case 'image/webp':
-      return 'upload.webp';
   }
 }
 

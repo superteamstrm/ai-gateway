@@ -684,20 +684,19 @@ Content-Type: application/json
 ```http
 POST {base_url}/files/upload
 Authorization: Bearer {token}
-Content-Type: multipart/form-data; boundary=...
-  (field name="file", filename="cat.png", Content-Type: image/png, <binary>)
+Content-Type: image/png
+Body: <raw bytes>
 
 → HTTP 200
   {
-    "access_url": "https://v3b.fal.media/files/b/.../...bin",
+    "access_url": "https://v3b.fal.media/files/b/.../filename.png",
     "uploaded": true
   }
 ```
 
-Возвращаем клиенту `access_url` под ключом `url`. Клиент использует его в `input` последующих submit-запросов.
+**Raw bytes, NOT multipart/form-data**. Это контр-интуитивно (fal documentation usually wraps in `-F`), но проверено live на 2026-05-18. Аплоадя multipart, fal сохраняет ВЕСЬ envelope (boundaries + headers + bytes) как один blob с `Content-Type: multipart/form-data` и `.bin` extension. С raw bytes — fal сохраняет тоже, что прислали, с правильным Content-Type и extension в URL (`.png`/`.jpg`/`.webp`).
 
-> **Caveat**: `access_url` ВСЕГДА с `.bin` extension независимо от
-> MIME загруженного файла. fal CDN serve'ит по-байтово, MIME-инференс по URL не работает. Downstream consumers (queue submit `input`) полагаются на байтовое содержание, не на URL-extension.
+Возвращаем клиенту `access_url` под ключом `url`. Клиент использует его в `input` последующих submit-запросов. fal CDN сервит файл публично (no auth), Content-Type preserved.
 
 ### 9.2 Валидация на нашей стороне
 

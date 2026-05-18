@@ -332,7 +332,7 @@ const TINY_PNG = new Uint8Array([
 ]);
 
 describe('FalStorageProvider.upload', () => {
-  it('happy path: 2 fetch calls (token + upload), returns access_url + provider', async () => {
+  it('happy path: 2 fetch calls (token + raw-bytes upload), returns access_url + provider', async () => {
     let call = 0;
     const fetchFn = vi.fn(async () => {
       call++;
@@ -354,21 +354,24 @@ describe('FalStorageProvider.upload', () => {
     });
     expect(fetchFn).toHaveBeenCalledTimes(2);
 
-    // Step 2: upload call — assert URL, Bearer scheme, multipart body shape.
+    // Step 2: upload call. Assert URL, Bearer scheme, RAW BYTES body
+    // (NOT multipart). fal's /files/upload expects raw bytes with
+    // `Content-Type: <mime>`; uploading multipart caused fal to store
+    // the entire envelope as a blob (live test caught this on
+    // 2026-05-18). Pinned here so a regression to FormData fails.
     const [uploadUrl, uploadInit] = (fetchFn as ReturnType<typeof vi.fn>).mock.calls[1] ?? [];
     expect(uploadUrl).toBe(`${HAPPY_TOKEN_BODY.base_url}/files/upload`);
     expect(uploadInit?.method).toBe('POST');
     // Bearer, NOT Key — this is the trap the class JSDoc warns about.
-    // Pinned here so a future copy-paste error fails immediately.
-    const auth = (uploadInit?.headers as Record<string, string>)?.Authorization;
-    expect(auth).toBe(`Bearer ${HAPPY_TOKEN_BODY.token}`);
-    // Body is FormData; iterate to assert file part shape.
-    const form = uploadInit?.body as FormData;
-    expect(form).toBeInstanceOf(FormData);
-    const filePart = form.get('file') as Blob | null;
-    expect(filePart).toBeInstanceOf(Blob);
-    expect(filePart?.type).toBe('image/png');
-    expect(filePart?.size).toBe(TINY_PNG.byteLength);
+    const headers = uploadInit?.headers as Record<string, string>;
+    expect(headers?.Authorization).toBe(`Bearer ${HAPPY_TOKEN_BODY.token}`);
+    // Content-Type carries the MIME. fal preserves this in the
+    // stored blob; without it, the CDN serves the blob with no
+    // type info or with a wrong default.
+    expect(headers?.['Content-Type']).toBe('image/png');
+    // Body is the raw Uint8Array, NOT FormData.
+    expect(uploadInit?.body).toBe(TINY_PNG);
+    expect(uploadInit?.body).not.toBeInstanceOf(FormData);
   });
 
   it('reuses cached token (1 upload fetch, no token fetch) when cache is hot', async () => {
@@ -394,7 +397,7 @@ describe('FalStorageProvider.upload', () => {
   });
 
   it.each(['image/jpeg', 'image/png', 'image/webp'] as const)(
-    'multipart Blob Content-Type reflects %s (no normalization)',
+    'Content-Type header on upload reflects %s (no normalization)',
     async (mime) => {
       let call = 0;
       const fetchFn = vi.fn(async () => {
@@ -407,8 +410,8 @@ describe('FalStorageProvider.upload', () => {
       await provider.upload({ apiKey: 'k', file: TINY_PNG, mimeType: mime });
 
       const uploadInit = (fetchFn as ReturnType<typeof vi.fn>).mock.calls[1]?.[1];
-      const filePart = (uploadInit?.body as FormData).get('file') as Blob;
-      expect(filePart.type).toBe(mime);
+      const headers = uploadInit?.headers as Record<string, string>;
+      expect(headers?.['Content-Type']).toBe(mime);
     },
   );
 
@@ -432,25 +435,6 @@ describe('FalStorageProvider.upload', () => {
       provider.upload({ apiKey: 'k', file: TINY_PNG, mimeType: 'image/png' }),
     ).rejects.toBeInstanceOf(ProviderUnavailableError);
     // Exactly 2 fetches: 1 token + 1 upload (no second upload attempt).
-    expect(fetchFn).toHaveBeenCalledTimes(2);
-  });
-
-  it('uses default filename based on mimeType when none supplied', async () => {
-    let call = 0;
-    const fetchFn = vi.fn(async () => {
-      call++;
-      return call === 1
-        ? jsonResponse(200, HAPPY_TOKEN_BODY)
-        : jsonResponse(200, HAPPY_UPLOAD_BODY);
-    }) as typeof fetch;
-    const provider = new FalStorageProvider({ fetchFn });
-    await provider.upload({ apiKey: 'k', file: TINY_PNG, mimeType: 'image/png' });
-
-    // FormData append with filename — Blob has `.name`-ish behavior via
-    // the third arg of `append`. We can't read it directly from FormData
-    // (the API doesn't expose it), but we can at least confirm fal
-    // received the part: the fetch call succeeded. Filename verification
-    // through fetch-level inspection lives in the live e2e test (C10).
     expect(fetchFn).toHaveBeenCalledTimes(2);
   });
 
