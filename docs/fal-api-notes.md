@@ -133,6 +133,105 @@ Cancel of an already-completed job (HTTP 400):
 Successful cancel: presumably `{ status: "CANCELLED" }` (not directly
 observed). Verify in Stage 4 if cancel is implemented as a route.
 
+## Storage API
+
+Two-step flow: get a short-lived bearer token from `rest.alpha.fal.ai`,
+then POST the multipart upload to the `base_url` the token response
+returns. Verified by curl on 2026-05-18.
+
+### Step 1 — issue token: POST `/storage/auth/token`
+
+```
+POST https://rest.alpha.fal.ai/storage/auth/token?storage_type=fal-cdn-v3
+Authorization: Key <FAL_API_KEY>
+Content-Type: application/json
+
+{}
+```
+
+`storage_type=fal-cdn-v3` is required — that's what selects the
+fal-managed CDN backend. Empty JSON body.
+
+Successful response (HTTP 200):
+```json
+{
+  "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...",
+  "created_at": "2026-05-18T11:51:49.271327+00:00",
+  "expires_at": "2026-06-17T11:51:49.271327+00:00",
+  "token_type": "Bearer",
+  "base_url": "https://v3b.fal.media"
+}
+```
+
+Notes:
+- TTL is ~30 days (observed: 2026-05-18 → 2026-06-17). Our Redis
+  cache key `fal:storage:token` should use the `expires_at`
+  field minus a safety margin (~5 seconds) for the TTL.
+- `token_type` is **Bearer**, NOT `Key`. Different from the queue
+  API which uses `Authorization: Key <...>`. Don't reuse the same
+  prefix; cross-stack confusion is the kind of bug that takes 2h
+  to find.
+- `base_url` may differ across regions / accounts — store and use
+  the returned value, never hardcode. Today returns
+  `https://v3b.fal.media`; future runs may vary.
+
+### Step 2 — upload: POST `{base_url}/files/upload`
+
+```
+POST https://v3b.fal.media/files/upload
+Authorization: Bearer <token-from-step-1>
+Content-Type: multipart/form-data; boundary=...
+
+--boundary
+Content-Disposition: form-data; name="file"; filename="cat.png"
+Content-Type: image/png
+
+<binary bytes>
+--boundary--
+```
+
+Single `file` field. Multipart `Content-Type` of the part hints the
+MIME, but fal renames the stored object to `.bin` regardless — the
+returned `access_url` ends in `.bin` even for `image/png`. The CDN
+serves whatever bytes were uploaded; downstream consumers
+content-sniff or trust the `image_url` extension we passed at
+queue-submit time, not the storage URL extension.
+
+Successful response (HTTP 200):
+```json
+{
+  "access_url": "https://v3b.fal.media/files/b/0a9ab2ef/wJbSBRDpeos1K3eQJLcnn.bin",
+  "uploaded": true
+}
+```
+
+The `access_url` is what we return to clients as `{ url, provider:
+"fal" }`. Public, no auth required to fetch (verified by tail of
+the URL — it's content-addressable / random-id, not user-scoped).
+
+### TTL of stored files
+
+Not directly observed. ARCHITECTURE.md §9.3 should specify; if not,
+treat as opaque ("fal manages it"). For now we don't track upload
+references in our DB — the client-supplied `image_url` in the next
+queue submission either works or returns a fal-side 404 we surface
+as upstream error.
+
+### Stage 6 implementation notes
+
+- MIME validation MUST happen on our side from magic bytes (file
+  signature). Never trust client-supplied `Content-Type` —
+  attackers send `Content-Type: image/png` over `.exe` payloads
+  and our gateway shouldn't be the middleman.
+- Token cache key: `fal:storage:token`. TTL from `expires_at`,
+  minus 5_000ms safety margin. One token per gateway process —
+  not per-project, because the token is minted from `FAL_API_KEY`
+  env (the default), not from `projects.fal_api_key` overrides.
+  Stage 6 design assumes upload happens through the default key.
+- Upload itself is NOT idempotent (each upload creates a new
+  blob), so the same rule as `POST /submit` applies: no retries on
+  the upload itself; retries OK on the token-issue call.
+
 ## Response headers (useful for observability)
 
 Every fal response carries:
