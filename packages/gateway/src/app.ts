@@ -119,6 +119,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
               await registerQueueImagesUploadRoute(uploadScope, {
                 storageProvider: storage.provider,
                 defaultFalApiKey: storage.defaultFalApiKey,
+                metrics: options.metrics ?? noopMetricsRecorder,
               });
             },
             { prefix: '' },

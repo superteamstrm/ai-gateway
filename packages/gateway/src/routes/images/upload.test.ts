@@ -63,12 +63,17 @@ function makeStorageProvider(): StorageProvider & {
   return stub as unknown as StorageProvider & typeof stub;
 }
 
+function makeMetrics() {
+  return { inc: vi.fn(), observe: vi.fn() };
+}
+
 type JwtMock = Pick<JwtService, 'verify'>;
 type ApiKeyMock = Pick<ApiKeyService, 'verify'>;
 
 interface AppHandles {
   app: Awaited<ReturnType<typeof buildApp>>;
   storageProvider: ReturnType<typeof makeStorageProvider>;
+  metrics: ReturnType<typeof makeMetrics>;
   jwt: JwtMock & { verify: ReturnType<typeof vi.fn> };
   apiKey: ApiKeyMock & { verify: ReturnType<typeof vi.fn> };
 }
@@ -78,14 +83,17 @@ async function setup(overrides: { authContext?: AuthenticatedContext } = {}): Pr
   const jwt: JwtMock = { verify: vi.fn(async () => ctx) };
   const apiKey: ApiKeyMock = { verify: vi.fn(async () => ctx) };
   const storageProvider = makeStorageProvider();
+  const metrics = makeMetrics();
   const app = await buildApp({
     logger: false,
     authServices: { jwtService: jwt, apiKeyService: apiKey },
     storage: { provider: storageProvider, defaultFalApiKey: FAKE_FAL_API_KEY },
+    metrics: metrics as unknown as Parameters<typeof buildApp>[0]['metrics'],
   });
   return {
     app,
     storageProvider,
+    metrics,
     jwt: jwt as AppHandles['jwt'],
     apiKey: apiKey as AppHandles['apiKey'],
   };
@@ -569,6 +577,150 @@ describe('POST /v1/images/upload — storage-provider errors propagate', () => {
       payload: mp.body,
     });
     expect(res.statusCode).toBe(504);
+  });
+});
+
+describe('POST /v1/images/upload — metrics (S8)', () => {
+  let handles: AppHandles;
+
+  afterEach(async () => {
+    await handles.app.close();
+  });
+
+  it('success: emits gateway_upload_total{status: success} + bytes + duration histograms with bounded labels', async () => {
+    handles = await setup();
+    handles.storageProvider.upload.mockResolvedValue({
+      url: 'https://v3b.fal.media/files/b/abc/x.bin',
+      provider: 'fal',
+    });
+    const mp = multipartBody([
+      { name: 'file', filename: 'x.png', contentType: 'image/png', body: VALID_PNG_BYTES },
+    ]);
+    await handles.app.inject({
+      method: 'POST',
+      url: '/v1/images/upload',
+      headers: { authorization: 'Bearer eyJ-fake-jwt', 'content-type': mp.contentType },
+      payload: mp.body,
+    });
+
+    // Counter: exact label match. cardinality discipline pinned.
+    const incCalls = handles.metrics.inc.mock.calls.filter(
+      ([n]: [string]) => n === 'gateway_upload_total',
+    );
+    expect(incCalls).toHaveLength(1);
+    expect(incCalls[0]?.[1]).toEqual({
+      provider: 'fal',
+      status: 'success',
+      auth_source: 'jwt',
+    });
+
+    // Histograms: provider only (no auth_source — same discipline
+    // as Stage 5 gateway_request_duration_seconds).
+    const observeCalls = handles.metrics.observe.mock.calls;
+    const bytesCall = observeCalls.find(([n]: [string]) => n === 'gateway_upload_bytes');
+    expect(bytesCall?.[1]).toBe(VALID_PNG_BYTES.byteLength);
+    expect(bytesCall?.[2]).toEqual({ provider: 'fal' });
+
+    const durationCall = observeCalls.find(
+      ([n]: [string]) => n === 'gateway_upload_duration_seconds',
+    );
+    expect(durationCall).toBeDefined();
+    expect(durationCall?.[1]).toBeGreaterThanOrEqual(0);
+    expect(durationCall?.[2]).toEqual({ provider: 'fal' });
+  });
+
+  it('rejected (MIME validation): emits status=rejected, NO histograms', async () => {
+    // Histograms only emit on success — a rejection didn't reach
+    // the provider, so bytes/duration aren't meaningful upload
+    // measurements (would skew p95 with sub-millisecond datapoints).
+    handles = await setup();
+    const mp = multipartBody([
+      {
+        name: 'file',
+        filename: 'fake.png',
+        contentType: 'image/png',
+        body: Buffer.from('hello world, not a png'),
+      },
+    ]);
+    await handles.app.inject({
+      method: 'POST',
+      url: '/v1/images/upload',
+      headers: { authorization: 'Bearer eyJ-fake-jwt', 'content-type': mp.contentType },
+      payload: mp.body,
+    });
+
+    expect(handles.metrics.inc).toHaveBeenCalledWith('gateway_upload_total', {
+      provider: 'fal',
+      status: 'rejected',
+      auth_source: 'jwt',
+    });
+    expect(handles.metrics.observe).not.toHaveBeenCalled();
+  });
+
+  it('rejected (extra fields): emits status=rejected', async () => {
+    handles = await setup();
+    const mp = multipartBody([
+      { name: 'file', filename: 'x.png', contentType: 'image/png', body: VALID_PNG_BYTES },
+      { name: 'debug', body: 'true' },
+    ]);
+    await handles.app.inject({
+      method: 'POST',
+      url: '/v1/images/upload',
+      headers: { authorization: 'Bearer eyJ-fake-jwt', 'content-type': mp.contentType },
+      payload: mp.body,
+    });
+    expect(handles.metrics.inc).toHaveBeenCalledWith('gateway_upload_total', {
+      provider: 'fal',
+      status: 'rejected',
+      auth_source: 'jwt',
+    });
+  });
+
+  it('fail (provider error): emits status=fail, no histograms', async () => {
+    handles = await setup();
+    handles.storageProvider.upload.mockRejectedValue(
+      new ProviderUnavailableError('fal storage 503'),
+    );
+    const mp = multipartBody([
+      { name: 'file', filename: 'x.png', contentType: 'image/png', body: VALID_PNG_BYTES },
+    ]);
+    await handles.app.inject({
+      method: 'POST',
+      url: '/v1/images/upload',
+      headers: { authorization: 'Bearer eyJ-fake-jwt', 'content-type': mp.contentType },
+      payload: mp.body,
+    });
+    expect(handles.metrics.inc).toHaveBeenCalledWith('gateway_upload_total', {
+      provider: 'fal',
+      status: 'fail',
+      auth_source: 'jwt',
+    });
+    expect(handles.metrics.observe).not.toHaveBeenCalled();
+  });
+
+  it('auth_source=api_key flows through when caller arrives via API key', async () => {
+    handles = await setup({ authContext: API_KEY_CONTEXT });
+    handles.storageProvider.upload.mockResolvedValue({
+      url: 'https://v3b.fal.media/files/b/abc/y.bin',
+      provider: 'fal',
+    });
+    const mp = multipartBody([
+      { name: 'file', filename: 'x.png', contentType: 'image/png', body: VALID_PNG_BYTES },
+    ]);
+    await handles.app.inject({
+      method: 'POST',
+      url: '/v1/images/upload',
+      headers: {
+        authorization: 'Bearer agw_live_abcdefghijklmnopqrstuvwxyz012345',
+        'content-type': mp.contentType,
+      },
+      payload: mp.body,
+    });
+    expect(handles.metrics.inc).toHaveBeenCalledWith('gateway_upload_total', {
+      provider: 'fal',
+      status: 'success',
+      auth_source: 'api_key',
+    });
   });
 });
 

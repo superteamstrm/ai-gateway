@@ -155,12 +155,62 @@ sum(increase(worker_stats_data_loss_total[1h])) > 0
 
 Empty sections — populated when their stages ship.
 
-### Stage 6 — Image upload
+### Image upload (Stage 6)
 
-To be added:
-- `gateway_upload_total{provider, status}`
-- `gateway_upload_bytes{provider}` (histogram)
-- `gateway_upload_duration_seconds{provider}` (histogram)
+Metrics in play:
+
+| Metric | Type | Labels |
+|---|---|---|
+| `gateway_upload_total` | counter | `provider`, `status` (`success`\|`fail`\|`rejected`), `auth_source` |
+| `gateway_upload_bytes` | histogram | `provider` |
+| `gateway_upload_duration_seconds` | histogram | `provider` |
+
+`status` discipline:
+- `success`  — fal returned the access_url; we forwarded it to the client.
+- `rejected` — we refused before forwarding (multipart limit, MIME validation, no file part). Operator reason in the structured log payload, NOT in the metric label.
+- `fail`     — we forwarded but fal failed (auth, 5xx, timeout, network).
+
+Histograms only emit on `success` — bytes/duration on rejections would skew p95 with sub-millisecond datapoints (we never hit the network).
+
+#### Upload throughput per provider
+
+```promql
+sum by (provider) (rate(gateway_upload_total{status="success"}[5m]))
+```
+
+#### Reject ratio
+
+If this climbs sustainably, client-side validation or our allowlist is misaligned:
+
+```promql
+  sum(rate(gateway_upload_total{status="rejected"}[5m]))
+/ clamp_min(sum(rate(gateway_upload_total[5m])), 1)
+```
+
+#### Upload failure ratio (fal-side problems)
+
+```promql
+  sum(rate(gateway_upload_total{status="fail"}[5m]))
+/ clamp_min(sum(rate(gateway_upload_total{status=~"success|fail"}[5m])), 1)
+```
+
+#### Upload size distribution
+
+```promql
+histogram_quantile(0.50, sum by (le) (rate(gateway_upload_bytes_bucket[5m])))
+histogram_quantile(0.95, sum by (le) (rate(gateway_upload_bytes_bucket[5m])))
+```
+
+#### Upload latency distribution
+
+```promql
+histogram_quantile(0.95, sum by (le) (rate(gateway_upload_duration_seconds_bucket[5m])))
+```
+
+#### Suggested alerts
+
+- `rate(gateway_upload_total{status="fail"}[5m]) > 0.5` over 5m → fal storage degraded.
+- `reject_ratio > 0.20` over 10m → client integration problem OR an attacker spraying invalid bytes.
 
 ### Stage 7 — Rate limiting
 

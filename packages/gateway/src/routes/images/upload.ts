@@ -1,5 +1,11 @@
-import { type StorageProvider, validateImageMime } from '@ai-gateway/core';
-import { ValidationError } from '@ai-gateway/shared';
+import {
+  type AuthSource,
+  type MetricsRecorder,
+  type StorageProvider,
+  noopMetricsRecorder,
+  validateImageMime,
+} from '@ai-gateway/core';
+import { AppError, ValidationError } from '@ai-gateway/shared';
 import fastifyMultipart from '@fastify/multipart';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 
@@ -44,6 +50,23 @@ const MULTIPART_LIMITS = {
   fieldSize: 1024,
 } as const;
 
+/**
+ * `status` label for `gateway_upload_total`. Bounded enum per
+ * MetricsRecorder cardinality discipline.
+ *
+ * - `success`  → fal accepted the upload (200 + access_url).
+ * - `rejected` → we refused before forwarding to fal (multipart
+ *                limit, MIME validation, no file part). Operator
+ *                reason lives in the structured log payload, not
+ *                in the metric label.
+ * - `fail`     → forwarded to fal, but the call failed (provider
+ *                auth, 5xx, timeout, network). Distinct from
+ *                rejected because the cost shape is different —
+ *                fal observability needs to know our side rejected
+ *                vs their side failed.
+ */
+type UploadStatus = 'success' | 'fail' | 'rejected';
+
 export interface QueueImagesUploadRouteOptions {
   readonly storageProvider: StorageProvider;
   /**
@@ -52,6 +75,14 @@ export interface QueueImagesUploadRouteOptions {
    * out of Stage 6 scope (§9.4). DI wires this from `Config`.
    */
   readonly defaultFalApiKey: string;
+  /**
+   * Metrics recorder. Defaults to noop. Stage 11 wires Prometheus.
+   * Emits `gateway_upload_total{provider, status, auth_source}`,
+   * `gateway_upload_bytes{provider}`, and
+   * `gateway_upload_duration_seconds{provider}` per ARCHITECTURE.md
+   * §11.2.
+   */
+  readonly metrics?: MetricsRecorder;
 }
 
 /**
@@ -79,24 +110,90 @@ export async function registerQueueImagesUploadRoute(
     // silently change behavior.
     throwFileSizeLimit: true,
   });
+  const metrics = opts.metrics ?? noopMetricsRecorder;
+  const PROVIDER_LABEL = 'fal';
 
   app.post('/images/upload', async (request, reply) => {
-    const bytes = await readFileBytesOrThrow(request);
+    const start = Date.now();
+    const authSource: AuthSource = request.authContext.source;
 
-    // MIME validation. Throws ValidationError with structured cause —
-    // the error plugin logs cause + emits the standard envelope.
-    const mimeType = await validateImageMime(bytes);
+    let bytes: Uint8Array;
+    let mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
+    try {
+      bytes = await readFileBytesOrThrow(request);
+      mimeType = await validateImageMime(bytes);
+    } catch (err) {
+      // ANY pre-provider rejection (multipart limit, MIME, missing
+      // file) counts as `status: 'rejected'` — distinguishes "our
+      // side refused" from "fal failed". Rejection reason is in
+      // the structured cause, NOT in the metric label (cardinality
+      // — would grow with every new reason we ever add).
+      metrics.inc('gateway_upload_total', {
+        provider: PROVIDER_LABEL,
+        status: 'rejected',
+        auth_source: authSource,
+      });
+      throw err;
+    }
 
-    const result = await opts.storageProvider.upload({
-      apiKey: opts.defaultFalApiKey,
-      file: bytes,
-      mimeType,
-    });
-    reply.code(200).send({
-      url: result.url,
-      provider: result.provider,
-    });
+    // Bytes accepted on our side. Anything that throws past this
+    // point is `status: 'fail'` (provider error). On success,
+    // counter ticks 'success' + histograms observe bytes/duration.
+    try {
+      const result = await opts.storageProvider.upload({
+        apiKey: opts.defaultFalApiKey,
+        file: bytes,
+        mimeType,
+      });
+      const durationSec = Math.max(0, (Date.now() - start) / 1000);
+      metrics.inc('gateway_upload_total', {
+        provider: PROVIDER_LABEL,
+        status: 'success',
+        auth_source: authSource,
+      });
+      // Histograms are provider-only — same discipline as
+      // gateway_request_duration_seconds (Stage 5 S9): rate
+      // breakdowns by auth_source live on the counter; the
+      // distribution doesn't need to multiply buckets per auth
+      // path.
+      metrics.observe('gateway_upload_bytes', bytes.byteLength, {
+        provider: PROVIDER_LABEL,
+      });
+      metrics.observe('gateway_upload_duration_seconds', durationSec, {
+        provider: PROVIDER_LABEL,
+      });
+      reply.code(200).send({
+        url: result.url,
+        provider: result.provider,
+      });
+    } catch (err) {
+      // Provider failure → status='fail'. AppError subclasses
+      // (ProviderAuthError, ProviderUnavailableError, TimeoutError)
+      // surface via the error plugin with the right code. Anything
+      // else gets 500 INTERNAL_ERROR and we still tick the counter
+      // so the rate metric reflects the real failure surface.
+      metrics.inc('gateway_upload_total', {
+        provider: PROVIDER_LABEL,
+        status: classifyFailure(err),
+        auth_source: authSource,
+      });
+      throw err;
+    }
   });
+}
+
+/**
+ * Most post-provider errors are honest failures (`fail`), but a
+ * provider that returned a ValidationError (e.g. fal 422 on a
+ * tiny detail we didn't catch on our side) is still a rejection
+ * from the user's perspective — counter should reflect "we
+ * couldn't store this", not "the server is broken". This is a
+ * narrow path; the common case is `fail`.
+ */
+function classifyFailure(err: unknown): UploadStatus {
+  if (err instanceof ValidationError) return 'rejected';
+  if (err instanceof AppError) return 'fail';
+  return 'fail';
 }
 
 /**
