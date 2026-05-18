@@ -6,6 +6,7 @@ import { type ShutdownLifecycle, registerShutdownHooks } from './lifecycle.js';
 import { authPlugin } from './plugins/auth.js';
 import { errorHandlerPlugin } from './plugins/error.js';
 import { registerHealthRoutes } from './routes/health.js';
+import { registerQueueResultRoute } from './routes/queue/result.js';
 import { registerQueueStatusRoute } from './routes/queue/status.js';
 import { registerQueueSubmitRoute } from './routes/queue/submit.js';
 
@@ -88,8 +89,9 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
         if (queueService) {
           await registerQueueSubmitRoute(scope, { queueService });
           await registerQueueStatusRoute(scope, { queueService });
+          await registerQueueResultRoute(scope, { queueService });
         }
-        // /v1/queue/result, /v1/images/upload, /v1/stats — future stages.
+        // /v1/images/upload, /v1/stats — future stages.
       },
       { prefix: '/v1' },
     );
