@@ -8,6 +8,8 @@ export {
   ProviderError,
   ProviderAuthError,
   ProviderUnavailableError,
+  RequestFailedError,
+  RequestTimedOutError,
   TooEarlyError,
   TimeoutError,
 } from './app-error.js';

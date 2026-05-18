@@ -2,7 +2,9 @@ import {
   type Clock,
   NotFoundError,
   ProviderError,
+  RequestFailedError,
   type RequestId,
+  RequestTimedOutError,
   TooEarlyError,
   toRequestId,
 } from '@ai-gateway/shared';
@@ -453,23 +455,24 @@ describe('QueueService.getResult', () => {
     ).rejects.toBeInstanceOf(TooEarlyError);
   });
 
-  it('throws NotFoundError for failed terminal status (no result to fetch)', async () => {
-    // The "failed | timeout → 404" decision (§6.4 simplification):
-    // we don't expose fal's failure-diagnostic bodies on MVP. Future
-    // work can surface them; for now they're not part of the public
-    // API surface.
+  it('throws RequestFailedError (422 REQUEST_FAILED) for failed terminal status', async () => {
+    // S5 review item 3: status endpoint surfaces 'failed' to the
+    // client; the result endpoint must give a matching shape, not
+    // a 404 that suggests "this request never existed". Typed error
+    // → client picks the right retry decision (resubmit vs retry).
     repo.findById.mockResolvedValue(makeRow({ status: 'failed' }));
     await expect(
       service.getResult({ requestId: REQUEST_ID_BRANDED, project: makeProject() }),
-    ).rejects.toBeInstanceOf(NotFoundError);
+    ).rejects.toBeInstanceOf(RequestFailedError);
     expect(provider.fetchResult).not.toHaveBeenCalled();
   });
 
-  it('throws NotFoundError for timeout terminal status', async () => {
+  it('throws RequestTimedOutError (422 REQUEST_TIMED_OUT) for timeout terminal status', async () => {
     repo.findById.mockResolvedValue(makeRow({ status: 'timeout' }));
     await expect(
       service.getResult({ requestId: REQUEST_ID_BRANDED, project: makeProject() }),
-    ).rejects.toBeInstanceOf(NotFoundError);
+    ).rejects.toBeInstanceOf(RequestTimedOutError);
+    expect(provider.fetchResult).not.toHaveBeenCalled();
   });
 
   it('happy path: completed row → fetches from provider, returns raw output', async () => {

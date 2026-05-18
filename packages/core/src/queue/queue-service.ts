@@ -2,7 +2,9 @@ import {
   type Clock,
   NotFoundError,
   ProviderError,
+  RequestFailedError,
   type RequestId,
+  RequestTimedOutError,
   TooEarlyError,
   toRequestId,
 } from '@ai-gateway/shared';
@@ -221,13 +223,22 @@ export class QueueService {
   /**
    * GET /v1/queue/result/:request_id — section §6.4.
    *
-   * Returns 404 (NotFoundError) on missing/cross-project,
-   * 425 (TooEarlyError) when status is still 'queued' | 'in_progress',
-   * and fal's raw response output on 'completed'. For 'failed' /
-   * 'timeout' we throw NotFoundError today — there's no useful
-   * "result" to return for those terminal states on MVP. fal does
-   * carry diagnostic data for failed jobs that we may want to
-   * surface later; punt to a follow-up.
+   * Error mapping (S5 review item 3 — consistency between status and
+   * result endpoints, so a client developer doesn't see /status say
+   * 'failed' while /result says 404):
+   *
+   *   missing / cross-project  →  404 NotFoundError
+   *   queued | in_progress     →  425 TooEarlyError
+   *   failed                   →  422 RequestFailedError
+   *   timeout                  →  422 RequestTimedOutError
+   *   completed                →  200 + raw fal output
+   *
+   * `failed` / `timeout` use 422 because the request entity is
+   * known and valid; the operation can't be satisfied due to the
+   * resource's terminal state. fal carries diagnostic data on
+   * failed jobs that we may want to surface inside the error body
+   * later — for MVP the typed error class is enough to give the
+   * client the right retry decision (resubmit, don't retry).
    */
   async getResult(input: GetResultInput): Promise<GetResultOutput> {
     const row = await this.requestsRepo.findById(input.requestId, projectIdOf(input.project));
@@ -238,11 +249,11 @@ export class QueueService {
         `Request ${input.requestId} not yet complete (status: ${row.status})`,
       );
     }
-    if (row.status !== 'completed') {
-      // failed | timeout — no result to fetch.
-      throw new NotFoundError(
-        `Request ${input.requestId} ended in ${row.status}; no result available`,
-      );
+    if (row.status === 'failed') {
+      throw new RequestFailedError(`Request ${input.requestId} failed; no result available`);
+    }
+    if (row.status === 'timeout') {
+      throw new RequestTimedOutError(`Request ${input.requestId} timed out; no result available`);
     }
 
     const apiKey = this.resolveApiKey(input.project);

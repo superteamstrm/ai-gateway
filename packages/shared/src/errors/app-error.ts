@@ -140,6 +140,59 @@ export class TooEarlyError extends AppError {
 }
 
 /**
+ * Caller asked for the output of a request that the provider rejected
+ * (`requests.status = 'failed'`). Distinct from `ProviderError`
+ * (transient upstream failure during our own poll) — this fires only
+ * for terminal-state retrieval where the provider itself decided the
+ * job is unrecoverable.
+ *
+ * 422 because the request entity is known and valid, but the
+ * operation can't be satisfied due to the resource's terminal state.
+ * Status endpoint already surfaces `'failed'` to the client; this
+ * error gives the result endpoint a matching shape (S5 review item
+ * 3 — consistency between status and result endpoints).
+ *
+ * ### Operator runbook
+ * 1. Look up the affected `request_id` in `requests`. Cross-reference
+ *    with provider's job page (fal dashboard) to see WHY it failed
+ *    (model rejected input, ran out of GPU memory, etc).
+ * 2. If a single client is hitting this in a loop on the same
+ *    request_id, they're not respecting the terminal state — contact
+ *    them to fix the client.
+ * 3. Fleet-wide spike → check fal status page; could be a model
+ *    regression upstream.
+ */
+export class RequestFailedError extends AppError {
+  readonly statusCode = 422;
+  readonly code = 'REQUEST_FAILED';
+}
+
+/**
+ * Caller asked for the output of a request we abandoned
+ * (`requests.status = 'timeout'`). We marked the request as
+ * timed-out via Stage 8 sweeper after > 1h with no terminal status
+ * from the provider; the result is permanently unavailable from
+ * the gateway's perspective.
+ *
+ * 422 for the same reason as `RequestFailedError` — terminal-state
+ * mismatch, not transient. The client should resubmit, not retry
+ * the same request id.
+ *
+ * ### Operator runbook
+ * 1. Single-request: check `requests.created_at` and the
+ *    `poll-stale-jobs` worker log for the timeout decision moment.
+ *    Was the upstream actually stuck, or did we time out something
+ *    that completed at fal shortly after?
+ * 2. Fleet-wide rate: usually correlates with a fal latency
+ *    regression. The 1h timeout threshold is generous; if it's
+ *    being hit often, fal queue depth is a serious problem.
+ */
+export class RequestTimedOutError extends AppError {
+  readonly statusCode = 422;
+  readonly code = 'REQUEST_TIMED_OUT';
+}
+
+/**
  * Wall-time budget exceeded. Today fires only for upstream HTTP calls
  * (`AbortSignal.timeout` on fetch to provider). Stage 6+ may extend to
  * other timeout scenarios — see TODO.md #12 for the namespace plan.
