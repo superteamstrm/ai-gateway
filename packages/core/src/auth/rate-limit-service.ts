@@ -38,6 +38,9 @@ export const RATE_LIMIT_LUA_SCRIPT = `local key = KEYS[1]
 local now = tonumber(ARGV[1])
 local window = tonumber(ARGV[2])
 local limit = tonumber(ARGV[3])
+if not now or not window or not limit then
+  return redis.error_reply('rateLimitCheck: ARGV[1..3] must all be numeric')
+end
 local cutoff = now - window
 
 redis.call('ZREMRANGEBYSCORE', key, '-inf', cutoff)

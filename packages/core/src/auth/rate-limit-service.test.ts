@@ -57,6 +57,16 @@ describe('RATE_LIMIT_LUA_SCRIPT — snapshot', () => {
     expect(RATE_LIMIT_LUA_SCRIPT).toMatchSnapshot();
   });
 
+  it('rejects non-numeric ARGV via redis.error_reply (defense against malformed callers)', () => {
+    // Even though the JS-side `consume()` validates, the script
+    // defends itself too — if a future caller (different service,
+    // direct EVAL from CLI, refactor mistake) passes garbage to
+    // ARGV[1..3], Redis surfaces an explicit error rather than
+    // silently coercing or NPE-ing on a `nil - nil` expression.
+    expect(RATE_LIMIT_LUA_SCRIPT).toContain('redis.error_reply');
+    expect(RATE_LIMIT_LUA_SCRIPT).toContain('ARGV[1..3]');
+  });
+
   it('contains the four critical ops in order', () => {
     // Belt-and-suspenders to the snapshot — explicit assertions
     // about the load-bearing operations and their order. The
@@ -379,22 +389,81 @@ describe('RateLimitService.consume — concurrency stress (Lua atomicity)', () =
 });
 
 describe('RateLimitService — defineCommand registration', () => {
-  it('registers rateLimitCheck once per Redis client, skips re-registration on reuse', async () => {
-    // ioredis-mock doesn't throw on re-`defineCommand`; we just
-    // confirm the service detects an already-registered command
-    // and doesn't redundantly re-load. Mostly a no-crash test —
-    // the practical importance is that two RateLimitService
-    // instances sharing one Redis (e.g. gateway + worker in
-    // the same process) don't fight over registration.
+  it('registers rateLimitCheck EXACTLY ONCE per Redis client, even with multiple service instances', async () => {
+    // Strict pin via spy: two RateLimitService instances sharing
+    // one Redis client must call `defineCommand` exactly once
+    // total. The detection guard inside the constructor
+    // (`hasRateLimitCheck`) is what enforces this — a future
+    // refactor that drops the guard would still pass the "doesn't
+    // crash" check but waste work re-loading the script on every
+    // service construction.
+    //
+    // Practical concern: gateway + Stage 8 worker may run in the
+    // same process and instantiate their own RateLimitService
+    // pointing at the same Redis client.
     const redis = new (RedisMock as unknown as new () => RedisClient)();
     await redis.flushall();
+    const defineSpy = vi.spyOn(redis, 'defineCommand');
+
     const a = new RateLimitService({ redis, defaultRpm: 5 });
     const b = new RateLimitService({ redis, defaultRpm: 5 });
-    // Both should be functional.
+    const c = new RateLimitService({ redis, defaultRpm: 5 });
+
+    // 3 service instances → exactly 1 defineCommand call.
+    const rateLimitCalls = defineSpy.mock.calls.filter(
+      ([name]: [string]) => name === 'rateLimitCheck',
+    );
+    expect(rateLimitCalls).toHaveLength(1);
+
+    // All instances functional (proves the shared command works).
     const d1 = await a.consume({ projectId: PROJECT_ID, limitRpm: null, authSource: 'jwt' });
     const d2 = await b.consume({ projectId: PROJECT_ID, limitRpm: null, authSource: 'jwt' });
+    const d3 = await c.consume({ projectId: PROJECT_ID, limitRpm: null, authSource: 'jwt' });
     expect(d1.allowed).toBe(true);
     expect(d2.allowed).toBe(true);
+    expect(d3.allowed).toBe(true);
+
+    defineSpy.mockRestore();
+    await redis.quit();
+  });
+
+  it('mixed-project concurrency: 100A + 100B with limit=50 → exactly 50A allowed + 50B allowed', async () => {
+    // Defends against a refactor that accidentally uses a shared
+    // key (no project_id namespacing) — that would make A and B
+    // share quota, and the 200 calls would yield 50 allowed total
+    // instead of 100 (50 per project).
+    //
+    // Also a defensive pin against a Lua bug that mixes ZSET
+    // entries across keys (impossible by Redis semantics, but
+    // the script could in theory be miswritten to use KEYS[1]
+    // for one operation and a hardcoded key for another).
+    const projectA = toProjectId('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa');
+    const projectB = toProjectId('bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb');
+    const redis = new (RedisMock as unknown as new () => RedisClient)();
+    await redis.flushall();
+    const service = new RateLimitService({ redis, defaultRpm: 50 });
+
+    const calls = [
+      ...Array.from({ length: 100 }, () => ({ projectId: projectA }) as const),
+      ...Array.from({ length: 100 }, () => ({ projectId: projectB }) as const),
+    ];
+    const results = await Promise.all(
+      calls.map((c) => service.consume({ ...c, limitRpm: null, authSource: 'jwt' })),
+    );
+
+    const aResults = results.slice(0, 100);
+    const bResults = results.slice(100);
+    const aAllowed = aResults.filter((r) => r.allowed === true).length;
+    const bAllowed = bResults.filter((r) => r.allowed === true).length;
+    expect(aAllowed).toBe(50);
+    expect(bAllowed).toBe(50);
+
+    // Confirm key isolation by reading both ZSETs from raw Redis.
+    const cardA = await redis.zcard(`ratelimit:${projectA}`);
+    const cardB = await redis.zcard(`ratelimit:${projectB}`);
+    expect(cardA).toBe(50);
+    expect(cardB).toBe(50);
+
     await redis.quit();
   });
 });
