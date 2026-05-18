@@ -272,6 +272,35 @@ should bring it back into scope.
   Риск — единственная raw-SQL миграция, написанная руками, может
   тихо протащить мусорное значение и заразить отчёты / биллинг.
 
+## `queue getStatus` stale-observer warn-log — нет event tag и counter'а
+
+- **Now**: `QueueService.getStatus` логирует warn при terminal
+  protection no-op (когда наша view stale и DB уже terminal):
+  ```ts
+  logger.warn(
+    { requestId, observedStatus },
+    'queue getStatus: terminal-protection no-op (stale observer)',
+  );
+  ```
+  Нет `event: 'stale_observer'` tag'а — фрагментирует Sentry
+  grouping по `requestId` (high cardinality). Нет counter'а — не
+  видно baseline rate, чтобы понимать когда spike начался.
+  Сравнить с orphan_request log в `submit` (после S5 ревью item 1
+  он structured + tagged).
+- **Trigger**: Stage 11 (Prometheus + Sentry wiring). Точечная
+  необходимость — когда понадобится дашборд "rate of stale-observer
+  events" или Sentry start grouping by event tag.
+- **Plan**:
+  1. Добавить `event: 'stale_observer'` в payload warn log.
+  2. Добавить counter `gateway_stale_observer_total` (bounded labels:
+     `operation` = 'getStatus' пока единственное место; будущие
+     observers Stage 8 sweeper'а добавят свои значения).
+  3. emit'ить counter РЯДОМ с warn log'ом — `metrics.inc(...)` в той
+     же ветке `if (!applied) { ... }`.
+- **Текущий impact**: нулевой пока нет Prometheus экспортера. На
+  MVP race scenario крайне редкий (требует одновременной активности
+  route + Stage 8 sweeper, а sweeper'а пока нет вообще).
+
 ## StatsBuffer.emit теряет события при недоступности Redis
 
 - **Now**: на любую ошибку Redis (`redis_timeout`, `redis_error`,
