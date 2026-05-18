@@ -153,6 +153,41 @@ describe('errorHandlerPlugin', () => {
       expect(e).toBeInstanceOf(Error);
     }
   });
+
+  describe('RateLimitError → Retry-After header (Stage 7 prep)', () => {
+    it('emits Retry-After header when retryAfterSec is set', async () => {
+      app.get('/throws', async () => {
+        throw new RateLimitError('slow down', { retryAfterSec: 42 });
+      });
+      const res = await app.inject({ method: 'GET', url: '/throws' });
+      expect(res.statusCode).toBe(429);
+      expect(res.headers['retry-after']).toBe('42');
+      expect(res.json()).toEqual({
+        error: { code: 'RATE_LIMIT', message: 'slow down' },
+      });
+    });
+
+    it('OMITS Retry-After when retryAfterSec is not supplied (backward compat)', async () => {
+      app.get('/throws', async () => {
+        throw new RateLimitError('rate limited');
+      });
+      const res = await app.inject({ method: 'GET', url: '/throws' });
+      expect(res.statusCode).toBe(429);
+      expect(res.headers['retry-after']).toBeUndefined();
+    });
+
+    it('header value is the integer seconds verbatim, not a formatted string', async () => {
+      // RFC 7231: Retry-After can be HTTP-date or delta-seconds.
+      // We emit delta-seconds (a non-negative integer). Pin so a
+      // future refactor doesn't accidentally format as ISO date.
+      app.get('/throws', async () => {
+        throw new RateLimitError('limit', { retryAfterSec: 1 });
+      });
+      const res = await app.inject({ method: 'GET', url: '/throws' });
+      expect(res.headers['retry-after']).toBe('1');
+      expect(res.headers['retry-after']).not.toMatch(/[A-Za-z]/);
+    });
+  });
 });
 
 describe('errorHandlerPlugin — log contract (ARCHITECTURE.md §10.5)', () => {

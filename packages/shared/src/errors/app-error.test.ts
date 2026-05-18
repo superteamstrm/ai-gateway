@@ -15,6 +15,34 @@ import {
   ValidationError,
 } from './app-error.js';
 
+describe('RateLimitError — retryAfterSec extension', () => {
+  it('defaults to undefined when not supplied (backward compatible)', () => {
+    const err = new RateLimitError('rate limited');
+    expect(err.retryAfterSec).toBeUndefined();
+    expect(err.statusCode).toBe(429);
+    expect(err.code).toBe('RATE_LIMIT');
+  });
+
+  it('preserves retryAfterSec when passed via options', () => {
+    const err = new RateLimitError('rate limited', { retryAfterSec: 42 });
+    expect(err.retryAfterSec).toBe(42);
+  });
+
+  it('still accepts cause alongside retryAfterSec', () => {
+    const root = new Error('underlying');
+    const err = new RateLimitError('rate limited', { cause: root, retryAfterSec: 10 });
+    expect(err.cause).toBe(root);
+    expect(err.retryAfterSec).toBe(10);
+  });
+
+  it('survives instanceof checks (no broken prototype chain from custom ctor)', () => {
+    const err = new RateLimitError('x', { retryAfterSec: 1 });
+    expect(err).toBeInstanceOf(RateLimitError);
+    expect(err).toBeInstanceOf(AppError);
+    expect(err).toBeInstanceOf(Error);
+  });
+});
+
 const concreteCases = [
   { Ctor: AuthError, statusCode: 401, code: 'AUTH_FAILED' },
   { Ctor: ForbiddenError, statusCode: 403, code: 'FORBIDDEN' },

@@ -1,4 +1,4 @@
-import { AppError } from '@ai-gateway/shared';
+import { AppError, RateLimitError } from '@ai-gateway/shared';
 import type { FastifyError, FastifyPluginAsync } from 'fastify';
 import fp from 'fastify-plugin';
 
@@ -14,6 +14,14 @@ const errorPluginImpl: FastifyPluginAsync = async (app) => {
         request.log.error({ err: error, cause: error.cause }, error.message);
       } else {
         request.log.warn({ err: error }, error.message);
+      }
+      // RateLimitError carries Retry-After info. Pre-set the header
+      // before .send() so the standard envelope sits next to the
+      // HTTP-level retry signal — clients reading Retry-After
+      // (curl --retry, well-behaved SDKs) get a typed hint without
+      // having to parse the JSON body.
+      if (error instanceof RateLimitError && typeof error.retryAfterSec === 'number') {
+        reply.header('Retry-After', String(error.retryAfterSec));
       }
       reply.code(error.statusCode).send({
         error: {

@@ -28,9 +28,35 @@ export class NotFoundError extends AppError {
   readonly code = 'NOT_FOUND';
 }
 
+/**
+ * Per-project rate limit exceeded. Sliding-window check in
+ * `RateLimitService` returned `allowed=false`. The gateway plugin
+ * throws this; the error plugin maps it to HTTP 429 + the standard
+ * envelope.
+ *
+ * ### `retryAfterSec`
+ *
+ * Optional integer seconds. When set, the error plugin emits a
+ * `Retry-After: <sec>` HTTP header alongside the JSON envelope.
+ * Computed by the Lua script as `ceil((earliest_entry_ts + windowMs - now) / 1000)`
+ * — the time until the oldest entry in the current window expires
+ * and frees a slot.
+ *
+ * Stage 7 introduces this. Pre-Stage-7 callers can omit the
+ * argument and get a header-less 429, identical to old behavior.
+ */
 export class RateLimitError extends AppError {
   readonly statusCode = 429;
   readonly code = 'RATE_LIMIT';
+  readonly retryAfterSec?: number;
+
+  constructor(
+    message: string,
+    options?: { cause?: unknown; retryAfterSec?: number },
+  ) {
+    super(message, options);
+    this.retryAfterSec = options?.retryAfterSec;
+  }
 }
 
 /**
