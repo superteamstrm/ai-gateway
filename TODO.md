@@ -369,6 +369,43 @@ should bring it back into scope.
   containing the options object before we patch this. No live
   incident yet.
 
+## Gated integration test per external provider on first real token use
+
+- **Now**: Stage 2 JwtService unit tests use a locally-generated
+  RS256 keypair via `createLocalJWKSet`. They never touch Google's
+  JWKS endpoint. The Stage 6 C6 review found the JWKS URL was
+  pointing at `/robot/v1/metadata/x509/` (PEM certs) instead of
+  `/service_accounts/v1/jwk/` (JSON Web Key Set). Every real
+  Firebase JWT failed with `JWKSInvalid: JSON Web Key Set
+  malformed`. Surfaced only by a real curl with a real Firebase
+  token, 4 months after the code shipped.
+- **Trigger**: any time a new external provider integration ships
+  (current: Firebase JWT, fal queue, fal storage; future: Replicate
+  queue, Stripe webhooks, etc.). The unit-mocks-vs-reality gap
+  applies to all of them — generic patterns drift between docs
+  and actual behavior.
+- **Plan**: pre-merge checklist item — "for any new external
+  provider integration, add a gated integration test (`FAL_LIVE_TEST`-
+  style env switch) that runs against the real upstream BEFORE
+  the first production traffic." Concrete artifacts:
+  - For JwtService: `jwt-service.live.test.ts` gated by
+    `FAL_LIVE_TEST=1` + `FIREBASE_JWT_FOR_LIVE_TEST`. Verifies
+    fresh JWT → Google JWKS reach → signature validates →
+    AuthenticatedContext returned. Bug discovered in Stage 6
+    would have been caught at Stage 2 closure.
+  - For fal queue: ✅ already done — `fal-queue-provider.live.test.ts`
+    (Stage 4 C7) + `queue.live.test.ts` (Stage 5 S10).
+  - For fal storage: ✅ already done — `upload.live.test.ts`
+    (Stage 6 C10). This is what surfaced the multipart-vs-raw-bytes
+    bug in C3.
+  - For Replicate (post-MVP): live test from day 1.
+- **Текущий impact**: the JWKS bug took ~10 minutes to find and
+  fix once it surfaced — but it surfaced 4 months after the code
+  shipped. A gated integration test at Stage 2 closure would have
+  caught it then, when the code was fresh. The cost-of-fix grows
+  with time-from-introduction; live tests are the cheapest
+  insurance.
+
 ## StatsBuffer.emit теряет события при недоступности Redis
 
 - **Now**: на любую ошибку Redis (`redis_timeout`, `redis_error`,
