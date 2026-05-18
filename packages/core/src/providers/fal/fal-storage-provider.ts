@@ -7,7 +7,12 @@ import {
   TimeoutError,
   ValidationError,
 } from '@ai-gateway/shared';
-import { type RetryFetchAttempt, isRetryableNetworkError, retryFetch } from '../../http/helpers.js';
+import {
+  type RetryFetchAttempt,
+  assertSameOrigin,
+  isRetryableNetworkError,
+  retryFetch,
+} from '../../http/helpers.js';
 import type { Logger } from '../../observability/logger.js';
 import { noopMetricsRecorder } from '../../observability/metrics/noop.js';
 import type { MetricsRecorder } from '../../observability/metrics/recorder.js';
@@ -192,6 +197,37 @@ export class FalStorageProvider implements StorageProvider {
       throw new ProviderError('fal storage upload response did not match schema', {
         cause: parsed.error,
       });
+    }
+
+    // Defensive origin pin: `access_url` MUST share origin with the
+    // `baseUrl` fal handed us in the token response. If they diverge,
+    // treat as a compromised / misconfigured upstream and refuse to
+    // surface the URL to the client — mirror of the same protection
+    // applied to statusUrl/responseUrl in FalQueueProvider.
+    //
+    // Why this matters: the access_url is what the client will
+    // include in subsequent queue submits as image_url. If fal's
+    // response somehow contained an attacker-controlled host, our
+    // queue would later GET an attacker URL on behalf of the user.
+    // The Bearer scheme used on upload means a compromised CDN
+    // wouldn't necessarily expose our key, but URL forwarding is
+    // still a real attack surface for downstream poisoning.
+    const expectedOrigin = new URL(cached.baseUrl).origin;
+    try {
+      assertSameOrigin(parsed.data.access_url, expectedOrigin);
+    } catch (err) {
+      this.logger?.error(
+        {
+          provider: 'fal',
+          operation: 'upload',
+          expectedOrigin,
+          receivedAccessUrl: parsed.data.access_url,
+          durationMs: Date.now() - start,
+          err,
+        },
+        'fal upload returned access_url from a different origin — refusing to surface',
+      );
+      throw err;
     }
 
     this.logger?.debug(

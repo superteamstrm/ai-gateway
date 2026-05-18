@@ -94,6 +94,20 @@ function jsonResponse(status: number, body: unknown): Response {
   });
 }
 
+function makeLogger() {
+  const logger = {
+    trace: vi.fn(),
+    debug: vi.fn(),
+    info: vi.fn(),
+    warn: vi.fn(),
+    error: vi.fn(),
+    fatal: vi.fn(),
+    child: vi.fn() as ReturnType<typeof vi.fn>,
+  };
+  logger.child.mockImplementation(() => logger);
+  return logger;
+}
+
 function makeMemoryCache(initial: CachedStorageToken | null = null): StorageTokenCache & {
   get: ReturnType<typeof vi.fn>;
   set: ReturnType<typeof vi.fn>;
@@ -480,6 +494,83 @@ describe('FalStorageProvider.upload', () => {
     await expect(
       provider.upload({ apiKey: 'k', file: TINY_PNG, mimeType: 'image/png' }),
     ).rejects.toBeInstanceOf(TimeoutError);
+  });
+
+  describe('access_url origin guard (defense against compromised upstream)', () => {
+    it('access_url from a different origin → ProviderError + error log', async () => {
+      // Pin: a malicious / misconfigured fal upstream returns an
+      // access_url pointing at attacker.example. Our guard MUST
+      // refuse rather than surface it — the client would otherwise
+      // use it as image_url in subsequent queue submits, and we'd
+      // GET attacker content on their behalf.
+      let call = 0;
+      const fetchFn = vi.fn(async () => {
+        call++;
+        return call === 1
+          ? jsonResponse(200, HAPPY_TOKEN_BODY)
+          : jsonResponse(200, {
+              access_url: 'https://attacker.example/files/poisoned.bin',
+              uploaded: true,
+            });
+      }) as typeof fetch;
+      const logger = makeLogger();
+      const provider = new FalStorageProvider({ fetchFn, logger });
+
+      await expect(
+        provider.upload({ apiKey: 'k', file: TINY_PNG, mimeType: 'image/png' }),
+      ).rejects.toBeInstanceOf(ProviderError);
+
+      expect(logger.error).toHaveBeenCalledWith(
+        expect.objectContaining({
+          provider: 'fal',
+          operation: 'upload',
+          expectedOrigin: 'https://v3b.fal.media',
+          receivedAccessUrl: 'https://attacker.example/files/poisoned.bin',
+        }),
+        expect.stringContaining('different origin'),
+      );
+    });
+
+    it('access_url with same hostname but different port → ProviderError', async () => {
+      // URL.origin includes the port. The guard rejects port spoofs.
+      let call = 0;
+      const fetchFn = vi.fn(async () => {
+        call++;
+        return call === 1
+          ? jsonResponse(200, HAPPY_TOKEN_BODY)
+          : jsonResponse(200, {
+              access_url: 'https://v3b.fal.media:8443/files/x.bin',
+              uploaded: true,
+            });
+      }) as typeof fetch;
+      const provider = new FalStorageProvider({ fetchFn });
+      await expect(
+        provider.upload({ apiKey: 'k', file: TINY_PNG, mimeType: 'image/png' }),
+      ).rejects.toBeInstanceOf(ProviderError);
+    });
+
+    it('access_url with same origin passes through (happy path stays happy)', async () => {
+      // Regression guard for the guard itself — make sure the
+      // happy-path response (already covered above) isn't
+      // accidentally tightened beyond same-origin.
+      let call = 0;
+      const fetchFn = vi.fn(async () => {
+        call++;
+        return call === 1
+          ? jsonResponse(200, HAPPY_TOKEN_BODY)
+          : jsonResponse(200, {
+              access_url: 'https://v3b.fal.media/files/b/different/path.bin',
+              uploaded: true,
+            });
+      }) as typeof fetch;
+      const provider = new FalStorageProvider({ fetchFn });
+      const result = await provider.upload({
+        apiKey: 'k',
+        file: TINY_PNG,
+        mimeType: 'image/png',
+      });
+      expect(result.url).toBe('https://v3b.fal.media/files/b/different/path.bin');
+    });
   });
 
   it('upload response schema mismatch → ProviderError', async () => {
