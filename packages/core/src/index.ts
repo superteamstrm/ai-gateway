@@ -3,6 +3,7 @@ export * from './cache/index.js';
 export * from './clickhouse/index.js';
 export * from './db/index.js';
 export * from './http/index.js';
+export * from './jobs/index.js';
 export * from './observability/index.js';
 export * from './pricing/index.js';
 export * from './providers/index.js';
