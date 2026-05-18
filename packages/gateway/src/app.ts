@@ -1,4 +1,4 @@
-import type { ApiKeyService, JwtService, MetricsRecorder } from '@ai-gateway/core';
+import type { ApiKeyService, JwtService, MetricsRecorder, QueueService } from '@ai-gateway/core';
 import { noopMetricsRecorder } from '@ai-gateway/core';
 import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastify';
 import { type SerializerFn, stdSerializers } from 'pino';
@@ -6,6 +6,7 @@ import { type ShutdownLifecycle, registerShutdownHooks } from './lifecycle.js';
 import { authPlugin } from './plugins/auth.js';
 import { errorHandlerPlugin } from './plugins/error.js';
 import { registerHealthRoutes } from './routes/health.js';
+import { registerQueueSubmitRoute } from './routes/queue/submit.js';
 
 /**
  * Default pino serializers attached to every Fastify logger created by
@@ -45,6 +46,13 @@ export interface AppOptions {
    */
   authServices?: AuthServices;
   /**
+   * Queue-domain service. When provided, the /v1 scope registers
+   * `POST /v1/queue/submit` and (later) the status/result routes.
+   * Pass-through so tests can inject a mock without touching DB /
+   * provider plumbing.
+   */
+  queueService?: QueueService;
+  /**
    * Shutdown lifecycle handles. When provided, `buildApp` registers Fastify
    * `onClose` hooks for db, redis and statsWriter (LIFO execution — see
    * `lifecycle.ts`).
@@ -71,11 +79,16 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
   await registerHealthRoutes(app);
 
   if (options.authServices) {
-    const services = options.authServices;
+    const authServices = options.authServices;
+    const queueService = options.queueService;
     await app.register(
       async (scope) => {
-        await scope.register(authPlugin, services);
-        // /v1/* routes register here in subsequent stages (queue, images, stats).
+        await scope.register(authPlugin, authServices);
+        if (queueService) {
+          await registerQueueSubmitRoute(scope, { queueService });
+        }
+        // /v1/queue/status, /v1/queue/result, /v1/images/upload, /v1/stats —
+        // future stages.
       },
       { prefix: '/v1' },
     );

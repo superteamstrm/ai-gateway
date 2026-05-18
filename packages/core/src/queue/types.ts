@@ -1,6 +1,5 @@
-import type { ProjectId, RequestId } from '@ai-gateway/shared';
-import type { AuthSource } from '../auth/types.js';
-import type { Project } from '../db/schema/projects.js';
+import type { RequestId } from '@ai-gateway/shared';
+import type { AuthSource, ProjectSummary } from '../auth/types.js';
 import type { RequestStatus } from '../repositories/requests-repo.js';
 
 /**
@@ -14,7 +13,13 @@ import type { RequestStatus } from '../repositories/requests-repo.js';
  * exhaustiveness when that branch arrives.
  */
 export interface SubmitInput {
-  readonly project: Project;
+  /**
+   * Caller's project (from `request.authContext.project`). `ProjectSummary`
+   * — the auth-derived shape — not the full Drizzle `Project` row. The
+   * timestamps and notes on `Project` are repo-layer concerns; post-auth
+   * consumers should never see them.
+   */
+  readonly project: ProjectSummary;
   readonly authSource: AuthSource;
   readonly provider: 'fal';
   readonly model: string;
@@ -39,7 +44,7 @@ export interface SubmitOutput {
 
 export interface GetStatusInput {
   readonly requestId: RequestId;
-  readonly project: Project;
+  readonly project: ProjectSummary;
   readonly signal?: AbortSignal;
 }
 
@@ -52,7 +57,7 @@ export interface GetStatusOutput {
 
 export interface GetResultInput {
   readonly requestId: RequestId;
-  readonly project: Project;
+  readonly project: ProjectSummary;
   readonly signal?: AbortSignal;
 }
 
@@ -80,10 +85,6 @@ export function isTerminalStatus(status: RequestStatus): status is TerminalReque
   return (TERMINAL_STATUSES as readonly string[]).includes(status);
 }
 
-export function projectIdOf(project: Project): ProjectId {
-  // Project.id is the raw UUID string from Drizzle; the brand cast is
-  // safe because the row came from the DB where the column is a
-  // generated UUID. Centralized here so call sites don't sprinkle
-  // `as ProjectId` casts.
-  return project.id as ProjectId;
-}
+// projectIdOf removed in S6 refactor — `ProjectSummary.id` is already
+// branded as `ProjectId` (auth services emit branded ids), so consumers
+// read `project.id` directly without a helper cast.

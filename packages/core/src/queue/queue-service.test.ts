@@ -1,15 +1,17 @@
 import {
   type Clock,
   NotFoundError,
+  type ProjectId,
   ProviderError,
   RequestFailedError,
   type RequestId,
   RequestTimedOutError,
   TooEarlyError,
+  toProjectId,
   toRequestId,
 } from '@ai-gateway/shared';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Project } from '../db/schema/projects.js';
+import type { ProjectSummary } from '../auth/types.js';
 import type { RequestRow } from '../db/schema/requests.js';
 import type { QueueProvider } from '../providers/types.js';
 import type { RequestsRepo } from '../repositories/requests-repo.js';
@@ -17,6 +19,8 @@ import { QueueService } from './queue-service.js';
 
 const PROJECT_A_ID = '11111111-1111-1111-1111-111111111111';
 const PROJECT_B_ID = '22222222-2222-2222-2222-222222222222';
+const PROJECT_A: ProjectId = toProjectId(PROJECT_A_ID);
+const PROJECT_B: ProjectId = toProjectId(PROJECT_B_ID);
 const REQUEST_ID = '33333333-3333-3333-3333-333333333333';
 const REQUEST_ID_BRANDED: RequestId = toRequestId(REQUEST_ID);
 
@@ -25,17 +29,14 @@ const RESPONSE_URL = 'https://queue.fal.run/fal-ai/flux/requests/abc';
 
 const FIXED_NOW = new Date('2026-05-15T12:00:00.000Z');
 
-function makeProject(overrides: Partial<Project> = {}): Project {
+function makeProject(overrides: Partial<ProjectSummary> = {}): ProjectSummary {
   return {
-    id: PROJECT_A_ID,
+    id: PROJECT_A,
     name: 'Project A',
     firebaseAud: null,
     status: 'active',
     falApiKey: null,
     rateLimitRpm: null,
-    notes: null,
-    createdAt: new Date('2026-01-01T00:00:00Z'),
-    updatedAt: new Date('2026-01-01T00:00:00Z'),
     ...overrides,
   };
 }
@@ -300,7 +301,7 @@ describe('QueueService.getStatus', () => {
     await expect(
       service.getStatus({
         requestId: REQUEST_ID_BRANDED,
-        project: makeProject({ id: PROJECT_B_ID }),
+        project: makeProject({ id: PROJECT_B }),
       }),
     ).rejects.toBeInstanceOf(NotFoundError);
   });

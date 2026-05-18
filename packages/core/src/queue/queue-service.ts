@@ -21,7 +21,6 @@ import {
   type SubmitInput,
   type SubmitOutput,
   isTerminalStatus,
-  projectIdOf,
 } from './types.js';
 
 export interface QueueServiceOptions {
@@ -100,7 +99,7 @@ export class QueueService {
     let row: Awaited<ReturnType<RequestsRepo['insert']>>;
     try {
       row = await this.requestsRepo.insert({
-        projectId: projectIdOf(input.project),
+        projectId: input.project.id,
         provider: input.provider,
         model: input.model,
         externalId: upstream.requestId,
@@ -169,7 +168,7 @@ export class QueueService {
    * place; counter/histogram calls land in S9.
    */
   async getStatus(input: GetStatusInput): Promise<GetStatusOutput> {
-    const row = await this.requestsRepo.findById(input.requestId, projectIdOf(input.project));
+    const row = await this.requestsRepo.findById(input.requestId, input.project.id);
     if (!row) throw new NotFoundError(`Request ${input.requestId} not found`);
 
     // Already terminal — no need to bother fal again.
@@ -207,7 +206,7 @@ export class QueueService {
         },
         'queue getStatus: terminal-protection no-op (stale observer)',
       );
-      const fresh = await this.requestsRepo.findById(input.requestId, projectIdOf(input.project));
+      const fresh = await this.requestsRepo.findById(input.requestId, input.project.id);
       if (!fresh) {
         // Cannot happen in practice — the row existed at the start
         // of this call. If it disappeared, surface as 404 rather
@@ -241,7 +240,7 @@ export class QueueService {
    * client the right retry decision (resubmit, don't retry).
    */
   async getResult(input: GetResultInput): Promise<GetResultOutput> {
-    const row = await this.requestsRepo.findById(input.requestId, projectIdOf(input.project));
+    const row = await this.requestsRepo.findById(input.requestId, input.project.id);
     if (!row) throw new NotFoundError(`Request ${input.requestId} not found`);
 
     if (row.status === 'queued' || row.status === 'in_progress') {

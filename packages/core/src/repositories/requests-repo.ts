@@ -4,6 +4,17 @@ import type { DbClient } from '../db/client.js';
 import type * as schema from '../db/schema/index.js';
 import { type NewRequestRow, type RequestRow, requests } from '../db/schema/requests.js';
 
+/**
+ * Repo insert input — narrows Drizzle's `NewRequestRow.projectId` (raw
+ * string) to `ProjectId` (branded). Drizzle accepts branded strings
+ * transparently; the brand only constrains callers — passing a raw
+ * UUID is a compile error, forcing callers to go through `toProjectId`
+ * (or pull from a typed source like `request.authContext.project.id`).
+ */
+export type RequestInsertInput = Omit<NewRequestRow, 'projectId'> & {
+  readonly projectId: ProjectId;
+};
+
 export type RequestsRepoDbClient = DbClient<typeof schema>;
 
 /** Terminal statuses — match the schema enum's tail. */
@@ -26,7 +37,7 @@ export interface UpdateStatusInput {
 
 export interface RequestsRepo {
   /** Inserts a new request and returns the persisted row. */
-  insert(values: NewRequestRow): Promise<RequestRow>;
+  insert(values: RequestInsertInput): Promise<RequestRow>;
 
   /**
    * Tenant-scoped lookup. Returns `null` for "row doesn't exist" OR

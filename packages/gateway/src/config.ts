@@ -30,6 +30,20 @@ const ConfigSchema = z.object({
    * verbatim after the `Key ` Authorization prefix.
    */
   FAL_API_KEY: z.string().min(1, 'FAL_API_KEY is required'),
+
+  /**
+   * Connection string for the operational Postgres database. Required
+   * because every authenticated request hits it (projects / api_keys
+   * lookups, requests writes). docker-compose default in
+   * `.env.example`.
+   */
+  POSTGRES_URL: z.string().url('POSTGRES_URL must be a valid URL'),
+
+  /**
+   * Connection string for the Redis cache. Required for the auth
+   * caches (jwt, api_key) and Stage 3+ stats buffer.
+   */
+  REDIS_URL: z.string().url('REDIS_URL must be a valid URL'),
 });
 
 export type Config = z.infer<typeof ConfigSchema>;

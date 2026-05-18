@@ -4,6 +4,8 @@ import { loadConfig } from './config.js';
 
 const VALID = {
   FAL_API_KEY: 'key-id:secret',
+  POSTGRES_URL: 'postgres://gateway:gateway@localhost:5432/gateway',
+  REDIS_URL: 'redis://localhost:6379/0',
 };
 
 describe('loadConfig', () => {
@@ -30,12 +32,32 @@ describe('loadConfig', () => {
 
     it('error message identifies FAL_API_KEY as the failing field', () => {
       try {
-        loadConfig({});
+        loadConfig({ POSTGRES_URL: VALID.POSTGRES_URL, REDIS_URL: VALID.REDIS_URL });
         expect.fail('expected throw');
       } catch (err) {
         expect(err).toBeInstanceOf(ValidationError);
         expect((err as Error).message).toContain('FAL_API_KEY');
       }
+    });
+  });
+
+  describe('POSTGRES_URL / REDIS_URL (mandatory)', () => {
+    it('rejects missing POSTGRES_URL', () => {
+      const { POSTGRES_URL: _, ...rest } = VALID;
+      expect(() => loadConfig(rest)).toThrow(ValidationError);
+    });
+
+    it('rejects missing REDIS_URL', () => {
+      const { REDIS_URL: _, ...rest } = VALID;
+      expect(() => loadConfig(rest)).toThrow(ValidationError);
+    });
+
+    it('rejects POSTGRES_URL that is not a valid URL', () => {
+      expect(() => loadConfig({ ...VALID, POSTGRES_URL: 'not-a-url' })).toThrow(ValidationError);
+    });
+
+    it('rejects REDIS_URL that is not a valid URL', () => {
+      expect(() => loadConfig({ ...VALID, REDIS_URL: 'not-a-url' })).toThrow(ValidationError);
     });
   });
 

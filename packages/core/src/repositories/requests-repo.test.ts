@@ -93,9 +93,12 @@ describe.skipIf(!POSTGRES_TEST_URL)('RequestsRepo (integration)', () => {
     });
 
     it('enforces project_id FK (rejects unknown project)', async () => {
+      // toProjectId validates UUID shape but doesn't touch the DB —
+      // we get a valid `ProjectId` brand for a project that doesn't
+      // exist, and Postgres's FK rejects at insert time.
       await expect(
         repo.insert({
-          projectId: '00000000-0000-0000-0000-000000000000',
+          projectId: toProjectId('00000000-0000-0000-0000-000000000000'),
           ...validBase(),
         }),
       ).rejects.toThrow(/foreign key|projects_id_fk|violates/i);

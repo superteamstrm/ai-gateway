@@ -7,6 +7,7 @@ export type { ProjectsRepo, ProjectsRepoDbClient } from './projects-repo.js';
 export { createRequestsRepo } from './requests-repo.js';
 export type {
   InFlightStatus,
+  RequestInsertInput,
   RequestStatus,
   RequestsRepo,
   RequestsRepoDbClient,

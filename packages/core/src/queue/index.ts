@@ -10,4 +10,4 @@ export type {
   SubmitOutput,
   TerminalRequestStatus,
 } from './types.js';
-export { isTerminalStatus, projectIdOf, TERMINAL_STATUSES } from './types.js';
+export { isTerminalStatus, TERMINAL_STATUSES } from './types.js';
