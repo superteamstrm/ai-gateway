@@ -90,8 +90,7 @@ function assertEnv(): void {
   }
   if (missing.length === 0) return;
   throw new Error(
-    `FAL_LIVE_TEST=1 requires the following env vars; missing: ${missing.join(', ')}.\n` +
-      `See packages/gateway/src/routes/queue/queue.live.test.ts JSDoc for setup steps.`,
+    `FAL_LIVE_TEST=1 requires the following env vars; missing: ${missing.join(', ')}.\nSee packages/gateway/src/routes/queue/queue.live.test.ts JSDoc for setup steps.`,
   );
 }
 

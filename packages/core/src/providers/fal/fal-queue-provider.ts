@@ -8,6 +8,12 @@ import {
   ValidationError,
 } from '@ai-gateway/shared';
 import { Decimal } from 'decimal.js';
+import {
+  type RetryFetchAttempt,
+  assertSameOrigin,
+  isRetryableNetworkError,
+  retryFetch,
+} from '../../http/helpers.js';
 import type { Logger } from '../../observability/logger.js';
 import { noopMetricsRecorder } from '../../observability/metrics/noop.js';
 import type { MetricsRecorder } from '../../observability/metrics/recorder.js';
@@ -22,12 +28,6 @@ import type {
   QueueSubmitResult,
 } from '../types.js';
 import { type FalStatus, FalStatusResponseSchema, FalSubmitResponseSchema } from './fal-schemas.js';
-import {
-  type RetryFetchAttempt,
-  assertSameOrigin,
-  isRetryableNetworkError,
-  retryFetch,
-} from './helpers.js';
 
 const FAL_STATUS_MAP: Record<FalStatus, ProviderStatus> = {
   IN_QUEUE: 'queued',

@@ -532,7 +532,8 @@ describe('QueueService.getStatus — metric emission on terminal transition (S9)
   let service: QueueService;
   let metrics: { inc: ReturnType<typeof vi.fn>; observe: ReturnType<typeof vi.fn> };
   const CREATED_AT = new Date('2026-05-15T11:59:00.000Z');
-  const COMPLETED_AT = FIXED_NOW; // 2026-05-15T12:00:00Z — 60s after createdAt
+  // FIXED_NOW is 2026-05-15T12:00:00Z, 60s after CREATED_AT — the
+  // duration the histogram assertions below expect.
 
   beforeEach(() => {
     provider = makeProvider();
