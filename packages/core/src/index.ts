@@ -9,3 +9,4 @@ export * from './providers/index.js';
 export * from './queue/index.js';
 export * from './repositories/index.js';
 export * from './stats/index.js';
+export * from './upload/index.js';

@@ -24,6 +24,7 @@
     "@clickhouse/client": "^1.8.1",
     "decimal.js": "^10.4.3",
     "drizzle-orm": "^0.36.4",
+    "file-type": "^22.0.1",
     "ioredis": "^5.4.2",
     "jose": "^5.9.6",
     "pg": "^8.13.1",
