@@ -459,6 +459,57 @@ should bring it back into scope.
   means each ZSET is bounded by the limit anyway; the only growth
   vector is project count, which is also bounded.
 
+## Worker multi-process distributed lock
+
+- **Now**: Stage 8 Scheduler holds a per-job in-flight mutex
+  in-memory. With `worker × 1` (ARCHITECTURE.md §13.2) this is
+  enough — only one process schedules ticks, the mutex prevents
+  overlap within that process. JSDoc on the Scheduler class makes
+  this invariant explicit.
+- **Trigger**: scale worker to 2+ replicas. Each replica would
+  independently tick `flush-stats` / `poll-stale-jobs`, doubling
+  fal Status API calls AND racing on `findStaleInFlight` (both
+  fetch the same 50 rows; only one wins the WHERE clause filter,
+  but both spend the fal API call).
+- **Plan**: per-job Redis-distributed lock via `SET key value NX
+  PX <ttl>` pattern, where `value` is a unique tick-id and `ttl`
+  is slightly longer than max tick duration. Each Scheduler
+  attempts `SET ratelimit:job:<name>:lock <tickId> NX PX 60000`
+  at tick start; loser skips with `outcome: 'overlap'`. Release
+  via `EVAL "if get == tickId then del" END` so a slow tick
+  can't accidentally release a successor's lock. Stage 7 already
+  has the Lua infrastructure for this pattern.
+- **Текущий impact**: zero. Single-replica deployment is the spec
+  for MVP. The mutex is the right shape; what changes is its
+  storage (memory → Redis) when we scale.
+
+## findStaleInFlight composite index
+
+- **Now**: Stage 8 C3 ships
+  `SELECT ... WHERE status IN ('queued', 'in_progress') AND
+   created_at < $1 AND (last_polled_at IS NULL OR last_polled_at < $2)
+   ORDER BY created_at ASC LIMIT 50`.
+  Postgres uses `idx_requests_status` partial index (from Stage
+  5 S3 migration) which already filters `status IN ('queued',
+  'in_progress')`. With ≤10k in-flight rows that index alone is
+  fast (≤1ms). Beyond that, the `created_at` + `last_polled_at`
+  filters scan via table.
+- **Trigger**: one of:
+  - >100k rows in `requests` table with any in-flight status
+    (analytics queries get slow even on partial-status index)
+  - `pg_stat_statements` shows `findStaleInFlight` p95 > 100ms
+  - Worker tick wall-time exceeds 5 minutes (scheduler skips
+    next tick due to overlap mutex; sustained → backlog grows)
+- **Plan**: composite index
+  `CREATE INDEX CONCURRENTLY idx_requests_stale_inflight
+   ON requests (status, created_at, last_polled_at)
+   WHERE status IN ('queued', 'in_progress');`
+  The partial WHERE clause means the index ONLY covers in-flight
+  rows; terminal rows don't bloat it. `CONCURRENTLY` so the
+  migration doesn't lock the table.
+- **Текущий impact**: nil at current scale (~hundreds of
+  in-flight rows max). Premature optimization for now.
+
 ## StatsBuffer.emit теряет события при недоступности Redis
 
 - **Now**: на любую ошибку Redis (`redis_timeout`, `redis_error`,

@@ -863,11 +863,51 @@ provider.submit({ apiKey: project.falApiKey ?? DEFAULT_FAL_API_KEY, model, input
 
 ### 10.4 Воркер `poll-stale-jobs`
 
-Раз в 5 минут:
-- Выбирает requests со `status IN ('queued', 'in_progress')`, `created_at < now() - 10min`, `last_polled_at IS NULL OR < now() - 5min`.
-- Опрашивает статус у fal.ai.
-- Обновляет Postgres, эмитит метрику при терминальном статусе (через тот же emit-lock, см. §11.2).
-- Таймаутит requests старше 1 часа → `status='timeout'`.
+Раз в **300s (5 минут)** — interval в `worker/config.ts` (`WORKER_POLL_STALE_INTERVAL_MS`). Safety-net для request lifecycle; primary status path остаётся route'ом (Stage 5 sync-poll).
+
+#### Row selection
+
+```sql
+SELECT *
+FROM requests
+WHERE status IN ('queued', 'in_progress')
+  AND created_at < NOW() - INTERVAL '10 minutes'
+  AND (last_polled_at IS NULL OR last_polled_at < NOW() - INTERVAL '5 minutes')
+ORDER BY created_at ASC
+LIMIT 50;
+```
+
+Triple filter: `status` (only stuck), `created_at` (not fresh — route handles those), `last_polled_at` (don't re-hit fal too soon). `ORDER BY created_at ASC` — process oldest first, gives priority to the worst-stale.
+
+`LIMIT 50` per tick is the **hard cap**. Bumping it requires investigating root-cause first (см. TODO #28 + JSDoc invariant в job).
+
+#### Per-row outcomes
+
+| Condition | Action | Outcome label |
+|---|---|---|
+| `created_at < now - 1h` | Direct `UPDATE` to `status='timeout'`, **no fal poll** (saves an API call for a job that's already given up on) | `timeout` |
+| fal returns terminal (completed/failed) | `updateStatusAndPolled` to terminal + `acquireMetricEmitLock` → emit `gateway_requests_total` + duration histogram if won. Race-safe: ONE of route/sweeper wins the lock, the other no-ops the metrics. | `terminated` |
+| fal returns in-flight | Bump `last_polled_at` only | `polled` |
+| fal error / network | Log + skip this row, continue iterating | `error` |
+
+#### Job-level result
+
+- All rows OK → `success`
+- ≥1 row produced `error` outcome but others succeeded → `partial`
+- Initial SELECT failed (DB down) → `fail`
+- 0 rows matched → `skipped` with `reason: 'nothing_to_do'`
+
+Per-row error in one row doesn't fail the whole job — one bad request shouldn't stop the sweeper from making progress on the 49 others.
+
+### 10.5 Error envelope контракт
+
+Все ошибки, идущие наружу через `gateway/plugins/error.ts`, имеют единый shape:
+
+```json
+{ "error": { "code": "VALIDATION", "message": "..." } }
+```
+
+**Никогда** в response body:
 
 ### 10.5 Error envelope контракт
 
@@ -947,7 +987,9 @@ RETURNING id;
 - Пусто → другой writer уже emit'нул → пропускаем.
 
 Запрос атомарен на уровне Postgres MVCC. Repo экспонирует это как `acquireMetricEmitLock(id): Promise<boolean>`.
-| `worker_jobs_processed_total` | `job_name`, `status` | Stage 8+ |
+| `worker_jobs_processed_total` | `job_name`, `status` ('success'\|'partial'\|'skipped'\|'fail') | Stage 8 |
+| `worker_jobs_duration_seconds` | `job_name` (histogram) | Stage 8 |
+| `worker_poll_stale_outcomes_total` | `outcome` ('polled'\|'terminated'\|'timeout'\|'error') | Stage 8 |
 
 ### 11.3 Sentry
 
@@ -1161,7 +1203,37 @@ GitHub Actions:
   5. `/health` stays public + un-rate-limited.
 
 ### Этап 8: Worker — базовые job'ы
-- [ ] flush-stats, poll-stale-jobs.
+
+**Scheduler choice** — `setInterval` для MVP (zero deps, interval-based jobs only). Stage 9 добавит `node-cron` для daily jobs (`sync-fal-pricing` 03:00 UTC, `reconcile-fal-usage`). Гибридная стратегия: каждый job знает свою cadence (interval vs cron), Scheduler diff'аится в runtime.
+
+**Single-process invariant** — Worker × 1 per ARCHITECTURE.md §13.2. Per-job in-flight mutex живёт в-памяти Scheduler'а. Multi-process scaling требует distributed lock — TODO #27 trigger 2+ replicas.
+
+**Job result discipline** — 4 bounded outcomes для `worker_jobs_processed_total{status}`:
+- `success` — все операции OK
+- `partial` — частичное выполнение (some rows errored but job made progress)
+- `skipped` — nothing_to_do OR overlap (previous tick still running)
+- `fail` — upstream query / infrastructure failure
+
+Dashboards (Stage 11) рисуют ratio of statuses per job_name.
+
+- [ ] D1: docs — §10.4 expansion (row-selection, per-row outcomes, job-level result), §11.2 new worker metrics, §14 checklist (this commit).
+- [ ] C1: `packages/core/src/jobs/` scaffolding — `Job` interface (`{ name, run() }` returning `JobResult`), `Scheduler` primitive (setInterval-based, per-job in-flight mutex против overlap, consecutive-failure counter с warn-log 'job_continuously_failing' при >5 fail подряд для Stage 11 alert hook, exception catch → status='fail', metric emission per tick).
+- [ ] C2: `flush-stats-job.ts` — thin wrapper над `ClickHouseStatsWriter.drainOnce()` (Stage 3). Loop until empty OR per-tick wall-time cap (30s) OR maxIterations bound. JSDoc invariant: при burst scheduler interval effectively bypassed (loop drains until empty), это intentional — empty-buffer guarantee стоит дороже cadence regularity.
+- [ ] C3: `poll-stale-jobs-job.ts` + new `RequestsRepo.findStaleInFlight` query. Per-row branch (timeout shortcut / terminal transition + emit-lock / polled / error). **Critical regression test**: "race — sweeper and route both observe transition → exactly one metric emit" pins the `acquireMetricEmitLock` infrastructure across both call sites.
+- [ ] C4: worker entry point — `packages/worker/src/index.ts` mirrors gateway's shape. `config.ts` adds `WORKER_FLUSH_STATS_INTERVAL_MS=5000`, `WORKER_POLL_STALE_INTERVAL_MS=300000`. `di.ts` builds db + redis + clickhouse + repos + provider + statsWriter + jobs + scheduler.
+- [ ] C5: `Dockerfile` (multi-stage, builds all packages) + `docker-compose.yml` worker service (same image as gateway, `command:` differs).
+- [ ] C6: integration tests for scheduler+jobs lifecycle, graceful shutdown drains in-flight tick.
+- [ ] C7: live e2e (gated FAL_LIVE_TEST=1) — sweeper picks up real stuck request, polls fal, updates row. **Additional test**: "marks ancient request (>1h) as timeout without fal call" pins the timeout-shortcut branch.
+- **Не в Stage 8**: `sync-fal-pricing` / `reconcile-fal-usage` (Stage 9), distributed-lock multi-process worker (TODO #27), composite index on `findStaleInFlight` query (TODO #28).
+- **Открытые решения** (закрыты до старта C1):
+  1. setInterval over node-cron — Stage 9 adds cron alongside.
+  2. Jobs in `packages/core/src/jobs/`; worker imports.
+  3. Sweeper interval 300s per §10.4 (NOT 60s — 5× load with marginal benefit).
+  4. One Dockerfile, `command:` differs per service.
+  5. `JobResult.status` 4-bounded for Stage 11 dashboarding.
+  6. Per-row error → continue iteration; job-level `partial`.
+  7. Limit 50/tick — JSDoc invariant against naive bumping.
+  8. Single-process Scheduler — multi-process deferred to TODO #27.
 
 ### Этап 9: Worker — fal.ai интеграция
 - [ ] sync-fal-pricing.
