@@ -1,12 +1,14 @@
 import {
   ApiKeyService,
   FalQueueProvider,
+  FalStorageProvider,
   JwtService,
   QueueService,
   createApiKeysRepo,
   createDbClient,
   createProjectsRepo,
   createRedisClient,
+  createRedisStorageTokenCache,
   createRequestsRepo,
   schema,
 } from '@ai-gateway/core';
@@ -63,11 +65,19 @@ export function buildAppFromConfig(config: Config): BuiltApp {
     clock: systemClock,
   });
 
+  // Storage: one provider per process, one Redis-backed token cache
+  // pointed at the same Redis as auth caches. Token TTL math
+  // (safety margin + 24h cap) lives inside the cache factory.
+  const storageProvider = new FalStorageProvider({
+    tokenCache: createRedisStorageTokenCache({ redis }),
+  });
+
   return {
     appOptions: {
       logger: { level: config.LOG_LEVEL },
       authServices: { jwtService, apiKeyService },
       queueService,
+      storage: { provider: storageProvider, defaultFalApiKey: config.FAL_API_KEY },
       lifecycle: { db, redis },
     },
     close: async () => {

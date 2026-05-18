@@ -1,4 +1,10 @@
-import type { ApiKeyService, JwtService, MetricsRecorder, QueueService } from '@ai-gateway/core';
+import type {
+  ApiKeyService,
+  JwtService,
+  MetricsRecorder,
+  QueueService,
+  StorageProvider,
+} from '@ai-gateway/core';
 import { noopMetricsRecorder } from '@ai-gateway/core';
 import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastify';
 import { type SerializerFn, stdSerializers } from 'pino';
@@ -6,6 +12,7 @@ import { type ShutdownLifecycle, registerShutdownHooks } from './lifecycle.js';
 import { authPlugin } from './plugins/auth.js';
 import { errorHandlerPlugin } from './plugins/error.js';
 import { registerHealthRoutes } from './routes/health.js';
+import { registerQueueImagesUploadRoute } from './routes/images/upload.js';
 import { registerQueueResultRoute } from './routes/queue/result.js';
 import { registerQueueStatusRoute } from './routes/queue/status.js';
 import { registerQueueSubmitRoute } from './routes/queue/submit.js';
@@ -55,6 +62,16 @@ export interface AppOptions {
    */
   queueService?: QueueService;
   /**
+   * Storage-domain provider + the default fal API key for upload
+   * tokens. When provided, the /v1 scope registers
+   * `POST /v1/images/upload` with a scoped multipart parser
+   * (20 MB limit, 1 file, no fields).
+   */
+  storage?: {
+    readonly provider: StorageProvider;
+    readonly defaultFalApiKey: string;
+  };
+  /**
    * Shutdown lifecycle handles. When provided, `buildApp` registers Fastify
    * `onClose` hooks for db, redis and statsWriter (LIFO execution — see
    * `lifecycle.ts`).
@@ -83,6 +100,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
   if (options.authServices) {
     const authServices = options.authServices;
     const queueService = options.queueService;
+    const storage = options.storage;
     await app.register(
       async (scope) => {
         await scope.register(authPlugin, authServices);
@@ -91,7 +109,22 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
           await registerQueueStatusRoute(scope, { queueService });
           await registerQueueResultRoute(scope, { queueService });
         }
-        // /v1/images/upload, /v1/stats — future stages.
+        if (storage) {
+          // Multipart parser is registered INSIDE the upload route
+          // module — scoped to a child Fastify context so the 20 MB
+          // body limit and parser only apply to /v1/images/upload,
+          // not to the queue routes that take small JSON bodies.
+          await scope.register(
+            async (uploadScope) => {
+              await registerQueueImagesUploadRoute(uploadScope, {
+                storageProvider: storage.provider,
+                defaultFalApiKey: storage.defaultFalApiKey,
+              });
+            },
+            { prefix: '' },
+          );
+        }
+        // /v1/stats — future stages.
       },
       { prefix: '/v1' },
     );
