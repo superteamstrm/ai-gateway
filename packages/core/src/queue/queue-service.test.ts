@@ -248,9 +248,16 @@ describe('QueueService.submit', () => {
 
     expect(logger.error).toHaveBeenCalledWith(
       expect.objectContaining({
-        externalId: 'fal-req-orphan',
+        // event tag is the grep/Sentry-grouping key (S5 review item 1).
+        // Pinned here so a careless future refactor that drops it
+        // breaks loudly.
+        event: 'orphan_request',
         provider: 'fal',
+        model: 'fal-ai/flux/dev',
+        projectId: PROJECT_A_ID,
+        externalId: 'fal-req-orphan',
         err: dbErr,
+        cause: dbErr,
       }),
       expect.stringContaining('orphan'),
     );

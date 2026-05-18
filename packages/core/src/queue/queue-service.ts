@@ -113,12 +113,19 @@ export class QueueService {
       // handles the lifecycle. Re-throw so the route returns 502 —
       // the client should NOT see a queued-success response if our
       // book-keeping failed.
+      //
+      // The `event: 'orphan_request'` tag is the grep key for both
+      // log aggregators and Sentry grouping — every orphan rolls up
+      // into one issue rather than fragmenting by model/project.
       this.logger?.error(
         {
+          event: 'orphan_request',
           provider: input.provider,
           model: input.model,
+          projectId: input.project.id,
           externalId: upstream.requestId,
           err,
+          cause: err,
         },
         'queue submit: provider call succeeded but DB insert failed (orphan)',
       );
