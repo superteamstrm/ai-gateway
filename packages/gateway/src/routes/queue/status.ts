@@ -33,7 +33,9 @@ export async function registerQueueStatusRoute(
     const result = await opts.queueService.getStatus({
       requestId: toRequestId(parsed.data.request_id),
       project: request.authContext.project,
-      signal: request.signal,
+      // request.signal NOT forwarded — see TODO #20 and the comment
+      // in routes/queue/submit.ts. Fastify v5 fires it prematurely
+      // and breaks outbound fetches.
     });
     return {
       request_id: result.requestId,

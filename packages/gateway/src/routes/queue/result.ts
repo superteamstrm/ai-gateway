@@ -27,7 +27,8 @@ export async function registerQueueResultRoute(
     const result = await opts.queueService.getResult({
       requestId: toRequestId(parsed.data.request_id),
       project: request.authContext.project,
-      signal: request.signal,
+      // request.signal NOT forwarded — see TODO #20 and the comment
+      // in routes/queue/submit.ts.
     });
     // Raw pass-through (ARCHITECTURE.md §6.4): every byte fal returned
     // for the completed job lands in the client's response unchanged.

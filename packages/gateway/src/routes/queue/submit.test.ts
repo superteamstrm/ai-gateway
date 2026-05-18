@@ -152,6 +152,12 @@ describe('POST /v1/queue/submit — happy paths', () => {
         input: { prompt: 'a cat' },
       }),
     );
+    // Regression pin: route MUST NOT forward `request.signal` into the
+    // service chain — see routes/queue/submit.ts comment + TODO #20.
+    // Fastify v5's request.signal aborts ~40ms after the handler
+    // starts (pre-S6 we had this and every submit returned 504).
+    const callArgs = handles.queueService.submit.mock.calls[0]?.[0];
+    expect(callArgs).not.toHaveProperty('signal');
   });
 
   it('API-key path: same DTO shape, authSource=api_key, JWT service not consulted', async () => {

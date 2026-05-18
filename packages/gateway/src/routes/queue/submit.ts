@@ -45,11 +45,15 @@ export async function registerQueueSubmitRoute(
       provider: parsed.data.provider,
       model: parsed.data.model,
       input: parsed.data.input,
-      // Fastify v5 exposes `request.signal` (an AbortSignal that fires
-      // when the client disconnects or the server is shutting down).
-      // Forwarding it to the provider means an aborted request actually
-      // cancels the in-flight outbound HTTP — no orphan fal calls.
-      signal: request.signal,
+      // Intentionally NOT forwarding `request.signal`: Fastify v5's
+      // request.signal aborts ~40ms after the handler starts (likely
+      // tied to request-body-consumed lifecycle, not client-disconnect
+      // — verified by repro on Node 20.20 AND Node 22.22). Forwarding
+      // it makes every outbound fetch fail with AbortError at ~50ms.
+      // The provider's internal AbortSignal.timeout(30_000) still
+      // bounds the wall-time. Client-disconnect cancellation is a
+      // nice-to-have but currently impossible via request.signal alone.
+      // See TODO #20.
     });
     reply.code(202).send({
       request_id: result.requestId,

@@ -100,6 +100,40 @@ function makeLogger() {
 }
 
 describe('FalQueueProvider.submit', () => {
+  it('completes quickly without an external signal — no premature abort (regression for the S6 request.signal bug)', async () => {
+    // Day-1 bug: route forwarded Fastify v5's `request.signal` into
+    // the provider. That signal aborts ~40ms into the handler (tied
+    // to request-body-consumed lifecycle, NOT client-disconnect),
+    // and our AbortSignal.any combined it with the timeout signal
+    // → outbound fetch died with AbortError → we mapped to
+    // TimeoutError(504). User got 504 for every submit in ~60ms.
+    //
+    // This test pins the contract: submit with NO external signal
+    // and a generous timeout (30s) MUST complete promptly on a
+    // mocked successful fetch. < 100ms is generous — typical
+    // mocked-fetch run is < 10ms. If anything in the provider
+    // ever introduces a stale signal source, this test fails fast.
+    const fetchFn = vi.fn(async () => jsonResponse(200, HAPPY_SUBMIT_BODY)) as typeof fetch;
+    const provider = new FalQueueProvider({ fetchFn, timeoutMs: 30_000 });
+
+    const start = Date.now();
+    const result = await provider.submit({
+      apiKey: 'key-id:secret',
+      model: 'fal-ai/flux/dev',
+      input: { prompt: 'a cat' },
+      // No `signal` — exactly how the route now calls it after the fix.
+    });
+    const elapsed = Date.now() - start;
+
+    expect(elapsed).toBeLessThan(100);
+    expect(result.requestId).toBe('019e2be1-70c1-7160-a15b-c01922d6e9d3');
+    // Sanity: the signal the provider passed to fetch must NOT be
+    // already aborted (would fail the fetch instantly even when no
+    // external signal was passed).
+    const init = (fetchFn as ReturnType<typeof vi.fn>).mock.calls[0]?.[1];
+    expect((init?.signal as AbortSignal).aborted).toBe(false);
+  });
+
   it('happy path: POSTs to {baseUrl}/{model} with Authorization header, returns SubmitResult', async () => {
     const fetchFn = vi.fn(async () => jsonResponse(200, HAPPY_SUBMIT_BODY)) as typeof fetch;
     const provider = new FalQueueProvider({ fetchFn });

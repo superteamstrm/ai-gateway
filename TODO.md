@@ -301,6 +301,41 @@ should bring it back into scope.
   MVP race scenario крайне редкий (требует одновременной активности
   route + Stage 8 sweeper, а sweeper'а пока нет вообще).
 
+## Client-disconnect cancellation для outbound fetch в routes
+
+- **Now**: Stage 5 S6/S7/S8 routes НЕ форвардят `request.signal` в
+  `queueService.submit/getStatus/getResult`. Provider'у уходит только
+  внутренний `AbortSignal.timeout(30_000)`. Если клиент дисконнектит
+  (curl Ctrl+C, mobile app закрывается) — outbound запрос к fal
+  продолжается до завершения или таймаута. Считается мелким минусом
+  на MVP: fal в любом случае оплачивается за started job, отмена
+  retrieve'а нашего ответа ничего не сэкономит.
+- **Trigger**: одно из:
+  - First fal latency regression where clients start disconnecting
+    en masse during slow polls, и мы хотим освободить outbound pool
+    быстрее.
+  - Fastify патч-релиз, который чинит `request.signal` семантику
+    ("aborts on client disconnect" вместо текущего "aborts when
+    request body consumed ~40ms in").
+  - Upgrade на Fastify 6+ с новой ABI.
+- **Plan**: одна из:
+  1. Listen `request.raw.socket` close events manually, build our own
+     AbortController scoped to the handler lifecycle. Verify with
+     repro: подключить, отправить, обрубить connection — fetch
+     должен прерваться. Если работает — wrap в helper'е
+     `createClientDisconnectSignal(request: FastifyRequest)`.
+  2. Дождаться Fastify upstream fix и просто разкомментировать
+     `signal: request.signal` в трёх routes.
+- **Why это сейчас bug, не дизайн**: Изначально S6 commit пихал
+  `signal: request.signal` в provider chain. Получалось 504 TIMEOUT
+  за ~50ms на каждый запрос (`AbortError` из undici, через наш
+  TimeoutError mapping). Воспроизводимо и на Node 20.20, и на
+  Node 22.22 — это поведение Fastify v5, не Node-версионный баг.
+- **Текущий impact**: нулевой на happy path. Outbound запросы к fal
+  отрабатывают нормально с 30s timeout (нашим), не зависят от
+  request.signal. Single-process orphan тоже минимальный — fal
+  принял job, мы ему уже ничего не должны.
+
 ## StatsBuffer.emit теряет события при недоступности Redis
 
 - **Now**: на любую ошибку Redis (`redis_timeout`, `redis_error`,
