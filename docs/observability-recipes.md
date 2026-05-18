@@ -212,9 +212,51 @@ histogram_quantile(0.95, sum by (le) (rate(gateway_upload_duration_seconds_bucke
 - `rate(gateway_upload_total{status="fail"}[5m]) > 0.5` over 5m → fal storage degraded.
 - `reject_ratio > 0.20` over 10m → client integration problem OR an attacker spraying invalid bytes.
 
-### Stage 7 — Rate limiting
+### Rate limiting (Stage 7)
 
-To be added once the sliding-window limiter lands.
+Metric in play:
+
+| Metric | Type | Labels |
+|---|---|---|
+| `gateway_rate_limit_blocked_total` | counter | `auth_source` |
+
+Cardinality discipline: `project_id` deliberately NOT a label — would
+explode the time-series count with one entry per tenant. Project
+context lives in the structured log
+(`event: 'rate_limit_blocked'`) instead.
+
+#### Block rate per auth source
+
+```promql
+sum by (auth_source) (rate(gateway_rate_limit_blocked_total[5m]))
+```
+
+#### Block ratio (vs all incoming submissions)
+
+```promql
+  sum(rate(gateway_rate_limit_blocked_total[5m]))
+/ clamp_min(sum(rate(gateway_requests_submitted_total[5m])), 1)
+```
+
+If sustained > 0.05 (5%), either rate_limit_rpm is too low for
+the active tenant base, or a runaway client is hammering. Cross-
+reference with the `rate_limit_blocked` structured logs to identify
+the project via `projectId` field — operators get the answer from
+logs because the metric label set stays cardinality-safe.
+
+#### Top-N blocked auth sources (one-off triage)
+
+If both jwt and api_key are blocking, mobile clients and backend
+clients are both saturating their quota — likely a misconfigured
+default. If only api_key blocks, a backend integration is over-
+polling.
+
+#### Suggested alerts
+
+- `rate(gateway_rate_limit_blocked_total[5m]) > 1` per second
+  over 5 min → sustained pressure, investigate.
+- Block ratio > 5% over 10 min → quota tuning needed OR runaway
+  client.
 
 ### Stage 8 — Worker
 
