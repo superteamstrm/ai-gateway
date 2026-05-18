@@ -4,6 +4,7 @@ import {
   FalStorageProvider,
   JwtService,
   QueueService,
+  RateLimitService,
   createApiKeysRepo,
   createDbClient,
   createProjectsRepo,
@@ -72,11 +73,18 @@ export function buildAppFromConfig(config: Config): BuiltApp {
     tokenCache: createRedisStorageTokenCache({ redis }),
   });
 
+  // Rate limit: one service per process, sharing the same Redis
+  // as auth caches. defaultRpm = 60 per ARCHITECTURE.md §7.4;
+  // Stage 12 can pipe env override here without changing service
+  // code.
+  const rateLimitService = new RateLimitService({ redis });
+
   return {
     appOptions: {
       logger: { level: config.LOG_LEVEL },
       authServices: { jwtService, apiKeyService },
       queueService,
+      rateLimitService,
       storage: { provider: storageProvider, defaultFalApiKey: config.FAL_API_KEY },
       lifecycle: { db, redis },
     },

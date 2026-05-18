@@ -3,6 +3,7 @@ import type {
   JwtService,
   MetricsRecorder,
   QueueService,
+  RateLimitService,
   StorageProvider,
 } from '@ai-gateway/core';
 import { noopMetricsRecorder } from '@ai-gateway/core';
@@ -11,6 +12,7 @@ import { type SerializerFn, stdSerializers } from 'pino';
 import { type ShutdownLifecycle, registerShutdownHooks } from './lifecycle.js';
 import { authPlugin } from './plugins/auth.js';
 import { errorHandlerPlugin } from './plugins/error.js';
+import { rateLimitPlugin } from './plugins/rate-limit.js';
 import { registerHealthRoutes } from './routes/health.js';
 import { registerQueueImagesUploadRoute } from './routes/images/upload.js';
 import { registerQueueResultRoute } from './routes/queue/result.js';
@@ -62,6 +64,13 @@ export interface AppOptions {
    */
   queueService?: QueueService;
   /**
+   * Rate-limit service. When provided, the rate-limit plugin is
+   * registered in the /v1 scope (after auth). When omitted, no
+   * rate-limiting is applied — useful for unit tests that focus
+   * on a single route's behavior.
+   */
+  rateLimitService?: RateLimitService;
+  /**
    * Storage-domain provider + the default fal API key for upload
    * tokens. When provided, the /v1 scope registers
    * `POST /v1/images/upload` with a scoped multipart parser
@@ -101,9 +110,20 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     const authServices = options.authServices;
     const queueService = options.queueService;
     const storage = options.storage;
+    const rateLimitService = options.rateLimitService;
     await app.register(
       async (scope) => {
         await scope.register(authPlugin, authServices);
+        if (rateLimitService) {
+          // Order matters: rate-limit AFTER auth (needs
+          // authContext.project), BEFORE any route (body parsing
+          // happens at the route layer, so the rate limit fires
+          // even for malformed bodies — DDoS protection).
+          await scope.register(rateLimitPlugin, {
+            rateLimitService,
+            metrics: options.metrics ?? noopMetricsRecorder,
+          });
+        }
         if (queueService) {
           await registerQueueSubmitRoute(scope, { queueService });
           await registerQueueStatusRoute(scope, { queueService });
