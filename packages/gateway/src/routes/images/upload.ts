@@ -9,6 +9,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
  * the rejection reason in cause / log payload — NEVER in response
  * body per §10.5 contract).
  *
+ * Primary semantic limits:
  * - `fileSize: 20 MB` — caps individual file part.
  * - `files: 1`        — exactly one file part allowed.
  * - `fields: 0`       — no extra text fields. A client adding
@@ -16,12 +17,31 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
  *                       not silently ignored.
  * - `parts: 1`        — overall part count. Belt + suspenders
  *                       with `files: 1` + `fields: 0`.
+ *
+ * Defense-in-depth pre-DoS limits — bound parser memory before
+ * the iteration in `readFileBytesOrThrow` even runs:
+ * - `headerPairs: 10`   — per-part header count (Content-Disposition
+ *                         + Content-Type is 2; 10 leaves slack for
+ *                         encoding / charset headers but rejects
+ *                         "header bomb" attacks that send hundreds
+ *                         of headers to exhaust busboy's parser).
+ * - `fieldNameSize: 100`— max bytes in a field's `name=` value.
+ *                         Real field names are short identifiers
+ *                         ("file", "filename"); long names indicate
+ *                         malicious crafting.
+ * - `fieldSize: 1024`   — max bytes per text field. We reject ALL
+ *                         text fields via `fields: 0` anyway; this
+ *                         caps the buffer busboy allocates BEFORE
+ *                         our reject fires.
  */
 const MULTIPART_LIMITS = {
   fileSize: 20 * 1024 * 1024,
   files: 1,
   fields: 0,
   parts: 1,
+  headerPairs: 10,
+  fieldNameSize: 100,
+  fieldSize: 1024,
 } as const;
 
 export interface QueueImagesUploadRouteOptions {
@@ -90,6 +110,19 @@ export async function registerQueueImagesUploadRoute(
  * Any multipart parse error or limit violation here maps to
  * ValidationError → 400 → standard envelope. Cause carries the
  * underlying busboy/multipart code for operator triage.
+ *
+ * ### INVARIANT
+ *
+ * MUST be called inside a Fastify HANDLER, not a preHandler or any
+ * onRequest hook. Multipart parsing consumes the request body
+ * stream — once drained, the bytes are gone. preHandler hooks run
+ * before the handler can re-read them; routing decisions or
+ * additional auth checks that need the body must be expressible
+ * inside the handler itself.
+ *
+ * The auth plugin (Stage 2) only reads `request.headers.authorization`,
+ * so it composes correctly with this handler. Any future middleware
+ * that wants to inspect the body MUST be aware of this invariant.
  */
 async function readFileBytesOrThrow(request: FastifyRequest): Promise<Uint8Array> {
   let firstFileBytes: Uint8Array | null = null;

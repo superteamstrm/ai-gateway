@@ -336,6 +336,39 @@ should bring it back into scope.
   request.signal. Single-process orphan тоже минимальный — fal
   принял job, мы ему уже ничего не должны.
 
+## `AppOptions.storage.defaultFalApiKey` plain string — log-leak risk
+
+- **Now**: Stage 6 C6/C7 passes the env `FAL_API_KEY` through
+  `AppOptions.storage.defaultFalApiKey: string`. If anything ever
+  logs `appOptions` or `request.routeOptions` for debugging, the
+  key ends up in plain-text in pino output → Sentry → log
+  aggregators. The Stage 5 S2 info-leak guard catches the
+  response-body path; the log path has no such enforcement.
+- **Trigger**: одно из:
+  - first time someone adds `request.log.debug({ options: ... })`
+    or similar for debugging.
+  - integration with a log scrubber (Sentry's `beforeSend`,
+    pino's `redact` option) that needs an explicit list of
+    keys to scrub — and the FAL_API_KEY field isn't on the list.
+  - security audit before pilot deploy.
+- **Plan**: introduce a `SecretString` branded type in
+  `packages/shared/`:
+  ```ts
+  type SecretString = { readonly __secret: 'SecretString'; toJSON(): string };
+  function toSecret(value: string): SecretString;
+  ```
+  - `toJSON()` returns `'[REDACTED]'` so JSON.stringify, pino,
+    Sentry's automatic serialization all see the redacted form.
+  - Branded type forces explicit `.reveal()` call to get the raw
+    value at the point of use (provider.upload, fetch headers).
+  - Apply to: `Config.FAL_API_KEY`, `ProjectSummary.falApiKey`,
+    `AppOptions.storage.defaultFalApiKey`,
+    `QueueServiceOptions.defaultFalApiKey`.
+- **Текущий impact**: zero on the response-body path (already
+  guarded). Non-zero on log paths if anyone writes a debug log
+  containing the options object before we patch this. No live
+  incident yet.
+
 ## StatsBuffer.emit теряет события при недоступности Redis
 
 - **Now**: на любую ошибку Redis (`redis_timeout`, `redis_error`,

@@ -1,6 +1,7 @@
 import type {
   ApiKeyService,
   JwtService,
+  QueueService,
   StorageProvider,
   StorageUploadInput,
   StorageUploadResult,
@@ -304,6 +305,142 @@ describe('POST /v1/images/upload — multipart rejection (strict limits)', () =>
       payload: JSON.stringify({ foo: 'bar' }),
     });
     expect(res.statusCode).toBe(400);
+  });
+});
+
+describe('POST /v1/images/upload — additional rejection regression tests', () => {
+  let handles: AppHandles;
+
+  beforeEach(async () => {
+    handles = await setup();
+  });
+
+  afterEach(async () => {
+    await handles.app.close();
+  });
+
+  it('text field WITHOUT a file part → 400 VALIDATION', async () => {
+    // Pin: a client that mistakenly POSTs only a `name=foo` field
+    // (forgetting the file) MUST get a 400, not a 500 or a
+    // silent success. The fields:0 limit fires before we even
+    // hit the "no file part" branch.
+    const mp = multipartBody([{ name: 'name', body: 'foo' }]);
+    const res = await handles.app.inject({
+      method: 'POST',
+      url: '/v1/images/upload',
+      headers: { authorization: 'Bearer eyJ-fake-jwt', 'content-type': mp.contentType },
+      payload: mp.body,
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('VALIDATION');
+    expect(handles.storageProvider.upload).not.toHaveBeenCalled();
+  });
+
+  it('claimed MIME image/png on text bytes → 400 VALIDATION (mime_not_allowed)', async () => {
+    // The canonical attacker scenario: Content-Type header says
+    // image/png, but the bytes are plain text "hello world". The
+    // route MUST detect this from magic bytes (file-type returns
+    // undefined → detected='unknown') and reject. This is the
+    // failure mode that justifies the entire validator existing.
+    const mp = multipartBody([
+      {
+        name: 'file',
+        filename: 'fake.png',
+        contentType: 'image/png',
+        body: Buffer.from('hello world, very much not a png at all'),
+      },
+    ]);
+    const res = await handles.app.inject({
+      method: 'POST',
+      url: '/v1/images/upload',
+      headers: { authorization: 'Bearer eyJ-fake-jwt', 'content-type': mp.contentType },
+      payload: mp.body,
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('VALIDATION');
+    expect(handles.storageProvider.upload).not.toHaveBeenCalled();
+  });
+
+  it('empty (0-byte) file part → 400 VALIDATION', async () => {
+    // A 0-byte body fails the 12-byte minimum in validateImageMime
+    // (too_small branch). Distinct from "no file part" because the
+    // multipart envelope IS present and well-formed — just empty.
+    const mp = multipartBody([
+      { name: 'file', filename: 'empty.png', contentType: 'image/png', body: Buffer.alloc(0) },
+    ]);
+    const res = await handles.app.inject({
+      method: 'POST',
+      url: '/v1/images/upload',
+      headers: { authorization: 'Bearer eyJ-fake-jwt', 'content-type': mp.contentType },
+      payload: mp.body,
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('VALIDATION');
+    expect(handles.storageProvider.upload).not.toHaveBeenCalled();
+  });
+});
+
+describe('POST /v1/queue/submit — multipart scope isolation regression', () => {
+  // The multipart parser is registered inside an inner scope under
+  // /v1, so it must NOT bleed into the queue routes. A client that
+  // POSTs multipart/form-data to /v1/queue/submit should get a
+  // generic JSON-body validation failure, NOT a multipart-parser
+  // error. Pinned so a careless future refactor (e.g. moving the
+  // multipart plugin to the global scope or the /v1 parent scope)
+  // breaks this test loudly.
+  it('queue submit with multipart Content-Type → 400 without multipart-error cause', async () => {
+    // Build an app that has BOTH queueService AND storage so the
+    // queue/submit and images/upload routes are both mounted.
+    // Then POST a multipart body to /v1/queue/submit and assert
+    // the multipart parser DID NOT fire — error message must be
+    // a JSON-body or Zod error, not a multipart limit error.
+    const jwt: JwtMock = { verify: vi.fn(async () => JWT_CONTEXT) };
+    const apiKey: ApiKeyMock = { verify: vi.fn(async () => JWT_CONTEXT) };
+    const storageProvider = makeStorageProvider();
+    const queueService = {
+      submit: vi.fn(),
+      getStatus: vi.fn(),
+      getResult: vi.fn(),
+    } as unknown as QueueService;
+
+    const { buildApp: build } = await import('../../app.js');
+    const app = await build({
+      logger: false,
+      authServices: { jwtService: jwt, apiKeyService: apiKey },
+      queueService,
+      storage: { provider: storageProvider, defaultFalApiKey: FAKE_FAL_API_KEY },
+    });
+
+    const mp = multipartBody([
+      { name: 'file', filename: 'x.png', contentType: 'image/png', body: VALID_PNG_BYTES },
+    ]);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/v1/queue/submit',
+      headers: { authorization: 'Bearer eyJ-fake-jwt', 'content-type': mp.contentType },
+      payload: mp.body,
+    });
+
+    // 4xx (not 500). Either Fastify rejects the multipart body
+    // upfront as un-parseable JSON or the body is parsed as
+    // something and Zod rejects. Pin "4xx, NOT 500" and check
+    // the message says nothing about multipart parsing.
+    expect(res.statusCode).toBeGreaterThanOrEqual(400);
+    expect(res.statusCode).toBeLessThan(500);
+    const body = res.json();
+    // Critical: the multipart parser MUST NOT have fired on this
+    // route. If it had, the error message would mention multipart
+    // limits / file parsing. Generic JSON / Zod messages don't.
+    expect(typeof body.error.message).toBe('string');
+    expect(body.error.message.toLowerCase()).not.toContain('multipart');
+    expect(body.error.message.toLowerCase()).not.toContain('file part');
+    // Queue service should NOT have been called — the body never
+    // parsed cleanly through Zod.
+    expect(
+      (queueService as unknown as { submit: ReturnType<typeof vi.fn> }).submit,
+    ).not.toHaveBeenCalled();
+
+    await app.close();
   });
 });
 
