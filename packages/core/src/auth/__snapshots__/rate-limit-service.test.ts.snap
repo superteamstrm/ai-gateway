@@ -1,0 +1,23 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`RATE_LIMIT_LUA_SCRIPT — snapshot > script body is locked 1`] = `
+"local key = KEYS[1]
+local now = tonumber(ARGV[1])
+local window = tonumber(ARGV[2])
+local limit = tonumber(ARGV[3])
+local cutoff = now - window
+
+redis.call('ZREMRANGEBYSCORE', key, '-inf', cutoff)
+local count = redis.call('ZCARD', key)
+if count >= limit then
+  local earliest = redis.call('ZRANGE', key, 0, 0, 'WITHSCORES')
+  local retryMs = window
+  if #earliest >= 2 then
+    retryMs = (tonumber(earliest[2]) + window) - now
+  end
+  return { 0, retryMs }
+end
+redis.call('ZADD', key, now, now .. ':' .. ARGV[4])
+redis.call('PEXPIRE', key, window)
+return { 1, 0 }"
+`;

@@ -6,4 +6,15 @@ export type {
 } from './api-key-service.js';
 export { JwtService } from './jwt-service.js';
 export type { JwtServiceOptions } from './jwt-service.js';
+export {
+  DEFAULT_RPM,
+  RATE_LIMIT_LUA_SCRIPT,
+  RateLimitService,
+  WINDOW_MS,
+} from './rate-limit-service.js';
+export type {
+  RateLimitConsumeInput,
+  RateLimitDecision,
+  RateLimitServiceOptions,
+} from './rate-limit-service.js';
 export type { AuthSource, AuthenticatedContext, ProjectSummary } from './types.js';
