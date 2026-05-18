@@ -578,12 +578,61 @@ UPDATE api_keys SET revoked_at = NOW() WHERE id = $1;
 
 ### 7.4 Rate limiting
 
-Sliding window 60 секунд через Redis Sorted Set.
+Sliding window 60 секунд через Redis Sorted Set, **атомарно** одним Lua-скриптом.
 
-- Default: 60 RPM на проект.
-- Override через `projects.rate_limit_rpm`.
-- На превышение — `429` + `Retry-After`.
-- Лимит **общий** для проекта (JWT и API-key суммируются).
+- **Default**: `DEFAULT_RPM = 60` per project. Configurable via `RateLimitService({ defaultRpm })` constructor option (Stage 12 может прокинуть env-override без перекомпиляции).
+- **Override** через `projects.rate_limit_rpm` (nullable INTEGER). NULL → используем `DEFAULT_RPM`. "Unlimited" не поддерживаем на MVP — см. TODO #26.
+- **Scope**: лимит **общий** для проекта (JWT и API-key суммируются). Key shape: `ratelimit:{project_id}`.
+- **Coverage**: считаем ВСЕ requests к `/v1/*` — submit, status, result, upload. Защита и от submission-DDoS, и от polling-DDoS.
+- **На превышение**: `429 RATE_LIMIT` + `Retry-After: <sec>` header. Body — стандартный envelope `{error: {code, message}}`.
+
+#### Lua-скрипт (атомарный)
+
+Все 4 операции в одной EVAL, чтобы race между concurrent requests был невозможен:
+
+```lua
+-- KEYS[1] = ratelimit:{project_id}
+-- ARGV[1] = now_ms
+-- ARGV[2] = window_ms (60000)
+-- ARGV[3] = limit (rate_limit_rpm)
+-- ARGV[4] = unique suffix (crypto.randomBytes(4).toString('hex'))
+local key = KEYS[1]
+local now = tonumber(ARGV[1])
+local window = tonumber(ARGV[2])
+local limit = tonumber(ARGV[3])
+local cutoff = now - window
+
+redis.call('ZREMRANGEBYSCORE', key, '-inf', cutoff)
+local count = redis.call('ZCARD', key)
+if count >= limit then
+  local earliest = redis.call('ZRANGE', key, 0, 0, 'WITHSCORES')
+  return { 0, (tonumber(earliest[2]) + window) - now }   -- {blocked, retry_ms}
+end
+redis.call('ZADD', key, now, now .. ':' .. ARGV[4])
+redis.call('PEXPIRE', key, window)
+return { 1, 0 }   -- {allowed, 0}
+```
+
+- ZSET member = `<timestamp>:<rand4hex>`. Random suffix защищает от collision когда несколько requests прилетают в одну миллисекунду (ZADD требует unique members; same-score OK).
+- `PEXPIRE` после каждого ZADD — Redis-side GC старых ключей, защита от unbounded growth для проектов которые перестали слать requests.
+- Retry-After рассчитан как `ceil((earliest_ts + window - now) / 1000)` — секунды до освобождения самого старого слота.
+
+#### Registration order
+
+Fastify plugin chain в `/v1/*` scope:
+
+```
+authPlugin (onRequest)
+  → rateLimitPlugin (onRequest, depends: ['auth'])
+    → route handlers (Zod body parsing happens HERE, after rate-limit)
+```
+
+`rate-limit` ДОЛЖЕН быть после `auth` — нужен `request.authContext.project.id` для key. ДОЛЖЕН быть ДО Zod body validation — чтобы malformed bodies тоже считались (DoS защита). Pinned регрешн-тестом в C4.
+
+#### Observability
+
+- **Counter** `gateway_rate_limit_blocked_total{auth_source}` — эмитится из плагина (request-scoped, знает auth_source). НЕТ `project_id` label (cardinality discipline).
+- **Log payload** (структурный, warn-level): `{event: 'rate_limit_blocked', projectId, authSource, limitRpm, retryAfterSec}` — эмитится из service (бизнес-логика, знает projectId). Двойная observability разделяет cardinality-safe metric от operator-readable trace.
 
 ### 7.5 Область применения
 
@@ -879,6 +928,7 @@ Stage 3 предоставляет `noopMetricsRecorder` (truly no-op, для т
 | `gateway_upload_total` | `provider`, `status` ('success'\|'fail'\|'rejected') | Stage 6 |
 | `gateway_upload_bytes` | `provider` (histogram) | Stage 6 |
 | `gateway_upload_duration_seconds` | `provider` (histogram) | Stage 6 |
+| `gateway_rate_limit_blocked_total` | `auth_source` | Stage 7 |
 | `gateway_auth_cache_hits_total` | `type` ('jwt'\|'api_key') | Stage 5+ |
 | `gateway_provider_errors_total` | `provider` | Stage 5+ |
 
@@ -1094,7 +1144,21 @@ GitHub Actions:
   6. Metrics: 3 status values (`success`|`fail`|`rejected`). Reason rejection — только в log.
 
 ### Этап 7: Rate limiting
-- [ ] Sliding window через Redis.
+- [x] A: `RateLimitError` accepts optional `retryAfterSec`; error plugin emits `Retry-After` header. Public-API change in `shared/errors/` committed before D1 so the rest of Stage 7 can rely on it (commit 8aada30).
+- [ ] D1: docs — §7.4 expansion (Lua script, registration order, observability), §11.2 + this checklist (this commit).
+- [ ] C1: `RateLimitService` — atomic sliding-window Lua via `ioredis.defineCommand`. `consume({projectId, limitRpm, authSource}) → {allowed, retryAfterSec?}`. Constructor takes `defaultRpm` (default 60), `redis`, `clock`, `logger`, `metrics`. Lua script registered once via `defineCommand`; ioredis auto-reloads on `NOSCRIPT`.
+- [ ] C2: stress test — 200 concurrent `consume()` with limit=50 must yield exactly 50 allowed + 150 blocked (Lua atomicity regression). + sliding-window correctness, NULL limit → default, Retry-After math, same-ms collision, custom defaultRpm. Runs against `ioredis-mock` which uses fengari to interpret Lua in-process (verified pre-D1). C6 confirms fengari/real-Redis parity.
+- [ ] C3: `rate-limit` Fastify plugin — `onRequest` hook with `dependencies: ['auth']`. Reads `request.authContext.project.{id, rateLimitRpm}`, calls `service.consume`, throws `RateLimitError` on block.
+- [ ] C4: integration tests — across all `/v1/*` routes (submit, status, result, upload). 429 + Retry-After + envelope. Critical regression: malformed JSON body still counts against rate limit (pins onRequest ordering: rate-limit BEFORE body parsing).
+- [ ] C5: metrics — `gateway_rate_limit_blocked_total{auth_source}` from plugin (no project_id label); structured warn log with `event: 'rate_limit_blocked'` from service (has projectId). Docs sync in `observability-recipes.md` (block rate, alert thresholds).
+- [ ] C6: live e2e (gated `FAL_LIVE_TEST=1`) — burst N+1 requests against real Redis; downstream services mocked (test purpose is rate-limit semantics, not fal cost). Timing assertion: Retry-After in `(0, 60]` seconds; do NOT wait the full 60s in-test.
+- **Не в Stage 7**: "unlimited" tier (TODO #26 trigger: admin/internal project request); custom window sizes per project (60s hard-coded); rate-limit on `/health` (auth plugin doesn't cover it, plugin chain doesn't apply).
+- **Открытые решения** (закрыты до старта C1):
+  1. `defaultRpm` via constructor option, hardcoded 60 (Stage 12 wires env if needed).
+  2. Counter from plugin (request-scope, auth_source); log from service (projectId, cardinality-safe metric vs operator-readable trace).
+  3. Unique member suffix: `crypto.randomBytes(4).toString('hex')` (cheaper than `randomUUID`).
+  4. NULL `rate_limit_rpm` → default. Unlimited tier deferred (TODO #26).
+  5. `/health` stays public + un-rate-limited.
 
 ### Этап 8: Worker — базовые job'ы
 - [ ] flush-stats, poll-stale-jobs.
