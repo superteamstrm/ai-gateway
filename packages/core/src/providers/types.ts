@@ -82,3 +82,49 @@ export interface QueueProvider {
   pollStatus(input: QueuePollStatusInput): Promise<QueueStatusResult>;
   fetchResult(input: QueueFetchResultInput): Promise<QueueFetchResultOutput>;
 }
+
+/**
+ * Storage upload abstraction. Stage 6 — see ARCHITECTURE.md §9.
+ *
+ * Single method: `upload`. The two-step fal-storage flow (token
+ * issuance + multipart upload) is encapsulated inside the
+ * implementation; callers don't see the token cache or the
+ * Bearer/Key prefix difference between steps.
+ *
+ * Per-call `apiKey`: same per-call convention as `QueueProvider` for
+ * symmetry, even though on Stage 6 the upload token is always
+ * minted from the env default (NOT per-project — see §9.4 "one
+ * token per gateway process"). The apiKey parameter exists so a
+ * future per-project tokens decision doesn't require an interface
+ * change.
+ */
+export interface StorageUploadInput {
+  /** Provider API key used to mint the storage token. */
+  readonly apiKey: string;
+  /** Raw file bytes — already validated for MIME by the caller. */
+  readonly file: Uint8Array;
+  /**
+   * MIME type detected by the caller from magic bytes. Goes into
+   * the multipart part's Content-Type header. NEVER taken from
+   * the client's request — that's the caller's responsibility to
+   * filter (ARCHITECTURE.md §9.2 + CLAUDE.md §8.5).
+   */
+  readonly mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
+  /** Optional filename for the multipart part. Defaults to 'upload'. */
+  readonly filename?: string;
+  /** External AbortSignal (request scope / shutdown). */
+  readonly signal?: AbortSignal;
+}
+
+export interface StorageUploadResult {
+  /** Public URL where the uploaded blob can be fetched. */
+  readonly url: string;
+  /** Always `'fal'` on Stage 6. A `provider` label kept on the DTO
+   * so a future Replicate / S3 backend can swap in without the
+   * route handler having to know. */
+  readonly provider: 'fal';
+}
+
+export interface StorageProvider {
+  upload(input: StorageUploadInput): Promise<StorageUploadResult>;
+}
