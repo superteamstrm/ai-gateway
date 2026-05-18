@@ -1,6 +1,14 @@
-import { ValidationError } from '@ai-gateway/shared';
-import { describe, expect, it } from 'vitest';
+import {
+  NotFoundError,
+  ProviderAuthError,
+  ProviderError,
+  ProviderUnavailableError,
+  TimeoutError,
+  ValidationError,
+} from '@ai-gateway/shared';
+import { describe, expect, it, vi } from 'vitest';
 import { FalStorageProvider } from './fal-storage-provider.js';
+import type { CachedStorageToken, StorageTokenCache } from './storage-token-cache.js';
 
 describe('FalStorageProvider constructor', () => {
   it('accepts no options and defaults tokenBaseUrl to rest.alpha.fal.ai', () => {
@@ -81,5 +89,229 @@ describe('FalStorageProvider — method stubs (C1 scaffolding)', () => {
         mimeType: 'image/png',
       }),
     ).rejects.toThrow(ValidationError);
+  });
+});
+
+const HAPPY_TOKEN_BODY = {
+  token: 'eyJhbG.fake.token',
+  created_at: '2026-05-18T12:00:00.000+00:00',
+  expires_at: '2026-05-18T13:00:00.000+00:00',
+  token_type: 'Bearer',
+  base_url: 'https://v3b.fal.media',
+};
+
+function jsonResponse(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+function makeMemoryCache(initial: CachedStorageToken | null = null): StorageTokenCache & {
+  get: ReturnType<typeof vi.fn>;
+  set: ReturnType<typeof vi.fn>;
+} {
+  let stored = initial;
+  const get = vi.fn(async () => stored);
+  const set = vi.fn(async (v: CachedStorageToken) => {
+    stored = v;
+  });
+  return { get, set };
+}
+
+describe('FalStorageProvider.getOrIssueToken — cache + issuance', () => {
+  it('cache miss: issues fresh token, writes cache, returns triple atomically', async () => {
+    const fetchFn = vi.fn(async () => jsonResponse(200, HAPPY_TOKEN_BODY)) as typeof fetch;
+    const cache = makeMemoryCache();
+    const provider = new FalStorageProvider({ fetchFn, tokenCache: cache });
+
+    const result = await provider.getOrIssueToken('key-id:secret');
+
+    expect(result).toEqual({
+      token: HAPPY_TOKEN_BODY.token,
+      tokenType: 'Bearer',
+      baseUrl: HAPPY_TOKEN_BODY.base_url,
+      expiresAt: HAPPY_TOKEN_BODY.expires_at,
+    });
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    const [url, init] = (fetchFn as ReturnType<typeof vi.fn>).mock.calls[0] ?? [];
+    expect(url).toBe('https://rest.alpha.fal.ai/storage/auth/token?storage_type=fal-cdn-v3');
+    expect(init?.method).toBe('POST');
+    // Key (not Bearer) — this is step 1; step 2 in upload switches to Bearer.
+    expect((init?.headers as Record<string, string>)?.Authorization).toBe('Key key-id:secret');
+    expect((init?.headers as Record<string, string>)?.['Content-Type']).toBe('application/json');
+    expect(init?.body).toBe('{}');
+
+    // Cache was written with the exact triple — atomic invariant.
+    expect(cache.set).toHaveBeenCalledTimes(1);
+    expect(cache.set).toHaveBeenCalledWith({
+      token: HAPPY_TOKEN_BODY.token,
+      tokenType: 'Bearer',
+      baseUrl: HAPPY_TOKEN_BODY.base_url,
+      expiresAt: HAPPY_TOKEN_BODY.expires_at,
+    });
+  });
+
+  it('cache hit: returns cached triple without HTTP, never touches fetch', async () => {
+    const fetchFn = vi.fn() as typeof fetch;
+    const cached: CachedStorageToken = {
+      token: 'cached.jwt',
+      tokenType: 'Bearer',
+      baseUrl: 'https://v3b.fal.media',
+      expiresAt: '2026-05-18T13:00:00.000+00:00',
+    };
+    const cache = makeMemoryCache(cached);
+    const provider = new FalStorageProvider({ fetchFn, tokenCache: cache });
+
+    const result = await provider.getOrIssueToken('any-key');
+    expect(result).toEqual(cached);
+    expect(fetchFn).not.toHaveBeenCalled();
+    expect(cache.set).not.toHaveBeenCalled();
+  });
+
+  it('no cache configured: issues a fresh token every call (acceptable for tests)', async () => {
+    const fetchFn = vi.fn(async () => jsonResponse(200, HAPPY_TOKEN_BODY)) as typeof fetch;
+    const provider = new FalStorageProvider({ fetchFn });
+
+    await provider.getOrIssueToken('k');
+    await provider.getOrIssueToken('k');
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+  });
+
+  it('cache write failure does NOT propagate — fresh token still returned', async () => {
+    // Best-effort cache: a Redis hiccup on the write path doesn't
+    // fail the user's upload. Next call will re-issue.
+    const fetchFn = vi.fn(async () => jsonResponse(200, HAPPY_TOKEN_BODY)) as typeof fetch;
+    const cache: StorageTokenCache = {
+      get: vi.fn(async () => null),
+      set: vi.fn(async () => {
+        throw new Error('redis EAGAIN');
+      }),
+    };
+    const provider = new FalStorageProvider({ fetchFn, tokenCache: cache });
+
+    const result = await provider.getOrIssueToken('k');
+    expect(result.token).toBe(HAPPY_TOKEN_BODY.token);
+  });
+
+  describe('error mapping', () => {
+    it('401 → ProviderAuthError', async () => {
+      const fetchFn = vi.fn(async () =>
+        jsonResponse(401, { detail: 'invalid key' }),
+      ) as typeof fetch;
+      const provider = new FalStorageProvider({ fetchFn });
+      await expect(provider.getOrIssueToken('k')).rejects.toBeInstanceOf(ProviderAuthError);
+    });
+
+    it('403 → ProviderAuthError (same class for both 401 and 403)', async () => {
+      const fetchFn = vi.fn(async () => jsonResponse(403, {})) as typeof fetch;
+      const provider = new FalStorageProvider({ fetchFn });
+      await expect(provider.getOrIssueToken('k')).rejects.toBeInstanceOf(ProviderAuthError);
+    });
+
+    it('404 → NotFoundError', async () => {
+      const fetchFn = vi.fn(async () => jsonResponse(404, {})) as typeof fetch;
+      const provider = new FalStorageProvider({ fetchFn });
+      await expect(provider.getOrIssueToken('k')).rejects.toBeInstanceOf(NotFoundError);
+    });
+
+    it('5xx after retry exhausted → ProviderUnavailableError + retry_exhausted metric', async () => {
+      const fetchFn = vi.fn(async () => jsonResponse(503, {})) as typeof fetch;
+      const metrics = { inc: vi.fn(), observe: vi.fn() };
+      const provider = new FalStorageProvider({
+        fetchFn,
+        metrics,
+        retryAttempts: 3,
+        retryBaseDelayMs: 1,
+        retryMaxDelayMs: 5,
+      });
+      await expect(provider.getOrIssueToken('k')).rejects.toBeInstanceOf(ProviderUnavailableError);
+      // Exhausted metric labeled to the issueToken operation.
+      expect(
+        metrics.inc.mock.calls.filter(
+          ([n, l]: [string, Record<string, string>]) =>
+            n === 'provider_retry_exhausted_total' && l?.operation === 'issueToken',
+        ),
+      ).toHaveLength(1);
+      expect(fetchFn).toHaveBeenCalledTimes(3);
+    });
+
+    it('Non-retryable error (AbortError-named) → TimeoutError, no retries', async () => {
+      const fetchFn = vi.fn(async () => {
+        const err = new Error('user aborted');
+        err.name = 'AbortError';
+        throw err;
+      }) as typeof fetch;
+      const metrics = { inc: vi.fn(), observe: vi.fn() };
+      const provider = new FalStorageProvider({
+        fetchFn,
+        metrics,
+        retryAttempts: 3,
+        retryBaseDelayMs: 1,
+        retryMaxDelayMs: 5,
+      });
+      await expect(provider.getOrIssueToken('k')).rejects.toBeInstanceOf(TimeoutError);
+      expect(fetchFn).toHaveBeenCalledTimes(1);
+      expect(metrics.inc).not.toHaveBeenCalled();
+    });
+
+    it('5xx then 200 → succeeds, exactly one retry_attempt metric', async () => {
+      let calls = 0;
+      const fetchFn = vi.fn(async () => {
+        calls++;
+        return calls === 1 ? jsonResponse(503, {}) : jsonResponse(200, HAPPY_TOKEN_BODY);
+      }) as typeof fetch;
+      const metrics = { inc: vi.fn(), observe: vi.fn() };
+      const provider = new FalStorageProvider({
+        fetchFn,
+        metrics,
+        retryAttempts: 3,
+        retryBaseDelayMs: 1,
+        retryMaxDelayMs: 5,
+      });
+      const result = await provider.getOrIssueToken('k');
+      expect(result.token).toBe(HAPPY_TOKEN_BODY.token);
+      expect(
+        metrics.inc.mock.calls.filter(
+          ([n, l]: [string, Record<string, string>]) =>
+            n === 'provider_retry_attempt_total' && l?.operation === 'issueToken',
+        ),
+      ).toHaveLength(1);
+    });
+  });
+
+  describe('response validation', () => {
+    it('schema mismatch (missing token_type) → ProviderError', async () => {
+      // forward-compat strip leaves extra fields alone but REQUIRED
+      // fields must be there. Removing `token_type` is the most
+      // likely fal-side change to break us — fail loud.
+      const { token_type: _, ...rest } = HAPPY_TOKEN_BODY;
+      const fetchFn = vi.fn(async () => jsonResponse(200, rest)) as typeof fetch;
+      const provider = new FalStorageProvider({ fetchFn });
+      await expect(provider.getOrIssueToken('k')).rejects.toBeInstanceOf(ProviderError);
+    });
+
+    it('wrong token_type literal (Token not Bearer) → ProviderError', async () => {
+      // Defensive: if fal flips scheme, we MUST refuse rather than
+      // mint an unusable token. Class JSDoc warning is enforced
+      // here at the parse boundary.
+      const fetchFn = vi.fn(async () =>
+        jsonResponse(200, { ...HAPPY_TOKEN_BODY, token_type: 'Token' }),
+      ) as typeof fetch;
+      const provider = new FalStorageProvider({ fetchFn });
+      await expect(provider.getOrIssueToken('k')).rejects.toBeInstanceOf(ProviderError);
+    });
+
+    it('non-JSON body → ProviderError, not a crash', async () => {
+      const fetchFn = vi.fn(
+        async () =>
+          new Response('<html>nope</html>', {
+            status: 200,
+            headers: { 'Content-Type': 'text/html' },
+          }),
+      ) as typeof fetch;
+      const provider = new FalStorageProvider({ fetchFn });
+      await expect(provider.getOrIssueToken('k')).rejects.toBeInstanceOf(ProviderError);
+    });
   });
 });
