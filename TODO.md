@@ -406,6 +406,59 @@ should bring it back into scope.
   with time-from-introduction; live tests are the cheapest
   insurance.
 
+## Unlimited rate-limit tier — admin / internal projects
+
+- **Now**: Stage 7 wires `projects.rate_limit_rpm IS NULL` →
+  `DEFAULT_RPM = 60`. Every project has a finite quota; there's no
+  way to say "this project bypasses rate-limit entirely". Adequate
+  for the pilot (Cleaner Pro and other end-user projects), but
+  blocks one scenario: an internal admin/monitoring project that
+  should hit `/v1/queue/status` once per second per request_id
+  during health checks would breach 60 RPM on its own.
+- **Trigger**: first request for "this project is admin/internal,
+  give it unlimited" — typically the ops dashboard project, or a
+  load-tester used by the platform team.
+- **Plan**: add `projects.rate_limit_unlimited BOOLEAN NOT NULL
+  DEFAULT FALSE` column. `RateLimitService.consume` short-circuits
+  (returns `{allowed: true}` without touching Redis) when
+  `rate_limit_unlimited=true`. Counter still emits `'allowed'`
+  metric so the volume is visible — just not blockable.
+- **Why not now**: the current 60-RPM-with-override pattern handles
+  every tenant we have. Adding a boolean column before there's a
+  consumer adds a migration + service branch + test cases with
+  zero functional value. Premature.
+- **Why not `rate_limit_rpm = 0` or `999999`**: ambiguous sentinel.
+  0 means "block everything" in any reading; 999999 means "very
+  high quota" not "unlimited" and changes the metric meaning. An
+  explicit boolean is unambiguous and forward-compatible.
+
+## ZSET memory growth for rate-limit keys (Stage 7)
+
+- **Now**: Stage 7 C1 sets `PEXPIRE` after every successful ZADD,
+  so a project that goes silent for 60s has its ZSET garbage-
+  collected by Redis automatically. But a *very* active project's
+  ZSET holds up to `rate_limit_rpm` members at any moment (default
+  60 — tiny). Memory per project: ~60 × (timestamp + suffix +
+  Redis-overhead) ≈ 4 KB worst case. For 1k active projects: ~4
+  MB. Negligible on the docker-compose 4 GB Redis allocation.
+- **Trigger**: one of:
+  - Active project count grows past ~10k (~40 MB ZSET footprint).
+  - `INFO memory` shows `used_memory_dataset_perc` climbing
+    sustainably with `ratelimit:` keys as the dominant prefix.
+  - Per-project rate_limit_rpm bumps to 600+ (10× members).
+- **Plan**:
+  1. SCAN-based sweeper job (Stage 8 worker) — every 5 min, scan
+     `ratelimit:*` keys, ZCARD each, DEL if empty. Redundant with
+     PEXPIRE but catches keys with stale entries that haven't
+     been touched.
+  2. Per-project ZSET trimming on every ADD: `ZREMRANGEBYRANK
+     key 0 -(limit+1)` after ZADD — keeps the ZSET at exactly
+     `limit` members. Wastes one extra Redis op per request;
+     consider only if the SCAN sweeper isn't enough.
+- **Текущий impact**: nil on MVP scale. The 60-RPM cap on members
+  means each ZSET is bounded by the limit anyway; the only growth
+  vector is project count, which is also bounded.
+
 ## StatsBuffer.emit теряет события при недоступности Redis
 
 - **Now**: на любую ошибку Redis (`redis_timeout`, `redis_error`,
