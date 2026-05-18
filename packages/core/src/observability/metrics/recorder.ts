@@ -28,4 +28,20 @@
  */
 export interface MetricsRecorder {
   inc(name: string, labels?: Record<string, string>, value?: number): void;
+
+  /**
+   * Histogram observation. Stage 11's Prometheus implementation will
+   * route this to the matching `prom-client` Histogram instance with
+   * pre-declared buckets.
+   *
+   * Semantics matter: counters track event counts (rate); histograms
+   * track distributions (p50/p95/p99). Use `inc` for "how many
+   * requests completed", `observe` for "how long did each one take".
+   *
+   * **Parameters:**
+   * - `name` — metric identifier, e.g. `gateway_request_duration_seconds`.
+   * - `value` — the observation (duration in seconds, byte count, etc).
+   * - `labels` — bounded enums; same cardinality discipline as `inc`.
+   */
+  observe(name: string, value: number, labels?: Record<string, string>): void;
 }

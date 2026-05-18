@@ -267,6 +267,115 @@ describe('QueueService.submit', () => {
   });
 });
 
+describe('QueueService.submit — submission counter (S9)', () => {
+  let provider: ReturnType<typeof makeProvider>;
+  let repo: ReturnType<typeof makeRepo>;
+  let service: QueueService;
+  let metrics: { inc: ReturnType<typeof vi.fn>; observe: ReturnType<typeof vi.fn> };
+
+  beforeEach(() => {
+    provider = makeProvider();
+    repo = makeRepo();
+    metrics = { inc: vi.fn(), observe: vi.fn() };
+    service = new QueueService({
+      provider,
+      requestsRepo: repo,
+      defaultFalApiKey: 'env-default-key',
+      clock: fixedClock,
+      metrics: metrics as unknown as Parameters<typeof QueueService>[0]['metrics'],
+    });
+  });
+
+  it('happy path: emits gateway_requests_submitted_total with bounded labels', async () => {
+    provider.submit.mockResolvedValue({
+      requestId: 'fal-req-abc',
+      statusUrl: STATUS_URL,
+      responseUrl: RESPONSE_URL,
+    });
+    repo.insert.mockResolvedValue(makeRow());
+
+    await service.submit({
+      project: makeProject(),
+      authSource: 'jwt',
+      provider: 'fal',
+      model: 'fal-ai/flux/dev',
+      input: {},
+    });
+
+    // Exact-equality match on labels: any future drift (a label
+    // added or removed) fails fast. Cardinality is the load-bearing
+    // invariant — model / project_id / request_id MUST NOT appear.
+    expect(metrics.inc).toHaveBeenCalledTimes(1);
+    expect(metrics.inc).toHaveBeenCalledWith('gateway_requests_submitted_total', {
+      provider: 'fal',
+      auth_source: 'jwt',
+    });
+  });
+
+  it('label reflects api_key auth_source when caller arrived via API key', async () => {
+    provider.submit.mockResolvedValue({
+      requestId: 'x',
+      statusUrl: STATUS_URL,
+      responseUrl: RESPONSE_URL,
+    });
+    repo.insert.mockResolvedValue(makeRow());
+    await service.submit({
+      project: makeProject(),
+      authSource: 'api_key',
+      provider: 'fal',
+      model: 'fal-ai/flux/dev',
+      input: {},
+    });
+    expect(metrics.inc).toHaveBeenCalledWith('gateway_requests_submitted_total', {
+      provider: 'fal',
+      auth_source: 'api_key',
+    });
+  });
+
+  it('NOT emitted when provider.submit fails (we never accepted the request)', async () => {
+    // Pairs with gateway_requests_total semantics: counter only
+    // ticks for requests we took responsibility for. A provider
+    // 502 isn't a submission from a metrics perspective — it's a
+    // failed call attempt, tracked separately by
+    // provider_retry_exhausted_total etc.
+    provider.submit.mockRejectedValue(new ProviderError('fal returned 503'));
+    await expect(
+      service.submit({
+        project: makeProject(),
+        authSource: 'jwt',
+        provider: 'fal',
+        model: 'fal-ai/flux/dev',
+        input: {},
+      }),
+    ).rejects.toBeInstanceOf(ProviderError);
+    expect(metrics.inc).not.toHaveBeenCalled();
+  });
+
+  it('NOT emitted when DB insert fails after successful provider call (orphan path)', async () => {
+    // We log the orphan_request event but we DO NOT count it as a
+    // submission — the request never made it into our system from
+    // a state-machine perspective. Counting it would inflate the
+    // submitted - completed gap with phantom requests we never
+    // could have polled.
+    provider.submit.mockResolvedValue({
+      requestId: 'fal-req-orphan',
+      statusUrl: STATUS_URL,
+      responseUrl: RESPONSE_URL,
+    });
+    repo.insert.mockRejectedValue(new Error('Postgres pool exhausted'));
+    await expect(
+      service.submit({
+        project: makeProject(),
+        authSource: 'jwt',
+        provider: 'fal',
+        model: 'fal-ai/flux/dev',
+        input: {},
+      }),
+    ).rejects.toBeInstanceOf(ProviderError);
+    expect(metrics.inc).not.toHaveBeenCalled();
+  });
+});
+
 describe('QueueService.getStatus', () => {
   let provider: ReturnType<typeof makeProvider>;
   let repo: ReturnType<typeof makeRepo>;
@@ -414,6 +523,166 @@ describe('QueueService.getStatus', () => {
     expect(provider.pollStatus).toHaveBeenCalledWith(
       expect.objectContaining({ apiKey: 'project-key' }),
     );
+  });
+});
+
+describe('QueueService.getStatus — metric emission on terminal transition (S9)', () => {
+  let provider: ReturnType<typeof makeProvider>;
+  let repo: ReturnType<typeof makeRepo>;
+  let service: QueueService;
+  let metrics: { inc: ReturnType<typeof vi.fn>; observe: ReturnType<typeof vi.fn> };
+  const CREATED_AT = new Date('2026-05-15T11:59:00.000Z');
+  const COMPLETED_AT = FIXED_NOW; // 2026-05-15T12:00:00Z — 60s after createdAt
+
+  beforeEach(() => {
+    provider = makeProvider();
+    repo = makeRepo();
+    metrics = { inc: vi.fn(), observe: vi.fn() };
+    service = new QueueService({
+      provider,
+      requestsRepo: repo,
+      defaultFalApiKey: 'env-default-key',
+      clock: fixedClock,
+      metrics: metrics as unknown as Parameters<typeof QueueService>[0]['metrics'],
+    });
+  });
+
+  it('transition to completed + emit-lock won → counter + histogram emitted with bounded labels', async () => {
+    repo.findById.mockResolvedValue(
+      makeRow({ status: 'in_progress', authSource: 'jwt', createdAt: CREATED_AT }),
+    );
+    provider.pollStatus.mockResolvedValue({ status: 'completed', metrics: {} });
+    repo.updateStatusAndPolled.mockResolvedValue(true);
+    repo.acquireMetricEmitLock.mockResolvedValue(true);
+
+    await service.getStatus({ requestId: REQUEST_ID_BRANDED, project: makeProject() });
+
+    expect(repo.acquireMetricEmitLock).toHaveBeenCalledWith(REQUEST_ID_BRANDED);
+
+    // Counter: bounded labels (provider, status, auth_source). No
+    // unbounded values (request_id, project_id, model) — pinned by
+    // exact-equality so a future "helpful" addition fails fast.
+    expect(metrics.inc).toHaveBeenCalledTimes(1);
+    expect(metrics.inc).toHaveBeenCalledWith('gateway_requests_total', {
+      provider: 'fal',
+      status: 'completed',
+      auth_source: 'jwt',
+    });
+
+    // Histogram: subset of labels (no auth_source — keeps bucket
+    // count tractable). Value is wall-time the request lived in our
+    // system: (completedAt - createdAt) / 1000 seconds. FIXED_NOW is
+    // exactly 60s after CREATED_AT.
+    expect(metrics.observe).toHaveBeenCalledTimes(1);
+    expect(metrics.observe).toHaveBeenCalledWith('gateway_request_duration_seconds', 60, {
+      provider: 'fal',
+      status: 'completed',
+    });
+  });
+
+  it('terminal=failed + auth_source=api_key — labels reflect those values', async () => {
+    // Tabulated check that auth_source and terminal status flow
+    // through correctly. failed is a real terminal value we'll see
+    // in prod, not just completed.
+    repo.findById.mockResolvedValue(
+      makeRow({ status: 'queued', authSource: 'api_key', createdAt: CREATED_AT }),
+    );
+    provider.pollStatus.mockResolvedValue({ status: 'failed', metrics: {} });
+    repo.updateStatusAndPolled.mockResolvedValue(true);
+    repo.acquireMetricEmitLock.mockResolvedValue(true);
+
+    await service.getStatus({ requestId: REQUEST_ID_BRANDED, project: makeProject() });
+
+    expect(metrics.inc).toHaveBeenCalledWith('gateway_requests_total', {
+      provider: 'fal',
+      status: 'failed',
+      auth_source: 'api_key',
+    });
+  });
+
+  it('transition observed but emit-lock LOST → no metric calls (exactly-once across observers)', async () => {
+    // Stage 8 sweeper got there first (acquireMetricEmitLock returns
+    // false). Our /status call still returns the right DTO; metrics
+    // stay quiet to preserve exactly-once.
+    repo.findById.mockResolvedValue(makeRow({ status: 'in_progress', createdAt: CREATED_AT }));
+    provider.pollStatus.mockResolvedValue({ status: 'completed', metrics: {} });
+    repo.updateStatusAndPolled.mockResolvedValue(true);
+    repo.acquireMetricEmitLock.mockResolvedValue(false);
+
+    const result = await service.getStatus({
+      requestId: REQUEST_ID_BRANDED,
+      project: makeProject(),
+    });
+
+    expect(result.status).toBe('completed');
+    expect(repo.acquireMetricEmitLock).toHaveBeenCalledTimes(1);
+    expect(metrics.inc).not.toHaveBeenCalled();
+    expect(metrics.observe).not.toHaveBeenCalled();
+  });
+
+  it('non-terminal upstream (in_progress) → no transition, no emit-lock probe, no metrics', async () => {
+    // Most-common-by-far case in production: client polls a request
+    // that's still in flight. We persist the update for last_polled_at
+    // freshness, but no metric emission because no transition to
+    // terminal happened.
+    repo.findById.mockResolvedValue(makeRow({ status: 'queued', createdAt: CREATED_AT }));
+    provider.pollStatus.mockResolvedValue({ status: 'in_progress', metrics: {} });
+    repo.updateStatusAndPolled.mockResolvedValue(true);
+
+    await service.getStatus({ requestId: REQUEST_ID_BRANDED, project: makeProject() });
+
+    expect(repo.acquireMetricEmitLock).not.toHaveBeenCalled();
+    expect(metrics.inc).not.toHaveBeenCalled();
+    expect(metrics.observe).not.toHaveBeenCalled();
+  });
+
+  it('cached-terminal path (row already terminal at findById) → no emit attempt', async () => {
+    // The transition emit already happened on the call that
+    // first observed it. Subsequent /status reads of an already-
+    // terminal row return cached and skip everything — no fal call,
+    // no UPDATE, no emit-lock probe.
+    repo.findById.mockResolvedValue(makeRow({ status: 'completed', createdAt: CREATED_AT }));
+
+    await service.getStatus({ requestId: REQUEST_ID_BRANDED, project: makeProject() });
+
+    expect(repo.acquireMetricEmitLock).not.toHaveBeenCalled();
+    expect(metrics.inc).not.toHaveBeenCalled();
+    expect(metrics.observe).not.toHaveBeenCalled();
+  });
+
+  it('stale-observer path (updateStatusAndPolled returns false) → no metric calls', async () => {
+    // Already covered for the warn-log + re-read path; here we pin
+    // that the metric side stays quiet too (the other writer will
+    // emit on their happy path, single-writer guarantee).
+    repo.findById
+      .mockResolvedValueOnce(makeRow({ status: 'queued', createdAt: CREATED_AT }))
+      .mockResolvedValueOnce(makeRow({ status: 'failed', createdAt: CREATED_AT }));
+    provider.pollStatus.mockResolvedValue({ status: 'completed', metrics: {} });
+    repo.updateStatusAndPolled.mockResolvedValue(false);
+
+    await service.getStatus({ requestId: REQUEST_ID_BRANDED, project: makeProject() });
+
+    expect(repo.acquireMetricEmitLock).not.toHaveBeenCalled();
+    expect(metrics.inc).not.toHaveBeenCalled();
+    expect(metrics.observe).not.toHaveBeenCalled();
+  });
+
+  it('duration is clamped at 0 (defensive against clock skew)', async () => {
+    // Postgres NOW() in acquireMetricEmitLock vs JS clock.now() for
+    // completedAt — if the gateway's wall clock is behind the DB,
+    // completedAt could land before createdAt. Math.max(0, ...) in
+    // emitTerminalMetrics keeps us from emitting a negative
+    // observation, which Prometheus would reject.
+    const future = new Date(FIXED_NOW.getTime() + 1000); // 1s after "now"
+    repo.findById.mockResolvedValue(makeRow({ status: 'queued', createdAt: future }));
+    provider.pollStatus.mockResolvedValue({ status: 'completed', metrics: {} });
+    repo.updateStatusAndPolled.mockResolvedValue(true);
+    repo.acquireMetricEmitLock.mockResolvedValue(true);
+
+    await service.getStatus({ requestId: REQUEST_ID_BRANDED, project: makeProject() });
+
+    const [, observedValue] = metrics.observe.mock.calls[0] ?? [];
+    expect(observedValue).toBe(0);
   });
 });
 

@@ -810,8 +810,9 @@ Stage 3 предоставляет `noopMetricsRecorder` (truly no-op, для т
 | `worker_stats_repush_total` | — | ClickHouseStatsWriter |
 | `worker_stats_data_loss_total` | — | ClickHouseStatsWriter |
 | `stats_shutdown_flush_failed_total` | `reason` ('timeout') | Gateway onClose hook |
-| `gateway_requests_total` | `provider`, `status` (terminal), `auth_source` | Stage 5+ |
-| `gateway_request_duration_seconds` | `provider`, `status` (histogram) | Stage 5+ |
+| `gateway_requests_submitted_total` | `provider`, `auth_source` | Stage 5 (S9) |
+| `gateway_requests_total` | `provider`, `status` (terminal), `auth_source` | Stage 5 (S9) |
+| `gateway_request_duration_seconds` | `provider`, `status` (histogram) | Stage 5 (S9) |
 | `gateway_auth_cache_hits_total` | `type` ('jwt'\|'api_key') | Stage 5+ |
 | `gateway_provider_errors_total` | `provider` | Stage 5+ |
 

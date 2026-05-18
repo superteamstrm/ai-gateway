@@ -15,5 +15,8 @@ export function createPinoMetricsRecorder(logger: Logger): MetricsRecorder {
     inc(name, labels, value) {
       logger.debug({ metric: name, ...(labels ?? {}), value: value ?? 1 }, 'metric.inc');
     },
+    observe(name, value, labels) {
+      logger.debug({ metric: name, ...(labels ?? {}), value }, 'metric.observe');
+    },
   };
 }

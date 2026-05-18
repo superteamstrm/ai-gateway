@@ -134,6 +134,19 @@ export class QueueService {
     }
 
     const requestId = toRequestId(row.id);
+
+    // S9 — submission-side counter. Emitted ONLY after both legs
+    // (provider call + DB insert) succeed, so the rate matches the
+    // count of requests we accepted responsibility for. Pairs with
+    // gateway_requests_total (terminal): dashboards can plot
+    // submitted - completed = in_flight, and divergence between the
+    // two rates is the canonical "something's stuck" signal.
+    // Bounded labels: provider, auth_source.
+    this.metrics.inc('gateway_requests_submitted_total', {
+      provider: input.provider,
+      auth_source: input.authSource,
+    });
+
     this.logger?.debug(
       {
         provider: input.provider,
@@ -163,9 +176,15 @@ export class QueueService {
    * Non-terminal rows trigger a sync poll (D1 design decision #3 —
    * sync-poll wins for client experience; throttle is TODO #16).
    *
-   * S9 will add metric emission on transition-to-terminal here, using
-   * `requestsRepo.acquireMetricEmitLock`. The scaffolding is in
-   * place; counter/histogram calls land in S9.
+   * Metric emission on terminal transition (S9, ARCHITECTURE.md §11.2):
+   * - `gateway_requests_total{provider, status, auth_source}` counter
+   * - `gateway_request_duration_seconds{provider, status}` histogram
+   *
+   * Both are guarded by `acquireMetricEmitLock` so the route and the
+   * Stage 8 sweeper observing the same transition emit exactly once
+   * combined. Duration is `(now - createdAt) / 1000` — wall-time the
+   * client waited, including any time the request sat in our queue
+   * before fal picked it up.
    */
   async getStatus(input: GetStatusInput): Promise<GetStatusOutput> {
     const row = await this.requestsRepo.findById(input.requestId, input.project.id);
@@ -199,6 +218,10 @@ export class QueueService {
       // terminal status between our findById and our UPDATE. The DB
       // is now the source of truth; re-read it and return THAT,
       // not the upstream view we just collected.
+      //
+      // Metric emission deliberately skipped here — the OTHER observer
+      // wins the emit-lock too (it'll see metric_emitted_at IS NULL
+      // before we get there), so we don't try.
       this.logger?.warn(
         {
           requestId: input.requestId,
@@ -216,7 +239,61 @@ export class QueueService {
       return this.toStatusDto(input.requestId, fresh.status);
     }
 
+    // Update applied successfully. If we just observed a terminal
+    // transition AND we win the emit-lock, emit the counter +
+    // histogram exactly once. Stage 8 sweeper would lose the race
+    // against us here and silently skip.
+    if (becameTerminal) {
+      await this.emitTerminalMetrics({
+        upstreamStatus: upstream.status,
+        authSource: row.authSource,
+        provider: row.provider,
+        createdAt: row.createdAt,
+        completedAt: now,
+        requestId: input.requestId,
+      });
+    }
+
     return this.toStatusDto(input.requestId, upstream.status);
+  }
+
+  /**
+   * Emits `gateway_requests_total` + `gateway_request_duration_seconds`
+   * exactly once per terminal transition, guarded by the DB-side
+   * emit-lock. Cardinality discipline: only bounded enum labels —
+   * provider, status (terminal subset), auth_source.
+   *
+   * provider is read off the row rather than hardcoded so when
+   * Replicate lands post-MVP the metric labels Just Work without a
+   * branch here.
+   */
+  private async emitTerminalMetrics(args: {
+    readonly upstreamStatus: 'completed' | 'failed' | 'queued' | 'in_progress' | 'timeout';
+    readonly authSource: 'jwt' | 'api_key';
+    readonly provider: string;
+    readonly createdAt: Date;
+    readonly completedAt: Date;
+    readonly requestId: RequestId;
+  }): Promise<void> {
+    const won = await this.requestsRepo.acquireMetricEmitLock(args.requestId);
+    if (!won) return;
+
+    const labels = {
+      provider: args.provider,
+      status: args.upstreamStatus,
+      auth_source: args.authSource,
+    };
+    this.metrics.inc('gateway_requests_total', labels);
+
+    // Histogram labels are a subset (no auth_source) — auth_source
+    // belongs on the counter for rate breakdowns but not on the
+    // duration distribution where it would bloat the bucket count
+    // without adding insight.
+    const durationSec = Math.max(0, (args.completedAt.getTime() - args.createdAt.getTime()) / 1000);
+    this.metrics.observe('gateway_request_duration_seconds', durationSec, {
+      provider: args.provider,
+      status: args.upstreamStatus,
+    });
   }
 
   /**

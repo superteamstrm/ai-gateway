@@ -10,4 +10,7 @@ export const noopMetricsRecorder: MetricsRecorder = {
   inc: () => {
     /* no-op */
   },
+  observe: () => {
+    /* no-op */
+  },
 };
