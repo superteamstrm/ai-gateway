@@ -440,19 +440,47 @@ GET /v1/queue/result/:request_id
 ```
 POST /v1/images/upload
 Authorization: Bearer <jwt | api-key>
-Content-Type: multipart/form-data
-file: <binary>
+Content-Type: multipart/form-data; boundary=...
+
+--boundary
+Content-Disposition: form-data; name="file"; filename="cat.png"
+Content-Type: image/png
+
+<binary>
+--boundary--
 ```
 
-**Ответ:**
+**Ограничения** (strict-by-default via `@fastify/multipart`):
+- `fileSize`: 20 MB
+- `files`: ровно 1
+- `fields`: 0 (никаких дополнительных form-полей)
+- `parts`: 1 (только сам файл, без preamble частей)
+
+Превышение любого лимита → 400 `VALIDATION`.
+
+**Ответ (200):**
 ```json
 {
-  "url": "https://v3b.fal.media/files/abc123/...",
+  "url": "https://v3b.fal.media/files/b/abc/wJbSBRDpeos1K3eQJLcnn.bin",
   "provider": "fal"
 }
 ```
 
-Прокси загружает файл в fal storage и возвращает fal-URL. У нас никакого хранения файлов.
+Прокси:
+1. Парсит multipart (1 file part, не больше).
+2. MIME-валидация **по magic bytes** (`file-type` библиотека) — Content-Type заголовок клиента игнорируется. Allowlist: `image/jpeg`, `image/png`, `image/webp`.
+3. Получает storage-токен (Redis-кэш, см. §9.4).
+4. POST'ит multipart в `{base_url}/files/upload` с `Authorization: Bearer <token>`.
+5. Возвращает `access_url` клиенту как `url`.
+
+**Внутренняя бухгалтерия**: на MVP мы НЕ персистим upload references в Postgres. fal storage сам управляет lifecycle. Эмитим только метрики (см. §11.2).
+
+**Ошибки**:
+- 400 `VALIDATION` — multipart нарушен / extra fields / wrong MIME (по magic bytes). Reason в `cause` для логов, не в response code.
+- 401 `AUTH_FAILED` / 403 `FORBIDDEN` — стандартные auth-failures.
+- 500 `PROVIDER_AUTH_FAILED` — fal отклонил наш ключ или token.
+- 502 `PROVIDER_UNAVAILABLE` — fal storage upstream 5xx.
+- 504 `TIMEOUT` — token-issue или upload вышел за wall-time.
 
 ### 6.6 Stats
 
@@ -624,54 +652,90 @@ type CostCalculation =
 
 ## 9. Загрузка изображений
 
-Используем fal storage. Своего хранилища нет.
+Используем fal storage. Своего хранилища нет. Детальные observed shapes в `docs/fal-api-notes.md` (storage section, verified 2026-05-18).
 
 ### 9.1 Flow
 
 Клиент шлёт изображение на `POST /v1/images/upload`. Наш прокси делает два HTTP-запроса к fal:
 
-**Шаг 1 — получаем токен загрузки** (кэшируется в Redis):
+**Шаг 1 — получаем токен загрузки** (кэшируется в Redis, §9.4):
 
 ```http
 POST https://rest.alpha.fal.ai/storage/auth/token?storage_type=fal-cdn-v3
 Authorization: Key <FAL_API_KEY>
+Content-Type: application/json
 
-→ { "token": "...", "base_url": "https://v3b.fal.media" }
+{}
+
+→ HTTP 200
+  {
+    "token": "eyJ...",
+    "created_at": "...",
+    "expires_at": "...",
+    "token_type": "Bearer",
+    "base_url": "https://v3b.fal.media"
+  }
 ```
+
+`token_type: "Bearer"` — **не** `Key`. На шаге 2 префикс другой, чем на queue API.
 
 **Шаг 2 — загружаем файл:**
 
 ```http
 POST {base_url}/files/upload
 Authorization: Bearer {token}
-Content-Type: <image/jpeg | image/png>
-Body: <file binary>
+Content-Type: multipart/form-data; boundary=...
+  (field name="file", filename="cat.png", Content-Type: image/png, <binary>)
 
-→ { "access_url": "https://v3b.fal.media/files/..." }
+→ HTTP 200
+  {
+    "access_url": "https://v3b.fal.media/files/b/.../...bin",
+    "uploaded": true
+  }
 ```
 
-Возвращаем клиенту `access_url`. Клиент использует его в `input` последующих submit-запросов.
+Возвращаем клиенту `access_url` под ключом `url`. Клиент использует его в `input` последующих submit-запросов.
+
+> **Caveat**: `access_url` ВСЕГДА с `.bin` extension независимо от
+> MIME загруженного файла. fal CDN serve'ит по-байтово, MIME-инференс по URL не работает. Downstream consumers (queue submit `input`) полагаются на байтовое содержание, не на URL-extension.
 
 ### 9.2 Валидация на нашей стороне
 
 Перед загрузкой в fal проверяем:
 
-- Размер ≤ 20 MB (Fastify body limit).
-- MIME по **сигнатуре** файла (magic bytes), не по заголовку. Принимаем jpeg, png.
-- Сохраняем метрику в ClickHouse (project_id, размер, MIME).
+- **Multipart структура** через `@fastify/multipart` strict limits:
+  `{fileSize: 20 MB, files: 1, fields: 0, parts: 1}`. Любое нарушение → 400 `VALIDATION` с reason в `cause` для логов.
+- **MIME по сигнатуре** через `file-type` библиотеку (NPM `file-type`). Никогда не доверяем клиентскому `Content-Type` заголовку — атакующий пишет туда что угодно. Allowlist: `image/jpeg`, `image/png`, `image/webp`. Файл вне allowlist → 400 `VALIDATION` с `cause.reason = 'mime_not_allowed'`.
+- **Без resize/conversion** — клиент сам отвечает за валидность изображения для целевой модели.
 
 ### 9.3 TTL файлов в fal
 
-По умолчанию fal CDN хранит файлы минимум 7 дней. Можно управлять через заголовок `X-Fal-Object-Lifecycle-Preference` per request.
+По умолчанию fal CDN хранит файлы минимум 7 дней. Можно управлять через заголовок `X-Fal-Object-Lifecycle-Preference` per request — на MVP не используем.
 
 ### 9.4 Кэш токена загрузки
 
-Токен из шага 1 кэшируется в Redis с TTL ~50 минут (точный TTL смотреть в ответе fal). Это снимает нагрузку с auth-эндпоинта и ускоряет загрузку.
+Токен из §9.1 шага 1 кэшируется в Redis ключом `fal:storage:token`. Кэш хранит составную структуру **атомарно** (всё или ничего, никогда `base_url` без `token`):
+
+```ts
+interface CachedStorageToken {
+  readonly token: string;
+  readonly tokenType: 'Bearer';
+  readonly baseUrl: string;
+  readonly expiresAt: string; // ISO от fal
+}
+```
+
+Redis TTL: `min(expires_at - now - 5min, 24h)`. Cap 24 часами защищает от непредсказуемого изменения TTL в fal API (наблюдалось 30 дней — кэшировать так долго рискованно, плюс невозможна форс-ротация при компрометации).
+
+Один токен на gateway-процесс. НЕ per-project: токен минтится из `FAL_API_KEY` (env default), не из `projects.fal_api_key` override. Stage 6 принимает это упрощение; per-project storage tokens — отдельная дискуссия когда появится override.
+
+Cache-miss path: вызов fal storage/auth/token, сохранение в Redis с computed TTL, использование.
 
 ### 9.5 Безопасность
 
 - API-ключ fal остаётся на нашем прокси, не светится клиенту.
 - Никакого resize/conversion — клиент сам отвечает за корректность.
+- MIME-валидация ПОСЛЕ загрузки байтов в наш буфер, ДО форвардинга в fal. Защита от MITM-атак, где клиент шлёт `Content-Type: image/png` поверх `.exe` payload.
 
 ### 9.6 На будущее — мультипровайдер
 
@@ -813,6 +877,9 @@ Stage 3 предоставляет `noopMetricsRecorder` (truly no-op, для т
 | `gateway_requests_submitted_total` | `provider`, `auth_source` | Stage 5 (S9) |
 | `gateway_requests_total` | `provider`, `status` (terminal), `auth_source` | Stage 5 (S9) |
 | `gateway_request_duration_seconds` | `provider`, `status` (histogram) | Stage 5 (S9) |
+| `gateway_upload_total` | `provider`, `status` ('success'\|'fail'\|'rejected') | Stage 6 |
+| `gateway_upload_bytes` | `provider` (histogram) | Stage 6 |
+| `gateway_upload_duration_seconds` | `provider` (histogram) | Stage 6 |
 | `gateway_auth_cache_hits_total` | `type` ('jwt'\|'api_key') | Stage 5+ |
 | `gateway_provider_errors_total` | `provider` | Stage 5+ |
 
@@ -1005,9 +1072,27 @@ GitHub Actions:
   5. `RequestId` branded type — переиспользуем из `shared/ids/`.
 
 ### Этап 6: Image upload через fal storage
-- [ ] StorageService с кэшем токена.
-- [ ] `/v1/images/upload` (валидация MIME по сигнатуре, два HTTP-запроса к fal).
-- [ ] Тесты.
+- [ ] R0: refactor — `retryFetch` / `assertSameOrigin` / `computeBackoffMs` / `isRetryableNetworkError` переезд из `providers/fal/helpers.ts` в `core/http/`. Closes TODO #11. (commit 5848ffa.)
+- [ ] D1: docs — §6.5 multipart shape + limits + response shape + error mapping, §9 refinements (file-type lib, `CachedStorageToken` atomic cache, 24h cap on Redis TTL), §11.2 upload metrics (this commit).
+- [ ] C1: `StorageProvider` interface (`upload({ apiKey, file, mimeType }) → { url }`) в `core/providers/types.ts`. `FalStorageProvider` scaffolding (ctor с baseUrls, options validation). Class JSDoc явно warning "Bearer vs Key" — token step uses `Key`, upload step uses `Bearer`.
+- [ ] C2: token issuance + Redis `StorageTokenCache` (atomic `CachedStorageToken` структура: token + base_url + expires_at вместе; TTL = min(expires_at - 5min, 24h)).
+- [ ] C3: upload (step 2): multipart-форвардинг через native FormData, retry policy (step 1 retried 3× full jitter, step 2 НЕ retried — non-idempotent, double-uploaded blob = двойная плата за хранение).
+- [ ] C4: переиспользуем `ValidationError` (400) для MIME-rejection. Reason в `cause` payload. **Не** новый класс.
+- [ ] C5: MIME-валидация helper в `core/upload/` через `file-type` библиотеку. Allowlist: image/jpeg, image/png, image/webp.
+- [ ] C6: route `POST /v1/images/upload` + `@fastify/multipart` plugin с strict limits `{fileSize: 20MB, files: 1, fields: 0, parts: 1}`. Body limit на этот route переопределяет global 1MB.
+- [ ] C7: DI wiring (`di.ts` добавляет `FalStorageProvider` + `UploadService`), `app.ts` `AppOptions.uploadService`.
+- [ ] C8: метрики `gateway_upload_total{provider, status}` (`success`|`fail`|`rejected`), `gateway_upload_bytes` (histogram), `gateway_upload_duration_seconds` (histogram). Reason rejection НЕ в metric label (cardinality), в log payload.
+- [ ] C9: integration тесты route (multipart parsing, MIME rejection through file-type, auth paths, response-shape info-leak guard, **regression**: 2+ files → 400, extra fields → 400, .bin URL не парсится для MIME inference).
+- [ ] C10: live e2e gated test (real fal storage upload — tiny PNG, verify access_url is fetchable).
+- [ ] C11: sync docs — ARCHITECTURE.md §6.5 + observability-recipes.md (upload section) + docs/fal-api-notes.md (already done in pre-D1 verification).
+- **Не в Stage 6**: per-project storage tokens (token minted from env only); upload references in Postgres (fal storage manages lifecycle); resize/conversion (client responsibility).
+- **Открытые решения** (закрыты до старта C1):
+  1. Token cache stores token + base_url + expires_at АТОМАРНО (один Redis key, JSON value).
+  2. MIME-validation: `file-type` library (не hand-rolled — нужно для WebP).
+  3. Upload step is non-idempotent → НЕ retried. Token step is idempotent → retried 3× full jitter (same retryFetch как provider).
+  4. Error class: reuse `ValidationError` 400 + reason в cause. Не отдельный `UploadValidationError`.
+  5. Per-route body limit 20MB через scoped `@fastify/multipart` plugin (global stays 1MB для остальных).
+  6. Metrics: 3 status values (`success`|`fail`|`rejected`). Reason rejection — только в log.
 
 ### Этап 7: Rate limiting
 - [ ] Sliding window через Redis.
