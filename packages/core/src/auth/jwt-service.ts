@@ -6,8 +6,33 @@ import type { Project } from '../db/schema/projects.js';
 import type { ProjectsRepo } from '../repositories/projects-repo.js';
 import type { AuthenticatedContext, ProjectSummary } from './types.js';
 
+/**
+ * Google's Firebase secure-token JWKS endpoint.
+ *
+ * ⚠️ MUST be the `/service_accounts/v1/jwk/` URL, NOT the
+ * `/robot/v1/metadata/x509/` URL. Google publishes Firebase
+ * signing keys in BOTH formats at sibling endpoints:
+ *
+ *   x509 (PEM certificates):
+ *     https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com
+ *     → { "<kid>": "-----BEGIN CERTIFICATE-----..." }
+ *
+ *   JWK (JSON Web Key Set):
+ *     https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com
+ *     → { "keys": [{ "kid": "...", "n": "...", "e": "..." }] }
+ *
+ * `jose.createRemoteJWKSet` expects the JWK format. The x509 URL
+ * returns a different shape and yields `JWKSInvalid: JSON Web Key
+ * Set malformed` on every verification — which surfaces to clients
+ * as a generic AUTH_FAILED, hiding the real misconfiguration.
+ *
+ * This was a Stage 2 bug that escaped unit tests because the test
+ * suite uses `createLocalJWKSet` from a generated keypair, never
+ * hitting Google. Stage 6 C6 review caught it on the first real
+ * Firebase JWT.
+ */
 const GOOGLE_JWKS_URL = new URL(
-  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com',
+  'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com',
 );
 
 export interface JwtServiceOptions {
