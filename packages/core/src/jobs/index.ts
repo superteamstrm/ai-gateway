@@ -6,4 +6,10 @@ export { PollStaleJobsJob } from './poll-stale-jobs-job.js';
 export type { PollStaleJobsJobOptions } from './poll-stale-jobs-job.js';
 export { Scheduler } from './scheduler.js';
 export type { ScheduleArgs, ScheduleCronArgs, SchedulerOptions } from './scheduler.js';
+export { SyncFalPricingFromCsvJob } from './sync-fal-pricing-from-csv-job.js';
+export type {
+  CsvRowOutcome,
+  CsvRowResult,
+  SyncFalPricingFromCsvJobOptions,
+} from './sync-fal-pricing-from-csv-job.js';
 export type { Job, JobResult, JobStatus } from './types.js';
