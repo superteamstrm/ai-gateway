@@ -23,6 +23,14 @@ export type {
 export { createProjectsRepo } from './projects-repo.js';
 export type { ProjectsRepo, ProjectsRepoDbClient } from './projects-repo.js';
 export { createRequestsRepo } from './requests-repo.js';
+export { STATS_TERMINAL_STATUSES, createStatsRepo } from './stats-repo.js';
+export type {
+  AggregateByPeriodInput,
+  StatsRepo,
+  StatsRepoOptions,
+  StatsRow,
+  StatsTerminalStatus,
+} from './stats-repo.js';
 export type {
   InFlightStatus,
   RequestInsertInput,
