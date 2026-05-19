@@ -911,3 +911,52 @@ should bring it back into scope.
   (download invoice, convert CSV, run CLI). Bearable at MVP
   scale (1 pilot project, ~100 models in fal's catalog). Pain
   grows linearly with project count + model churn rate.
+
+## #41 `billing_reconciliation.details.history[]` unbounded growth
+
+- **Now**: Stage 9 C7 ships idempotency-with-history: every
+  re-run for the same `period_date` pushes the previous
+  snapshot onto `details.history[]`. The array has no upper
+  bound. In normal operator workflow (one entry per re-run,
+  re-runs are rare — operator fix after fal support ticket)
+  this stays small for the lifetime of the row.
+- **Trigger** (concrete):
+  - Any single `billing_reconciliation` row has
+    `jsonb_array_length(details->'history') > 50`. Detect via:
+    ```sql
+    SELECT period_date, jsonb_array_length(details->'history') AS len
+    FROM billing_reconciliation
+    WHERE jsonb_array_length(details->'history') > 50
+    ORDER BY len DESC LIMIT 10;
+    ```
+  - OR `pg_column_size(details) > 100 KB` for any row (the
+    JSONB is getting too fat for fast index scans).
+  - OR an operator-script bug triggers a runaway re-run loop
+    (CI accidentally invokes reconcile-enter-manual 100×).
+- **Plan**: Two options, decide at trigger time:
+
+  **A. Cap history at last N entries (simplest).** Modify the
+  job to truncate `details.history` to the last 10 entries
+  before upsert. Older history is lost. Cheap, no schema
+  change, audit trail is still good-enough for "what changed
+  recently."
+
+  **B. Extract to a separate table (proper audit log).** New
+  `billing_reconciliation_history` table with FK to
+  `billing_reconciliation.id` + `(period_date, sequence_number)`
+  composite key. Reconcile job INSERTs to the new table on
+  every re-run, parent row's `details.history` becomes a
+  bounded summary or is removed entirely. More invasive
+  (migration + repo + job changes) but proper for compliance.
+
+  Lean toward **A** until the trigger fires from a compliance
+  requirement (operator needs to "show me every reconcile
+  attempt for this day, ever"); then switch to **B**.
+- **Pre-emptive guard**: even before the trigger, the existing
+  job logic isn't fully protected. A pathological loop could
+  insert 10000 entries before anyone notices. Consider a
+  defensive `if history.length >= MAX) { logger.error(...);
+  truncate }` in C7's processing as a TODO-driven safeguard.
+- **Текущий impact**: nil at MVP scale. Operator monthly
+  cadence means ~1-2 re-runs per row max; history stays
+  under 5 entries even after a year of corrections.

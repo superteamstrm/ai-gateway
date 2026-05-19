@@ -6,7 +6,6 @@ import {
   createDbClient,
   schema,
 } from '@ai-gateway/core';
-import { ValidationError } from '@ai-gateway/shared';
 import { Decimal } from 'decimal.js';
 
 const CLI_VERSION = '1.0.0';
@@ -38,12 +37,27 @@ const CLI_VERSION = '1.0.0';
  * 5. Prints JSON summary to stdout + human-readable summary line
  *    to stderr (same pattern as sync-pricing-from-csv).
  * 6. Closes connections.
- * 7. Exits: fail → 1, success → 0.
+ * 7. Exits with code distinguishing transient vs permanent
+ *    failure modes:
  *
- * **Drift level is NOT mapped to exit code.** `silent`,
- * `moderate`, and `significant` all exit 0 — drift is an
- * operator-investigation signal (read the stderr summary +
- * inspect logs / row in DB) not a job-failure signal.
+ *       0 — success (any drift level — silent / moderate /
+ *           significant — all exit 0 because drift is an
+ *           operator-investigation signal, not a job-failure
+ *           signal)
+ *       1 — TRANSIENT infrastructure failure (ClickHouse query
+ *           failed, DB connection refused, ClickHouse unreachable).
+ *           Caller should retry the same command — the operation
+ *           is idempotent (`upsertByPeriod`'s ON CONFLICT) so
+ *           re-running after the infra issue resolves is safe.
+ *       2 — PERMANENT operator error (bad args, missing env,
+ *           invalid Decimal). Caller must fix the input before
+ *           re-running; retry without changes will fail the same
+ *           way.
+ *
+ *    The split matters because CI / orchestration tools want
+ *    to retry exit-1 (`for i in {1..3}; do reconcile && break;
+ *    sleep 30; done`) but NOT exit-2 (a retry won't help — the
+ *    operator typed something wrong).
  *
  * ## Why a CLI, not a worker job
  *
@@ -187,13 +201,24 @@ async function main(): Promise<number> {
     process.stderr.write(`[reconcile:enter-manual] WARNING: ${w}\n`);
   }
 
+  // Missing-env is a PERMANENT operator error (exit 2). Operator
+  // fixes the env / .env file and re-runs. Distinct from
+  // transient infra failure (CH down) which exits 1.
   const postgresUrl = process.env.POSTGRES_URL;
   if (!postgresUrl) {
-    throw new ValidationError('POSTGRES_URL must be set');
+    process.stderr.write('Error: POSTGRES_URL environment variable is not set\n');
+    process.stderr.write(
+      '       Set it in .env or pass via env: POSTGRES_URL=... pnpm reconcile:enter-manual ...\n',
+    );
+    return 2;
   }
   const clickhouseUrl = process.env.CLICKHOUSE_URL;
   if (!clickhouseUrl) {
-    throw new ValidationError('CLICKHOUSE_URL must be set');
+    process.stderr.write('Error: CLICKHOUSE_URL environment variable is not set\n');
+    process.stderr.write(
+      '       Set it in .env or pass via env: CLICKHOUSE_URL=... pnpm reconcile:enter-manual ...\n',
+    );
+    return 2;
   }
 
   const db = createDbClient({ connectionString: postgresUrl, schema });
@@ -221,21 +246,77 @@ async function main(): Promise<number> {
     process.stdout.write(`${JSON.stringify(summary)}\n`);
 
     // Human summary to stderr.
-    const human =
-      result.status === 'fail'
-        ? '[reconcile:enter-manual] FAIL: ClickHouse query failed — check logs'
-        : `[reconcile:enter-manual] ${result.details.driftLevel.toUpperCase()}: period=${result.details.periodDate} fal=$${result.details.falBilledUsd} gateway=$${result.details.gatewayRecordedUsd} drift=${result.details.driftPercent ?? 'n/a'}% events=${result.details.eventCount}${result.details.overwroteExisting ? ' [OVERWROTE]' : ''}`;
-    process.stderr.write(`${human}\n`);
+    if (result.status === 'fail') {
+      // Specific error message — name the period + identify the
+      // most likely cause (ClickHouse failure is the only
+      // status='fail' path in the job today; if more failure
+      // modes land later, expand here).
+      const chHost = parseHostFromUrl(clickhouseUrl);
+      process.stderr.write(`Error: failed to query ClickHouse for period ${args.periodDate}\n`);
+      process.stderr.write(`  Cause: connection or query failure (${chHost})\n`);
+      process.stderr.write('  Action: verify ClickHouse is reachable and the URL is correct.\n');
+      process.stderr.write(
+        '  Retry: this is a TRANSIENT failure (exit 1) — re-run is idempotent.\n',
+      );
+      return 1; // TRANSIENT — retryable
+    }
 
-    return result.status === 'fail' ? 1 : 0;
+    // Success path — drift level decides the visual emphasis.
+    const d = result.details;
+    const overwroteSuffix = d.overwroteExisting ? ' [OVERWROTE]' : '';
+    const baseLine = `[reconcile:enter-manual] ${d.driftLevel.toUpperCase()}: period=${d.periodDate} fal=$${d.falBilledUsd} gateway=$${d.gatewayRecordedUsd} drift=${d.driftPercent ?? 'n/a'}% events=${d.eventCount}${overwroteSuffix}`;
+    process.stderr.write(`${baseLine}\n`);
+
+    // Visual emphasis for significant drift — operators must
+    // not miss it scrolling through CI logs. ANSI colors don't
+    // survive pipes / CI capture, so we use ASCII asterisks +
+    // explicit "ATTENTION" prefix. Two-line block — single line
+    // gets lost in long output.
+    if (d.driftLevel === 'significant') {
+      process.stderr.write('\n');
+      process.stderr.write(
+        '***************************************************************************\n',
+      );
+      process.stderr.write(
+        '‼  ATTENTION: Drift exceeds the error threshold — investigate before next\n',
+      );
+      process.stderr.write(
+        `   sync. Period: ${d.periodDate}, drift: ${d.driftPercent ?? 'n/a'}%.\n`,
+      );
+      process.stderr.write(
+        '   See docs/operator-runbook.md §"Drift troubleshooting" for next steps.\n',
+      );
+      process.stderr.write(
+        '***************************************************************************\n',
+      );
+    }
+
+    return 0; // success — any drift level
   } finally {
     await Promise.allSettled([db.close(), clickhouse.close()]);
+  }
+}
+
+/** Best-effort host extraction for diagnostic messages. */
+function parseHostFromUrl(url: string): string {
+  try {
+    const u = new URL(url);
+    return u.host;
+  } catch {
+    return url;
   }
 }
 
 main()
   .then((code) => process.exit(code))
   .catch((err) => {
+    // Unhandled throw — this is the catch-all for code paths
+    // that didn't return an explicit exit code. Treat as
+    // TRANSIENT (exit 1) by default since most thrown
+    // errors at this layer are infra-related (DB pool init,
+    // ClickHouse connect, etc.). Permanent operator errors
+    // (bad args, missing env) return 2 explicitly from main()
+    // and don't hit this catch.
     process.stderr.write(`Fatal: ${err instanceof Error ? err.message : String(err)}\n`);
     if (err instanceof Error && err.stack) {
       process.stderr.write(`${err.stack}\n`);

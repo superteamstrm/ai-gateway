@@ -132,4 +132,47 @@ describe.skipIf(skip)('reconcile-enter-manual CLI (smoke)', () => {
     // Summary still produced — warning didn't block.
     expect(stderr).toMatch(/SIGNIFICANT|MODERATE|SILENT/);
   }, 30000);
+
+  it('shows ATTENTION block for significant drift level', async () => {
+    // fal=$99999 + gateway=$0 (no CH events) → drift=100% → significant.
+    const { code, stderr } = await runCli(['2026-05-18', '99999.00']);
+    expect(code).toBe(0);
+    // ASCII-asterisk block — must survive pipe / CI capture
+    // (no ANSI escape codes; visible in plain log files).
+    expect(stderr).toMatch(/\*{10,}/);
+    expect(stderr).toMatch(/ATTENTION: Drift exceeds the error threshold/);
+    expect(stderr).toMatch(/operator-runbook\.md.*Drift troubleshooting/);
+  }, 30000);
+
+  it('does NOT show ATTENTION block for silent / moderate drift', async () => {
+    const { code, stderr } = await runCli(['2026-05-18', '0']);
+    expect(code).toBe(0);
+    // Silent drift — no warning block. Plain summary line only.
+    expect(stderr).not.toMatch(/\*{10,}/);
+    expect(stderr).not.toMatch(/ATTENTION/);
+  }, 30000);
+
+  it('missing env (POSTGRES_URL) → exit 2 (permanent operator error, not transient)', async () => {
+    // Strip POSTGRES_URL from the child env. CLICKHOUSE_URL still
+    // present so the failure is unambiguously about Postgres.
+    return await new Promise<void>((resolveTest) => {
+      const proc = spawn('pnpm', ['exec', 'tsx', CLI_PATH, '2026-05-18', '1.00'], {
+        env: {
+          ...process.env,
+          POSTGRES_URL: '',
+          CLICKHOUSE_URL: CLICKHOUSE_TEST_URL ?? '',
+        },
+        cwd: __dirname,
+      });
+      const stderrChunks: Buffer[] = [];
+      proc.stderr.on('data', (chunk: Buffer) => stderrChunks.push(chunk));
+      proc.on('close', (code) => {
+        expect(code).toBe(2); // PERMANENT operator error — fix env, re-run
+        const stderr = Buffer.concat(stderrChunks).toString('utf8');
+        expect(stderr).toMatch(/POSTGRES_URL/);
+        expect(stderr).toMatch(/not set/);
+        resolveTest();
+      });
+    });
+  }, 30000);
 });

@@ -568,3 +568,194 @@ directly, ESM named works fine.
   smoke test as the pattern future scripts should follow.
 - This lesson added so future contributors don't hit the same
   trap.
+
+---
+
+# Lesson 7 — ClickHouse INSERT memory is per-query, not per-row (Stage 9 C7)
+
+## What happened
+
+Stage 9 C7's reconcile-job integration tests inserted 100 events
+into ClickHouse using 100 individual `client.insert({ values:
+[oneRow] })` calls inside a loop. First test passed. Second
+test failed:
+
+```
+Memory limit (total) exceeded: would use 3.45 GiB
+(attempt to allocate chunk of 4618085 bytes),
+current RSS 1.73 GiB, maximum: 3.44 GiB.
+OvercommitTracker decision: Query was selected to stop.
+```
+
+Three drift-classification tests in a row — each running 100
+single-row inserts — exhausted ClickHouse's query-context
+memory. The `truncateAllClickHouseTables` in `beforeEach`
+removes the rows, but doesn't free the per-INSERT context
+state that accumulated across the 100 separate INSERTs.
+
+## Why
+
+ClickHouse is MergeTree-flavored: each INSERT creates a new
+**part** (an on-disk slice that's merged in the background).
+Per-INSERT overhead:
+
+- ~50 KB of in-memory state to track the part
+- A part file on disk (small, but contributes to part-count
+  pressure)
+- Query-context allocations: parsing, type-checking, write
+  buffer setup
+
+A 100-row dataset split into 100 INSERTs ≈ 100× the
+per-INSERT overhead. CH's default `max_memory_usage_for_user`
+(3.44 GiB on docker-compose) gets pressured because the
+contexts don't all release between INSERTs in the same test
+suite.
+
+CH explicitly recommends batching INSERTs:
+> "Inserting data in fairly large batches, such as 100,000 rows
+> at a time. Data inserted in small portions one by one cannot
+> be processed by ClickHouse with maximum performance" —
+> https://clickhouse.com/docs/en/sql-reference/statements/insert-into
+
+## The fix
+
+Batch all rows into a single INSERT call:
+
+```typescript
+// BAD — N round-trips, N query contexts, N parts.
+for (let i = 0; i < 100; i++) {
+  await ch.client.insert({ table, values: [row] });
+}
+
+// GOOD — 1 round-trip, 1 context, 1 part.
+const rows = Array.from({ length: 100 }, () => row);
+await ch.client.insert({ table, values: rows });
+```
+
+Stage 9 C7 introduced `insertManyEvents(ch, count, base)`
+helper. The same pattern applies to production code paths
+(`ClickHouseStatsWriter.drainOnce` already batches via the
+LPOP-batch approach — Stage 3).
+
+## Distillation
+
+1. **ClickHouse INSERT overhead is per-query, not per-row.**
+   Inserting 1 row costs roughly the same as inserting 1000.
+2. **Single-row INSERTs in a loop are a perf antipattern AND
+   a memory-pressure source.** Both hot path (writer) and
+   test code paths should batch.
+3. **Test cleanup doesn't free CH query-context state.**
+   `TRUNCATE` removes rows; it doesn't reset the per-user
+   memory accounting from prior queries.
+4. **Default batch size**: 100–1000 rows per call is the
+   sweet spot. Below 100 you're paying query-context cost
+   per batch; above 1000 you risk hitting body-size limits
+   on slow network paths.
+5. **Apply to any future test that needs > 5 CH rows.**
+   Hand-written loops past that count should always use a
+   batch helper.
+
+---
+
+# Lesson 8 — TypeScript `null ?? default` semantic trap (Stage 9 C7)
+
+## What happened
+
+Stage 9 C7's reconcile test helper had this:
+
+```typescript
+function buildEventRow(overrides: { cost_usd?: string | null; ... }) {
+  return {
+    cost_usd: overrides.cost_usd ?? '0.025',
+    is_unpriced: overrides.cost_usd === null ? 1 : 0,
+    // ...
+  };
+}
+```
+
+The test "uploads contribute 0" passed `{ cost_usd: null }`
+expecting CH to receive `NULL`. The function returned
+`cost_usd: '0.025'` because `null ?? '0.025'` evaluates to
+`'0.025'`, masking the explicit-null intent.
+
+Symptom: the upload-events test's gateway aggregate came out
+to `$0.05` (both events counted) instead of `$0.025` (only the
+priced one counted). Took 30 minutes to spot because the
+`is_unpriced` flag was set correctly (`null === null` → `1`)
+so the data shape LOOKED right at row construction time —
+the bug was downstream where the NULL turned into a string.
+
+## The trap
+
+`??` (nullish coalescing) collapses BOTH `null` AND `undefined`
+to the default. For an API surface where:
+
+- `undefined` means "use the default"
+- `null` means "explicitly write null"
+
+`??` is wrong. Three options:
+
+**1. Explicit-undefined check (what we shipped):**
+
+```typescript
+const costUsd =
+  'cost_usd' in overrides ? overrides.cost_usd ?? null : '0.025';
+```
+
+Inner `??` collapses `null` → `null` (no-op), the outer `'X'
+in obj` distinguishes "key present" from "key absent." Verbose
+but explicit.
+
+**2. Prefer `T | undefined` over `T | null` in intermediate
+types.** Stop using null as "explicitly absent" — let
+`undefined` carry that meaning and reserve `null` for
+"write null to the DB." `??` works correctly then:
+
+```typescript
+// API: undefined = use default; explicit null is impossible.
+function buildRow(overrides: { cost_usd?: string }) {
+  return { cost_usd: overrides.cost_usd ?? '0.025' };
+}
+```
+
+If you need to write NULL to the DB, model it as a separate
+flag (`isUnpriced: boolean`) or a sentinel constant.
+
+**3. `||` is even worse.** Catches `0`, `''`, `0n`, `false`
+in addition to `null` / `undefined`. Never use `||` for
+"default value if missing" on a non-string non-required
+prop.
+
+## Why TypeScript doesn't catch this
+
+`overrides.cost_usd` is `string | null | undefined`. The `??`
+operator on `string | null | undefined` returns `string`. No
+type narrowing tracks which of the three branches you came
+from. The type system can't help you here — the bug is
+semantic, not structural.
+
+## Distillation
+
+1. **`T | null | undefined` is a type-level smell.** Three
+   states usually means one is unused; pick two.
+2. **`??` defaults BOTH null AND undefined.** If they mean
+   different things in your API, `??` will silently merge
+   them.
+3. **Prefer `T | undefined` for "may be absent."** Reserve
+   `T | null` for cases where you explicitly need to write
+   a null value (Postgres NULL columns, JSON nulls).
+4. **For external schemas (Zod, drizzle) where null is
+   structural, use `'key' in obj` as the absence check
+   instead of `??`.** Verbose, but pins the intent.
+5. **Code review heuristic**: any `??` operator on a
+   value whose type includes both `null` and `undefined`
+   is a maintenance hazard. Either narrow the type or
+   replace with an explicit branch.
+
+## Action items applied
+
+- Stage 9 C7's test helper switched to `'key' in obj`
+  pattern + dedicated `EventOverrides` interface so the
+  optional-vs-explicit-null split is visible in the type.
+- Repo-wide: future PRs that introduce `?:` + `| null`
+  together on the same field should be flagged in review.
