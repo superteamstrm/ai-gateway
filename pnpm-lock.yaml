@@ -90,13 +90,12 @@ importers:
       pino:
         specifier: ^10.3.1
         version: 10.3.1
-      zod:
-        specifier: ^3.23.8
-        version: 3.25.76
-    devDependencies:
       tsx:
         specifier: ^4.19.2
         version: 4.22.0
+      zod:
+        specifier: ^3.23.8
+        version: 3.25.76
 
   packages/shared:
     dependencies:
@@ -115,13 +114,12 @@ importers:
       pino:
         specifier: ^10.3.1
         version: 10.3.1
-      zod:
-        specifier: ^3.23.8
-        version: 3.25.76
-    devDependencies:
       tsx:
         specifier: ^4.19.2
         version: 4.22.0
+      zod:
+        specifier: ^3.23.8
+        version: 3.25.76
 
   scripts:
     dependencies:

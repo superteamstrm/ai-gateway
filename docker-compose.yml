@@ -55,6 +55,64 @@ services:
       timeout: 5s
       retries: 10
 
+  # ---------------------------------------------------------------
+  # Application services. Both come from the SAME image (single
+  # Dockerfile, two entry points). `command:` per service picks
+  # which entry point runs. See Dockerfile JSDoc for the rationale.
+  #
+  # Both share an env_file (.env) so the operator drives credentials
+  # / tunables from one place. They depend on infra services with
+  # `condition: service_healthy` so docker compose waits for
+  # Postgres / Redis / CH to actually be reachable before launching.
+  # ---------------------------------------------------------------
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ai-gateway:dev
+    container_name: ai-gateway-gateway
+    command:
+      ['pnpm', '--filter', '@ai-gateway/gateway', 'exec', 'tsx', 'src/index.ts']
+    env_file: .env
+    environment:
+      # Override the host-side connection strings — inside the
+      # docker network the services are reachable by their service
+      # names, not localhost. .env values stay correct for host-side
+      # tools (psql, redis-cli, vitest).
+      POSTGRES_URL: postgres://gateway:gateway@postgres:5432/gateway
+      REDIS_URL: redis://redis:6379/0
+      CLICKHOUSE_URL: http://gateway:gateway@clickhouse:8123/gateway
+    ports:
+      - '3000:3000'
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ai-gateway:dev
+    container_name: ai-gateway-worker
+    command:
+      ['pnpm', '--filter', '@ai-gateway/worker', 'exec', 'tsx', 'src/index.ts']
+    env_file: .env
+    environment:
+      POSTGRES_URL: postgres://gateway:gateway@postgres:5432/gateway
+      REDIS_URL: redis://redis:6379/0
+      CLICKHOUSE_URL: http://gateway:gateway@clickhouse:8123/gateway
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+
 volumes:
   postgres-data:
   redis-data:
