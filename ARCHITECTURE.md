@@ -16,8 +16,10 @@
 - Авторизация — whitelist проектов в Postgres.
 - Учёт использования: какой проект, какую модель, сколько раз, сколько потратил.
 - Загрузка изображений — через fal storage (без собственного хранилища).
-- Автоматическая синхронизация прайс-листа fal.ai (через их Pricing API).
-- Ежедневная сверка биллинга с fal.ai (через их Usage API).
+- **Pricing и billing reconciliation — operator-curated manual workflow** (MVP):
+  - Pricing updates через CSV import (`pnpm sync:pricing-from-csv`), operator скачивает invoice с fal dashboard.
+  - Daily reconciliation через operator CLI (`pnpm reconcile:enter-manual <date> <fal-billed-usd>`) сравнивает с ClickHouse-агрегатом.
+  - **Не** automated cron sync — Stage 9 C4 discovery показала, что fal не экспонирует структурированные Pricing/Usage API. Автоматизация возвращается когда fal экспонирует API (TODO #40). Detail в §8.1 / §8.4.
 - Архитектурная заготовка под добавление других провайдеров (Replicate и т.д.) без существенного рефакторинга.
 
 ### Не-цели (на старте)
@@ -704,12 +706,34 @@ appears" — see the C1 JSDoc.
 
 #### CSV format
 
+Required columns (in any order): `provider`, `model`, `unit`,
+`unit_price_usd`. Header row mandatory. UTF-8 encoding;
+BOM-prefix tolerated.
+
 ```csv
 provider,model,unit,unit_price_usd
 fal,fal-ai/flux/dev,image,0.025
 fal,fal-ai/flux/schnell,image,0.003
+fal,fal-ai/flux/pro,image,0.05
 fal,fal-ai/whisper,second,0.0001
+fal,fal-ai/flux/dev,megapixel,0.05
+fal,fal-ai/sd-3.5-large,image,0.065
 ```
+
+Notes on the sample above:
+- `fal-ai/flux/dev` appears twice with DIFFERENT `unit` values
+  (`image` + `megapixel`). Same model can be billed differently
+  per output type — both rows coexist as `(provider='fal',
+  model='fal-ai/flux/dev', unit=X, source='auto')` distinct
+  rows in the pricing table.
+- `unit_price_usd` is Decimal-parseable, ≤ 8 decimal places
+  (matches `numeric(12,8)` schema precision — see §8.3).
+  Token prices like `0.00000125` would be valid; raw float
+  literals are NOT — operators write strings.
+- Operator workflow + troubleshooting in
+  `docs/operator-runbook.md` (lands in Stage 9 C6). The CLI
+  prints per-row outcome to stdout + JSON summary at end —
+  exact format pinned in C6 runbook examples.
 
 Strict Zod validation:
 - `provider` ∈ `{'fal'}` (single-provider literal for MVP; the
@@ -854,6 +878,49 @@ Tunable: `USAGE_RECONCILE_WARN_PERCENT=1`, `USAGE_RECONCILE_ERROR_PERCENT=5`.
 `fal_billed = 0` and `gateway_recorded = 0`: drift = 0, level =
 silent (no charges either side; runbook recommends investigating
 whether the period had any activity at all).
+
+#### `details` JSONB shape for manual entries
+
+Every manual-reconcile row carries an audit-trail payload in
+`billing_reconciliation.details` so a future investigation
+("why was drift > 5% for May 18?") can identify who entered the
+value and via which tool. Fixed shape for the manual CLI path:
+
+```json
+{
+  "source": "manual_cli",
+  "entered_at": "2026-05-19T08:30:42.123Z",
+  "cli_version": "1.0.0",
+  "operator_note": "optional free text from --note flag"
+}
+```
+
+Field rationale:
+- `source: 'manual_cli'` — distinguishes from future automated
+  source (`source: 'fal_usage_api'` when TODO #40 triggers).
+  Bounded enum; new sources add explicit Zod entries to
+  `BillingReconciliationDetailsSchema`.
+- `entered_at` — wall-clock ISO-8601 UTC. Distinct from the
+  row's `created_at` (DB-side timestamp on first INSERT, may
+  differ if the CLI buffered before DB write) AND from
+  `period_date` (the UTC day being reconciled). Three
+  timestamps each answer a different question.
+- `cli_version` — semver from `packages/scripts/package.json`
+  at the time the CLI ran. Critical when investigating
+  "did this row use the old drift formula or the new one?"
+  after a CLI change. Bump the version in package.json
+  whenever the persisted shape changes.
+- `operator_note` — optional `--note "..."` flag on the CLI.
+  Free-form; operator writes context like "re-entered after
+  fal support ticket #1234". `.passthrough()` schema (see
+  C2 details JSONB JSDoc) means other ad-hoc fields are
+  preserved too.
+
+If `source` is missing on read (legacy rows or hand-edited
+JSONB), Zod's `.passthrough()` shape returns whatever's there;
+downstream readers should default-treat missing `source` as
+`'manual_cli'` for backward-compat. Pin this with a unit test
+in C7.
 
 #### What got cut: orphan detection (decision H from D1)
 
@@ -1538,23 +1605,23 @@ request_ids).
   Pricing/Usage API когда появится"). Until fal exposes a
   programmatic billing surface, the manual workflow is the
   only one that works.
-- **Открытые решения D1 survival audit**:
-  - A (side-channel PK для pricing) — ✅ shipped, still
-    correct for manual workflow.
-  - B (pgEnum для drift_level) — ✅ shipped.
-  - C (lastSyncAt success-only invariant) — ✅ shipped;
-    method is now audit-only.
-  - D (C5 edge cases for automated drift detection) — ❌ N/A.
-    Replaced with CSV-validation edge cases.
-  - E (orphan check Postgres only) — ❌ N/A. Cut entirely.
-  - F1 (startup catchup) — ❌ removed; F3 (manual script) —
-    ✅ shipped as the CLI in C5/C7.
-  - G (strict UTC calendar yesterday) — ✅ shipped, still
-    enforced by C7's date-string handling.
-  - H (orphan-via-reconcile closes #15 path) — ❌ N/A. #15
-    stays at Stage 8 partial-closure status.
-  - I (source='manual' immutability) — ✅ shipped + pinned
-    by `upsertAutoRow` test.
+- **D1 decisions A–I survival audit** (each item: explicit
+  status — `SURVIVED` / `REVISED` / `CUT` — plus what changed):
+
+  | # | Decision | Status | Notes |
+  |---|---|---|---|
+  | A | Side-channel PK для pricing — `(provider, model, unit, source)` | **SURVIVED** | Shipped in C3. Manual + auto rows coexist; PricingService.getPrice prefers manual. Test pin in pricing-repo.test.ts. |
+  | B | `drift_level` как pgEnum (не Drizzle text-enum) | **SURVIVED** | Shipped in C2 (billing_reconciliation table). Test pin: raw INSERT with 'unknown_level' rejected. |
+  | C | `lastSyncAt` success-only invariant | **REVISED** | Method ships in C3 and the success-only invariant still holds at the repo layer. **What changed**: was driving F1 startup catchup; now audit-only since F1 is cut. Operator reads it from the runbook to answer "когда последний раз импортировали CSV?" |
+  | D | C5 edge case tests for automated drift detection (zero-division, negative drift, new-model insert, removed-model warn) | **CUT** | No automated drift detection in CSV-import workflow — operator intent is explicit; whatever's in the CSV IS the intent. **Replaced by**: CSV-validation edge cases (malformed rows, duplicate keys within file, unknown columns, BOM-prefix). Tests land in C5. |
+  | E | Orphan check via Postgres requestsRepo (NOT ClickHouse) | **CUT** | No fal Usage API → no list of fal-billed request_ids to cross-reference. RequestsRepo.findByExternalIds method NOT added in Stage 9. Returns when TODO #40 triggers and reconcile-fal-usage ships. |
+  | F1 | Startup catchup (worker boot checks lastSyncAt; runs sync if stale) | **CUT** | No automated sync to catch up to. Worker boots straight into Stage 8 scheduled jobs (flush-stats + poll-stale). |
+  | F3 | Manual trigger CLI (operator-invoked sync) | **REVISED — promoted** | Was the backup path alongside the cron primary. **Now THE primary path** — `pnpm sync:pricing-from-csv` (C5) is the only way pricing data lands in the table. |
+  | G | Strict UTC calendar yesterday for reconcile window | **SURVIVED** | Operator passes `YYYY-MM-DD`; C7 job converts to `[00:00:00.000Z, 23:59:59.999Z]` UTC. Idempotent per-day via period_date UNIQUE + upsertByPeriod. |
+  | H | Orphan detection closes #15 (N≥30 days zero orphans) | **CUT** | Without fal Usage API the orphan-listing input doesn't exist. #15 stays at Stage 8 partial-closure (ancient-row timeout sweeper handles orphans-with-DB-row; orphans-without-DB-row stays open until TODO #40). |
+  | I | `source='manual'` immutability | **SURVIVED** | `pricingRepo.upsertAutoRow` hard-codes `source='auto'`; manual rows physically unreachable from sync. Test pin "manual row coexists and is NEVER touched by upsertAutoRow" already in pricing-repo.test.ts.
+
+  Tally: **5 SURVIVED, 2 REVISED, 4 CUT** (out of 11 numbered items — F1 and F3 counted separately).
 
 ### Этап 10: Stats API
 - [ ] `/v1/stats/me`.
