@@ -653,15 +653,69 @@ Auth-плагин регистрируется через Fastify `app.register(
 
 ### 8.1 Автосинхронизация прайс-листа
 
-Воркер `sync-fal-pricing` раз в сутки в 03:00 UTC:
+Воркер `sync-fal-pricing` раз в сутки по cron-расписанию `'0 6 * * *'` (06:00 UTC). Выбор времени:
 
-1. `GET https://api.fal.ai/v1/models/pricing` со пагинацией.
-2. Для каждой модели:
-   - Если в `pricing` нет записи с `source='auto'` для `(provider='fal', model)` — INSERT.
-   - Если цена изменилась — INSERT новой записи (история сохраняется).
-3. Записи с `source='manual'` не трогаем.
+- **EU business hours**: 06:00 UTC = 08:00 CEST / 07:00 BST — drift-алерты приходят оператору в начале рабочего дня, не посреди ночи.
+- **30-min buffer перед reconcile**: `reconcile-fal-usage` стартует в `'30 6 * * *'` (06:30 UTC). 30 минут — достаточно для completion sync-pricing на любом разумном размере прайс-листа (~100 моделей × ~200ms на API call ≤ 20s, плюс DB writes); даёт reconcile cross-job consistency (он читает свежие prices при необходимости).
+- **Idle window**: 03:00–06:00 UTC — глобально низкий traffic, шанс наложиться на запуск minimal.
 
-### 8.2 Расчёт стоимости
+#### Поток tick'а
+
+1. `FalAccountProvider.getPricing()` → fal Account API listing (точный URL + response shape — см. `docs/fal-api-notes.md`, observed на C4 real curl). Pagination — стандартная page-based.
+2. Diff vs текущие auto-rows (`pricingRepo.findBySource('auto')`).
+3. Для каждой модели в fal-ответе:
+   - **Нет соответствующей auto-row** → `INSERT (provider, model, unit, source='auto', price_usd, effective_from=NOW())`. Outcome: `inserted`. Drift-метрика НЕ эмитится (новая модель — не "drift", а "появление").
+   - **Auto-row есть, цена та же** → `UPDATE effective_from = NOW()` (touch для аудита что был sync). Outcome: `unchanged`.
+   - **Auto-row есть, цена изменилась** → классифицируем drift, см. ниже. UPSERT новой цены. Outcome: `updated`.
+   - **Auto-row есть, но fal не вернул эту модель в ответе** → warn-лог `event: 'pricing_row_orphan_in_db'`. НЕ удаляем автоматически (operator решает: модель depreceted или fal API временно сломан). Outcome: `removed`.
+4. Записи с `source='manual'` **никогда не трогаем** (см. §8.2 side-channel PK).
+
+#### Drift detection — 4 уровня
+
+Diff в процентах: `|new - old| / old × 100`. **Abs value** — отрицательный drift (-40%) попадает в тот же bucket что +40%. Если `old == 0` (edge case: новый unit type появился на существующей строке) — обрабатываем как `inserted`, drift НЕ считается.
+
+| % range | Уровень | Действие | Лог event |
+|---|---|---|---|
+| `< 5%` | silent | auto-apply, никаких алертов | (debug only) |
+| `5–20%` | moderate | auto-apply + warn-лог | `pricing_drift_moderate` |
+| `20–50%` | significant | auto-apply + error-лог (Stage 11 → Sentry alert) | `pricing_drift_significant` |
+| `> 50%` | critical | auto-apply + error-лог с `tag: 'pricing_drift_critical'` | `pricing_drift_critical` |
+
+Tunable через env: `PRICING_DRIFT_WARN_PERCENT=5`, `PRICING_DRIFT_ERROR_PERCENT=20`, `PRICING_DRIFT_CRITICAL_PERCENT=50`. Defaults в `WORKER_DEFAULTS`.
+
+**Все drift'ы — auto-apply.** Никаких "блокирующих" уровней, при которых sync отказывается обновить prices. Reasoning: блокировать sync на критическом drift'е значит дальше использовать СТАРУЮ цену, которая может быть вообще не валидна. Лучше применить новую цену и громко алертить, чем продолжать биллить по неправильной.
+
+#### Side-channel PK (decision A)
+
+`pricing.PRIMARY KEY = (provider, model, unit, source)`. Manual и auto rows для одной и той же `(provider, model, unit)` тройки коэксистируют. Чтения через `PricingService.getPrice`:
+
+```sql
+SELECT price_usd, source FROM pricing
+WHERE provider = $1 AND model = $2 AND unit = $3
+ORDER BY (source = 'manual') DESC, effective_from DESC
+LIMIT 1;
+```
+
+Manual rows предпочитаются всегда. Sync'у это видно: он не трогает manual, и оператор видит исторический trail (когда был последний auto-update + текущий manual override) одним SELECT'ом без JOIN'а.
+
+#### `lastSyncAt` invariant (decision C)
+
+`pricingRepo.lastSyncAt()` возвращает максимальный `effective_from` среди `source='auto'` rows. Обновляется ТОЛЬКО при `JobResult.status ∈ {success, partial}`. На `fail` — не трогаем, чтобы F1 startup catchup (см. §8.2) re-fired при следующем worker boot. JSDoc invariant + тест pin.
+
+### 8.2 Startup catchup + manual trigger (decisions F1, F3)
+
+**F1 — startup catchup**: при boot worker'а в `index.ts`, ПОСЛЕ `pingInfrastructure` и ДО `scheduler.schedule`, проверяем `pricingRepo.lastSyncAt()`:
+
+- `null` (никогда не sync'или) ИЛИ `now - lastSyncAt > 24h` → запускаем `SyncFalPricingJob.run()` синхронно один раз. Только потом схедулим cron-ticks.
+- Иначе — пропускаем, normal cron flow.
+
+Reasoning: после deploy / crash worker мог простаивать > 24h. Не ждать до 06:00 UTC следующего дня — поднимать pricing табличку с актуальными значениями сразу. Cron tick'и продолжают идти по расписанию, catchup просто "лишний" одноразовый запуск при boot.
+
+**F3 — manual trigger**: `packages/scripts/sync-pricing-now.ts` (CLI), запускается через `pnpm sync:pricing-now`. Использует ту же job-функцию, что и cron-tick. Use cases: оператор увидел drift алерт и хочет применить fix немедленно; debugging local; пилот-проект просит свежий прайс после fal'овского анонса.
+
+Manual rows добавляются ОПЕРАТОРОМ напрямую через SQL (см. `docs/operator-runbook.md` для INSERT-примера). Admin UI — Stage 10+.
+
+### 8.3 Расчёт стоимости
 
 `PricingService.getPrice(provider, model)` ищет активную запись в `pricing` (последняя по `effective_from <= now()`) с positive cache (`pricing:*` TTL 5 мин) и negative cache (`pricing:unpriced:*` TTL 1 мин). На transition unpriced → priced (модель появилась в `pricing` после ранее закэшированного `null`) negative ключ удаляется в момент SET'а positive.
 
@@ -683,17 +737,44 @@ type CostCalculation =
 
 Отсутствие соответствующей метрики в `usage` → `errorReason: 'missing_metric:<unit>'`, `costUsd: null`, событие пишется с `is_unpriced=1`. Отсутствие price → `errorReason: 'no_price'`, метрика `pricing_unpriced_total{provider}` инкрементится в `getPrice` (не в `calculateCost`).
 
-### 8.3 Сверка с fal Usage API
+### 8.4 Сверка с fal Usage API + orphan detection
 
-Воркер `reconcile-fal-usage` раз в сутки в 04:00 UTC:
+Воркер `reconcile-fal-usage` раз в сутки по cron-расписанию `'30 6 * * *'` (06:30 UTC). 30-min offset от sync-pricing — см. §8.1 cron rationale.
 
-1. `GET https://api.fal.ai/v1/models/usage?start_date=<вчера>&end_date=<вчера>`.
-2. Агрегирует fal-данные по модели → `sum(cost)`.
-3. Из ClickHouse — наша сумма за тот же день.
-4. Пишет дельту в `billing_reconciliation`.
-5. `|delta_percent| > 5%` → алерт.
+#### Reconciliation window (decision G)
 
-### 8.4 Для клиентов
+**Строго UTC-вчерашний календарный день**: `[YYYY-MM-DDT00:00:00.000Z, YYYY-MM-DDT23:59:59.999Z]`, где `YYYY-MM-DD` = `today_utc() - 1 day`.
+
+Не "last 24 hours" (sliding) — иначе на каждый запуск окно смещается, два tick'а одного дня могут пересекаться, расчёт drift'а становится непредсказуемым. Календарное вчера: один tick = одна строка в `billing_reconciliation` per day, идемпотентно при ручном re-run'е (тот же `period_date` → conflict-or-update).
+
+#### Поток tick'а
+
+1. `FalAccountProvider.getUsage({ startDate, endDate })` → fal Account API listing для вчерашнего окна. Pagination — стандартная.
+2. Aggregate fal-side: `sum(cost)` по всем строкам, отдельно — set всех `request_id` (для orphan check).
+3. Aggregate gateway-side: `SELECT sum(cost_usd) FROM request_events WHERE ts >= startDate AND ts < endDate` (ClickHouse). Decimal arithmetic.
+4. **Orphan detection (decision E, closes #15 path)**: `requestsRepo.findByExternalIds(falRequestIds)` против Postgres `requests.external_id`. Set-difference `falBilledIds \ presentExternalIds` — orphans. Postgres = source of truth; ClickHouse trail derivative — orphan check ходит ТОЛЬКО в Postgres.
+5. Drift computation:
+   - `drift_percent = (falTotal - gatewayTotal) / falTotal × 100` (Decimal). Если `falTotal == 0` и `gatewayTotal == 0` → drift = 0 (silent). Если `falTotal == 0` и `gatewayTotal > 0` → особый случай: drift undefined, `drift_level = 'significant'`, лог `event: 'reconcile_unexpected_gateway_charges'`.
+6. Persist `billing_reconciliation` row: `(period_date, fal_billed_usd, gateway_recorded_usd, drift_percent, drift_level, orphan_count, details JSONB)`. `details.orphans = [...request_ids...]`.
+7. Emit metrics + structured log alerts per drift level.
+
+#### Drift detection — 3 уровня
+
+| % range | Уровень | Действие | Лог event |
+|---|---|---|---|
+| `< 1%` | silent | persist row, no alert | (debug only) |
+| `1–5%` | moderate | persist + warn-лог | `reconcile_drift_moderate` |
+| `> 5%` | significant | persist + error-лог (Stage 11 → Sentry alert) | `reconcile_drift_significant` |
+
+Tunable: `USAGE_RECONCILE_WARN_PERCENT=1`, `USAGE_RECONCILE_ERROR_PERCENT=5`. Defaults в `WORKER_DEFAULTS`.
+
+Note: только 3 уровня (vs 4 в pricing). Pricing drift ловит CHANGE в чьём-то прайсе (binary event — изменилась или нет), reconcile drift ловит CUMULATIVE divergence за день (continuous metric — небольшая дрожь от rounding нормальна). Дополнительный "critical" уровень в reconcile добавит шума без operator-actionable signal'ов.
+
+#### Orphan closure path для #15
+
+Каждый tick инкрементирует `worker_orphan_fal_requests_total{provider}` на orphan_count. После N≥30 consecutive дней с нулевым orphan'ом — закрываем TODO #15 entirely (см. TODO.md). Operator monitors через Stage 11 dashboard.
+
+### 8.5 Для клиентов
 
 В `/v1/stats/me` — наша подсчитанная стоимость. На UI: "оценочная, точная по итогам месяца от fal.ai".
 
@@ -990,6 +1071,10 @@ RETURNING id;
 | `worker_jobs_processed_total` | `job_name`, `status` ('success'\|'partial'\|'skipped'\|'fail') | Stage 8 |
 | `worker_jobs_duration_seconds` | `job_name` (histogram) | Stage 8 |
 | `worker_poll_stale_outcomes_total` | `outcome` ('polled'\|'terminated'\|'timeout'\|'error') | Stage 8 |
+| `worker_pricing_sync_outcomes_total` | `outcome` ('inserted'\|'updated'\|'unchanged'\|'manual_skipped'\|'removed'\|'error') | Stage 9 |
+| `worker_pricing_drift_total` | `level` ('moderate'\|'significant'\|'critical') | Stage 9 |
+| `worker_reconcile_drift_total` | `level` ('moderate'\|'significant') | Stage 9 |
+| `worker_orphan_fal_requests_total` | `provider` | Stage 9 (closes #15 path) |
 
 ### 11.3 Sentry
 
@@ -1204,7 +1289,7 @@ GitHub Actions:
 
 ### Этап 8: Worker — базовые job'ы
 
-**Scheduler choice** — `setInterval` для MVP (zero deps, interval-based jobs only). Stage 9 добавит `node-cron` для daily jobs (`sync-fal-pricing` 03:00 UTC, `reconcile-fal-usage`). Гибридная стратегия: каждый job знает свою cadence (interval vs cron), Scheduler diff'аится в runtime.
+**Scheduler choice** — `setInterval` для MVP (zero deps, interval-based jobs only). Stage 9 добавляет `node-cron` для daily jobs (`sync-fal-pricing` `'0 6 * * *'`, `reconcile-fal-usage` `'30 6 * * *'` — см. §8.1 cron rationale). Гибридная стратегия: каждый job знает свою cadence (interval vs cron), один Scheduler с двумя методами (`schedule` + `scheduleCron`), общий in-flight mutex / stop() / metric labels.
 
 **Single-process invariant** — Worker × 1 per ARCHITECTURE.md §13.2. Per-job in-flight mutex живёт в-памяти Scheduler'а. Multi-process scaling требует distributed lock — TODO #27 trigger 2+ replicas.
 
@@ -1236,9 +1321,23 @@ Dashboards (Stage 11) рисуют ratio of statuses per job_name.
   8. Single-process Scheduler — multi-process deferred to TODO #27.
 
 ### Этап 9: Worker — fal.ai интеграция
-- [ ] sync-fal-pricing.
-- [ ] reconcile-fal-usage.
-- [ ] Алерты при дельте.
+
+Cron-driven jobs (`sync-fal-pricing`, `reconcile-fal-usage`) на новом Scheduler.scheduleCron primitive. См. §8.1, §8.4 для drift levels, side-channel PK, orphan detection, UTC window. **#15 closure path лежит в reconcile orphan-check** (N≥30 дней нулевых orphan'ов → закрываем).
+
+- [ ] D1: docs (this commit) — §8.1 expansion (4-level drift + side-channel PK + cron rationale), §8.2 (startup catchup F1 + manual trigger F3), §8.4 (3-level drift + UTC-yesterday + orphan-via-Postgres + #15 closure path), §11.2 (новые worker metrics), §14 checklist.
+- [ ] C1: `Scheduler.scheduleCron({ job, expression })` — node-cron integration. Same mutex/JobResult/metric labels as `schedule`. `stop()` covers both kinds. cron-parser-based fail-fast validation на ScheduledArgs. **6 tests**: tick fires at expected wall-clock, mutex covers cron, stop awaits in-flight cron tick, validation rejects malformed expression, no overlap при overlap-mutex, idempotent stop.
+- [ ] C2: `billing_reconciliation` table + migration + `BillingReconciliationRepo`. Schema: PK uuid, period_date date UNIQUE, fal_billed_usd numeric, gateway_recorded_usd numeric, drift_percent numeric, drift_level **pgEnum** ('silent'\|'moderate'\|'significant'\|'critical'), orphan_count int, details jsonb. Decision B: pgEnum для нового типа — integrity cheap. Repo: `insert(row)`, `findByPeriodDate(date)`, `latestN(n)`. **8 tests integration**. **PAUSE — schema irreversible.**
+- [ ] C3: Pricing side-channel PK migration (decision A) + repo extensions. ALTER PK to `(provider, model, unit, source)`. New repo methods: `upsertAutoRow(...)` (WHERE source='auto'), `findBySource(source)`, `lastSyncAt()` с invariant "only updates on success/partial" (decision C). **6 tests**: upsert path, source='manual' immutability pin, lastSyncAt invariant pin (no update on fail).
+- [ ] C4: real curl `GET <fal endpoint>` для pricing + usage → document observed shapes в `docs/fal-api-notes.md` (lessons learned из Stage 6: docs ≠ reality). Zod schemas с **.passthrough()** для unknown fields. `FalAccountProvider` (final имя по URL prefix discovered на curl) — отдельный класс, не extension `FalQueueProvider`. Two methods: `getPricing(opts)`, `getUsage({ startDate, endDate })`. Retry semantics — те же что у queue provider'а (idempotent GETs, full-jitter exp backoff). **8 tests**: response Zod shape, pagination handling, error mapping (auth/5xx/network).
+- [ ] C5: `SyncFalPricingJob`. Fetch via `FalAccountProvider.getPricing` → diff vs `pricingRepo.findBySource('auto')` → 4-level drift classify → per-row UPSERT (manual rows skipped) → pino alert per drift level. JobResult details: `{ inserted, updated, unchanged, manual_skipped, removed, errors, driftCounts }`. **Edge case tests (decision D)**: zero-division (old_price=0 → `inserted` branch), negative drift via abs(), new-model insert (outcome='inserted', drift НЕ эмитится), removed-model warn `event: 'pricing_row_orphan_in_db'` (НЕ auto-delete). **12 unit tests total**. **PAUSE — operator-facing alerts review.**
+- [ ] C6: F1 startup catchup wired в `worker/src/index.ts` (check `lastSyncAt()` >24h or null → run sync синхронно перед scheduling). F3 manual script `packages/scripts/sync-pricing-now.ts` + root `pnpm sync:pricing-now`. `docs/operator-runbook.md` — operator-facing документация с конкретным INSERT-примером для manual pricing override. **4 tests**: startup-catchup fires/skips, manual script handles missing config.
+- [ ] C7: `ReconcileFalUsageJob`. UTC-вчерашнее окно (decision G — strict calendar yesterday). Aggregate fal-side + gateway-side, compute drift, 3-level classify. **Orphan check via `requestsRepo.findByExternalIds` — НЕ ClickHouse** (decision E — Postgres source of truth, ClickHouse derivative). Add `findByExternalIds(ids: string[]): Promise<Map<string, RequestRow>>` to RequestsRepo. Persist row, emit `worker_orphan_fal_requests_total{provider}`. **14 unit tests**: drift levels (silent/moderate/significant), zero-billing special case, orphan detection (in fal, not in DB), zero-orphan case, ClickHouse query failure → fail, fal API error → fail, period_date idempotency (re-run = same row update). **PAUSE — orphan logic + ClickHouse separation review.**
+- [ ] C8: `worker/src/config.ts` + `di.ts` — new env: `WORKER_PRICING_SYNC_CRON='0 6 * * *'`, `WORKER_USAGE_RECONCILE_CRON='30 6 * * *'`, `PRICING_DRIFT_WARN_PERCENT=5`, `PRICING_DRIFT_ERROR_PERCENT=20`, `PRICING_DRIFT_CRITICAL_PERCENT=50`, `USAGE_RECONCILE_WARN_PERCENT=1`, `USAGE_RECONCILE_ERROR_PERCENT=5`. Defaults — в `WORKER_DEFAULTS`. Wire new jobs via `scheduleCron`. **8 tests**: env coercion, default matches WORKER_DEFAULTS, malformed cron rejected.
+- [ ] C9: live e2e — `sync-fal-pricing.live.test.ts` + `reconcile-fal-usage.live.test.ts`, gated `FAL_LIVE_TEST=1`. Real curl → real diff/reconcile against seeded baseline. **4 live tests** (2 per file).
+- [ ] C10: closure docs — Stage 9 §14 checklist done, .env.example sync, closure report.
+
+- **Не в Stage 9**: webhook delivery для алертов (Stage 13+ по pilot feedback), admin UI для manual rows (Stage 10+), distributed-lock multi-process (TODO #27), полное orphan TODO #15 closure (требует N≥30 дней production observation).
+- **Закрытые до старта C1 решения**: A (side-channel PK для pricing), B (pgEnum для drift_level), C (lastSyncAt success-only invariant), D (C5 edge cases), E (orphan check Postgres only), F1+F3 (startup catchup + manual script), G (strict UTC calendar yesterday), H (orphan-via-reconcile closes #15 path), I (source='manual' immutability).
 
 ### Этап 10: Stats API
 - [ ] `/v1/stats/me`.
