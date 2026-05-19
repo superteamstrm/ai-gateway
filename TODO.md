@@ -225,13 +225,17 @@ should bring it back into scope.
   fal accepted the job but our INSERT failed before recording
   `external_id`. No row exists for `poll-stale-jobs` to scan.
   This requires fal's Usage API to discover.
-- **Stage 9 partial close path**: `reconcile-fal-usage` cross-references
-  fal's daily-usage listing against `requests.external_id`. fal-billed
-  external_ids with no matching row → orphan. Emit
-  `worker_orphan_fal_requests_total{provider}` + record in
-  `billing_reconciliation.details`. After N consecutive days of
-  observed zero orphans in production (N≥30, configurable), close
-  this TODO entirely.
+- **Stage 9 path REVOKED (C4 discovery)**: the D1 plan was to close
+  the orphans-without-DB-rows shape via `reconcile-fal-usage`
+  cross-referencing fal's daily-usage listing against
+  `requests.external_id`. Stage 9 C4 real-curl discovery proved
+  fal does NOT publicly expose a Usage API at any URL — there's
+  no listing to cross-reference. The Stage 9 closure path is
+  unreachable until fal exposes a programmatic billing surface
+  (tracked in TODO #40 "fal Pricing/Usage API когда появится").
+  Until then, #15 stays at Stage 8 partial-closure status: the
+  orphan-WITH-DB-row shape is handled by PollStaleJobsJob's
+  ancient-row branch; the orphan-WITHOUT-DB-row shape stays open.
 - **Текущий impact**: нулевой пока INSERT не падает. Postgres-сосед
   локально, p99 INSERT <5ms, вероятность edge-case низкая, но
   ненулевая в долгосрочной перспективе.
@@ -831,3 +835,79 @@ should bring it back into scope.
   silently — auto rules from sync would start overriding
   operator manual fixes for any source value that sorts
   alphabetically above `'manual'`.
+
+## #40 fal Pricing/Usage API когда появится — revisit Stage 9 auto-sync design
+
+- **Now**: Stage 9 C4 real-curl discovery (2026-05-19) confirmed
+  fal does NOT publicly expose a structured pricing API or a
+  usage-aggregation API at any host or auth scheme. Stage 9
+  pivoted to operator-curated manual workflow (CSV import +
+  CLI for billing reconciliation). The D1 design that
+  envisioned automated `SyncFalPricingJob` + `ReconcileFalUsageJob`
+  is parked.
+
+  Detailed discovery record + endpoints probed:
+  `docs/fal-api-notes.md` ("Pricing / Usage API" section, Stage
+  9 C4 subsection).
+  Distillation: `docs/integration-lessons.md` Lesson 5.
+
+- **Trigger** (concrete — any one):
+  - fal publishes a programmatic billing / pricing API on
+    `api.fal.ai` or any other host. Watch:
+      * docs.fal.ai changelog
+      * fal.ai/blog
+      * developer newsletter (if you're subscribed)
+      * GET https://api.fal.ai/openapi.json — currently 404,
+        first non-404 response means a real spec is now public
+  - fal expands the existing `/v1/models` response to include
+    structured pricing fields (currently NONE — only `display_name`,
+    `category`, `status`, etc.). Detect via periodic re-curl:
+    `curl -H "Authorization: Key $FAL_API_KEY" https://api.fal.ai/v1/models | grep -oE '"[a-z_]*[Pp]ric[a-z_]*"' | sort -u`.
+  - A pilot operator gets direct dev-relations contact at fal
+    who points us at an internal endpoint not in public docs.
+  - fal pivots `fal.ai/api/models[].pricingInfoOverride` from
+    free-text markdown to a structured `pricing: { unit:
+    'image', price_usd: '0.08' }` shape.
+
+- **Plan when triggered**:
+  1. Re-run the discovery probe from Lesson 5 — record the
+     actual response shape in `docs/fal-api-notes.md`.
+  2. Update ARCHITECTURE.md §8.1 / §8.4 from manual-workflow
+     back to automated-cron narrative (the original D1
+     content is preserved in git history at commits 81cadac,
+     dab4537 — easy to diff).
+  3. Implement `FalAccountProvider` (or `FalBillingProvider`
+     depending on URL prefix) — separate from `FalQueueProvider`
+     per the original D1 decision. Zod schemas with `.passthrough()`.
+  4. Implement `SyncFalPricingJob` consuming the new
+     provider — diff vs `pricingRepo.findBySource('auto')`,
+     4-level drift classify, UPSERT manual rows skipped.
+     The existing `Scheduler.scheduleCron` primitive (Stage 9
+     C1) consumes the new job via the cron entry shape that
+     already ships.
+  5. Implement `ReconcileFalUsageJob` consuming the usage
+     endpoint — 3-level drift, orphan detection via
+     `requestsRepo.findByExternalIds` (Postgres source of
+     truth — this method doesn't exist yet; add it). Closes
+     the #15 path (N≥30 days of zero orphans → close #15
+     entirely).
+  6. Replace the manual CLI commands from Stage 9 C5/C7 with
+     the automated jobs in worker/di.ts. Keep the CLIs around
+     as `pnpm sync:pricing-from-csv` / `pnpm
+     reconcile:enter-manual` for emergencies — operator path
+     stays usable.
+
+- **What still works from current Stage 9** (when this TODO
+  triggers, these survive — no migration needed):
+  - `Scheduler.scheduleCron` primitive (C1).
+  - `billing_reconciliation` table + repo (C2).
+  - `pricing` side-channel PK + `upsertAutoRow` /
+    `findBySource` / `lastSyncAt` (C3).
+  - Manual operator CLIs (C5 / C7) — kept as escape hatch.
+  - `docs/operator-runbook.md` (C6) — updated to "automated
+    sync is primary, manual is backup."
+
+- **Текущий impact**: medium — operator burden monthly
+  (download invoice, convert CSV, run CLI). Bearable at MVP
+  scale (1 pilot project, ~100 models in fal's catalog). Pain
+  grows linearly with project count + model churn rate.

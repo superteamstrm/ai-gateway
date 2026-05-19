@@ -173,12 +173,41 @@ export class Scheduler {
   /**
    * Registers a job to fire on a cron schedule.
    *
-   * Validation order matters: stopped → expression → unique name.
-   * The cron expression is validated BEFORE the duplicate-name
-   * check because a malformed expression is a programmer error
-   * (worth surfacing first); a duplicate name is a wiring issue
-   * (worth surfacing too but downstream of the malformed-input
-   * gate).
+   * ## CURRENTLY UNUSED — RESERVED FOR FUTURE DAILY JOBS
+   *
+   * Stage 9 originally planned `SyncFalPricingJob` and
+   * `ReconcileFalUsageJob` as cron-scheduled consumers of this
+   * method. Stage 9 C4 discovery proved fal does NOT publicly
+   * expose the pricing/usage APIs those jobs needed, so Stage 9
+   * pivoted to operator-curated manual workflow (CSV import +
+   * CLI). The cron primitive stays in core but has zero
+   * consumers as of Stage 9 closure.
+   *
+   * The method is preserved (not reverted) because:
+   *
+   *   - When fal exposes the APIs (TODO #40 trigger), the
+   *     automated jobs ship as new Stage 9 commits without
+   *     needing to re-add scheduler infrastructure.
+   *   - Other Stage 10+ features may want cron cadence
+   *     (e.g. weekly stats rollup, monthly invoice generation).
+   *   - The 25-test coverage in scheduler.test.ts pins the
+   *     contract; removing the method and re-adding later is
+   *     strictly more work than keeping it.
+   *
+   * Until a consumer lands, the method is testable but
+   * unscheduled-in-production. Acceptable carrying cost:
+   * ~5KB minified, two transitive deps (`node-cron` +
+   * `cron-parser` + `luxon` via cron-parser). Tracked in
+   * TODO #34 as a potential cleanup once the API decision is
+   * settled.
+   *
+   * ## Validation order
+   *
+   * Stopped → expression → unique name. The cron expression is
+   * validated BEFORE the duplicate-name check because a
+   * malformed expression is a programmer error (worth surfacing
+   * first); a duplicate name is a wiring issue (worth surfacing
+   * too but downstream of the malformed-input gate).
    *
    * The actual cron task is created and started immediately
    * (node-cron `scheduled: true` default). Same as `schedule()`,

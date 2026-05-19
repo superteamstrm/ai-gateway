@@ -244,3 +244,198 @@ The cost is 30 seconds. The savings are:
    the first migration. Subsequent migrations stack on prior
    migrations + any hand-rolled SQL operators have applied;
    only `\d` tells you the current truth.
+
+---
+
+# Lesson 5 — Stage 9 fal Pricing/Usage API doesn't exist (2026-05-19)
+
+## What happened
+
+ARCHITECTURE.md D1 (Stage 9) designed `SyncFalPricingJob` and
+`ReconcileFalUsageJob` against the assumption that fal exposes
+two structured REST endpoints:
+
+  - `GET https://api.fal.ai/v1/models/pricing`
+  - `GET https://api.fal.ai/v1/models/usage?start_date=...&end_date=...`
+
+The D1 docs explicitly noted these were "intent, not ground truth"
+and that C4 (real-curl discovery) had to verify. C4 did the
+verification. **Result: neither endpoint exists. fal does not
+publicly expose a structured pricing or usage API at any URL or
+auth scheme we tested.**
+
+## The discovery probe — exact commands + outputs
+
+Hosts probed:
+
+  api.fal.ai            (candidate REST host — production)
+  rest.alpha.fal.ai     (used for storage, Stage 6)
+  api.alpha.fal.ai      (resolves; turned out to be gRPC)
+  queue.fal.run         (queue API; no billing surface)
+  fal.ai/api            (public-website API)
+
+Auth schemes: `Key <FAL_API_KEY>` (queue-API convention) and
+`Bearer <FAL_API_KEY>` (Stripe convention).
+
+Path × host probe loop:
+
+```bash
+FAL_KEY=$(grep "^FAL_API_KEY=" .env | cut -d= -f2)
+for path in /v1/billing /v1/pricing /v1/account /v1/account/pricing \
+           /v1/account/usage /v1/usage /pricing /billing \
+           /v1/billing/customer /v1/billing/subscription \
+           /v1/billing/usage_records /v1/billing/invoices \
+           /v1/billing/usage /v1/me /v2/billing /v1/api_keys; do
+  for host in api.fal.ai rest.alpha.fal.ai api.alpha.fal.ai; do
+    code=$(/usr/bin/curl -s -o /dev/null -w "%{http_code}" \
+      -H "Authorization: Key $FAL_KEY" \
+      "https://$host$path" --max-time 5)
+    [ "$code" != "000" ] && echo "$code  https://$host$path"
+  done
+done
+```
+
+Result:
+
+  api.fal.ai             → 404 on all probed paths
+  rest.alpha.fal.ai      → 404 on all probed paths
+  api.alpha.fal.ai       → 200 on all probed paths (red herring,
+                            see below)
+  queue.fal.run          → mostly 405 / 404 (queue API, expected)
+
+## The api.alpha.fal.ai gotcha
+
+`api.alpha.fal.ai` returned 200 for EVERY path. Initial reaction:
+"every endpoint exists." Wrong. Verbose curl revealed:
+
+```
+< HTTP/2 200
+< content-type: application/grpc
+< content-length: 0
+< grpc-status: 2
+< grpc-message: Bad method header
+```
+
+It's a gRPC backend. The 200 is gRPC's framing-OK status; the
+`grpc-status: 2` means UNKNOWN. Every plain-HTTP REST request
+hits the gRPC error path with the same shape. Lesson: when EVERY
+path returns 200 with empty body, don't celebrate — check the
+content-type header.
+
+## What DOES exist (and why it doesn't help)
+
+Two real REST endpoints surfaced during probing:
+
+**1. `GET https://api.fal.ai/v1/models`** (200)
+
+Returns model metadata. Excerpt:
+
+```json
+{"models":[
+  {"endpoint_id":"fal-ai/nano-banana-2/edit",
+   "metadata":{
+     "display_name":"Nano Banana 2",
+     "category":"image-to-image",
+     "description":"...",
+     "status":"active",
+     "tags":[],
+     "thumbnail_url":"...",
+     "model_url":"...",
+     "license_type":"commercial",
+     "date":"2026-02-26T16:20:09.685Z",
+     "group":{"key":"nano-banana-2","label":"Image Editing"},
+     "kind":"inference",
+     "pinned":false
+   }
+  },
+  ...
+]}
+```
+
+**No price field at any level.** Greppung the full response for
+`price`-like keys returned zero matches.
+
+**2. `GET https://fal.ai/api/models`** (200)
+
+The public-website API. Returns:
+
+```json
+{"items":[
+  {"id":"fal-ai/nano-banana-2/edit",
+   "title":"Nano Banana 2",
+   "pricingInfoOverride":"Your request will cost **$0.08** per image. For **$1.00**, you can run this model **12** times. 2K and 4K outputs will be charged at **1.5** times and **2** times the standard rate, respectively. 0.5K (512px) resolution outputs will be charged at **0.75** times the standard rate. ...",
+   "hidePricing":false,
+   ...
+  },
+  ...
+]}
+```
+
+Pricing is exposed as **free-text markdown** in `pricingInfoOverride`.
+Per-model strings vary wildly in format ("$0.08 per image", "$1.00
+per request", "1.5x for 2K"). Parsing this would require:
+
+  - Regex-fragile string extraction per model.
+  - Manual handling of every operator's variant ("1.5x" multiplier
+    semantics, surcharges for resolution, web-search add-ons,
+    "high thinking" add-ons).
+  - Silent breakage when fal changes the markdown layout.
+
+This violates CLAUDE.md §10 ("никаких тихих фолбэков" — drift
+would be silent and operator-invisible). We don't ship this.
+
+## The scope pivot
+
+Stage 9 ships **operator-curated manual workflow** instead:
+
+  - Operator downloads invoice / pricing schedule from the fal
+    dashboard (manual, no API).
+  - Operator converts to CSV.
+  - `pnpm sync:pricing-from-csv <path>` imports rows.
+  - `pnpm reconcile:enter-manual <period> <fal-billed-usd>` for
+    billing reconciliation against ClickHouse-aggregated
+    gateway-side cost.
+
+See ARCHITECTURE.md §8.1, §8.4 (post-pivot rewrites) for the
+shipped design.
+
+The cron primitive (`Scheduler.scheduleCron`, Stage 9 C1) stays
+in core but has no consumer — JSDoc marks it "reserved for
+future daily jobs once an automation source appears."
+
+TODO #40 tracks "fal Pricing/Usage API когда появится" — when
+fal ships, revisit Stage 9 with the original D1 auto-sync design.
+The schema and repos from C2/C3 are still correct; only the
+job implementations need rewriting.
+
+## Distillation
+
+1. **"Intent, not ground truth" in docs is a yellow flag, not
+   a green light.** D1's §8.1 said `/v1/models/pricing` was
+   the intent and required C4 verification. C4 verified it
+   doesn't exist. The yellow flag → red flag transition cost
+   us C1/C2/C3 worth of work that DID survive the pivot, but
+   could have been cheaper if we'd discovered the missing API
+   FIRST (before designing the jobs that consumed it).
+2. **gRPC catch-all returns 200 for everything — never
+   trust 200 without checking `content-type`.** Specifically:
+   `application/grpc` with `content-length: 0` and `grpc-status:
+   2` means "your request was garbage and gRPC didn't even
+   try" — NOT "the endpoint exists."
+3. **Free-text markdown pricing fields are not an API.** Parsing
+   `pricingInfoOverride: "Your request will cost **$0.08** per
+   image..."` is a regex-fragile drift-prone trap. If a vendor
+   only exposes pricing as human-readable copy, the right answer
+   is "wait for the API" or "manual workflow" — not "build a
+   scraper."
+4. **Pivot to manual workflow when automation has no source.**
+   For low-volume operator-curated data (pricing schedules
+   change quarterly, billing is monthly), a CSV import + CLI
+   trigger is the right shape. Don't manufacture an automation
+   loop with no upstream signal.
+5. **C4 should be the FIRST commit in a stage that depends on
+   an external API**, not the fourth. Lessons 1-4 already
+   established this pattern (Stage 6 multipart-vs-raw-bytes,
+   Stage 2 JWKS endpoint). Stage 9 violated it — D1 designed
+   the consumer before C4 verified the producer. Next time:
+   real-curl discovery commit BEFORE D1 schema design.
