@@ -4,6 +4,11 @@ export { FlushStatsJob } from './flush-stats-job.js';
 export type { FlushStatsJobOptions } from './flush-stats-job.js';
 export { PollStaleJobsJob } from './poll-stale-jobs-job.js';
 export type { PollStaleJobsJobOptions } from './poll-stale-jobs-job.js';
+export { ReconcileFromManualEntryJob } from './reconcile-from-manual-entry-job.js';
+export type {
+  ReconcileFromManualEntryInput,
+  ReconcileFromManualEntryJobOptions,
+} from './reconcile-from-manual-entry-job.js';
 export { Scheduler } from './scheduler.js';
 export type { ScheduleArgs, ScheduleCronArgs, SchedulerOptions } from './scheduler.js';
 export { SyncFalPricingFromCsvJob } from './sync-fal-pricing-from-csv-job.js';

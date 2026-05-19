@@ -7,6 +7,7 @@ export {
 export type {
   BillingReconciliation,
   BillingReconciliationDetails,
+  BillingReconciliationHistoryEntry,
   BillingReconciliationRepo,
   BillingReconciliationRepoDbClient,
   DriftLevel,

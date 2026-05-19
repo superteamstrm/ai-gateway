@@ -39,22 +39,70 @@ export type DriftLevel = 'silent' | 'moderate' | 'significant' | 'critical';
  * consumers get inference. Unknown fields pass through verbatim
  * via the `.passthrough()` shape.
  */
+/**
+ * Per-row entry in `details.history[]` recorded on each re-run
+ * (Stage 9 C7 idempotency-with-audit-trail). Schema defined
+ * inline so the array shape stays narrow.
+ */
+const BillingReconciliationHistoryEntrySchema = z
+  .object({
+    fal_billed_usd: z.string(),
+    gateway_recorded_usd: z.string(),
+    drift_percent: z.string().nullable(),
+    drift_level: z.enum(['silent', 'moderate', 'significant', 'critical']),
+    entered_at: z.string(), // ISO-8601 UTC
+    cli_version: z.string().optional(),
+    operator_note: z.string().optional(),
+  })
+  .passthrough();
+
 export const BillingReconciliationDetailsSchema = z
   .object({
     /**
-     * fal-billed `request_id` values that have no matching
-     * `requests.external_id` row in Postgres. Stage 9 C7's orphan
-     * detection writes this. Empty/missing means zero orphans
-     * (closure-rule path for TODO #15 — N≥30 consecutive zero days).
+     * Provenance — `'manual_cli'` for Stage 9 C7 entries.
+     * When fal exposes an API (TODO #40), the automated job
+     * writes `'fal_usage_api'`. Bounded enum; new sources
+     * add explicit values.
+     */
+    source: z.enum(['manual_cli', 'fal_usage_api']).optional(),
+    /** Wall-clock ISO-8601 UTC at which the entry was made. */
+    entered_at: z.string().optional(),
+    /** Semver from `packages/scripts/package.json` at write-time. */
+    cli_version: z.string().optional(),
+    /** Free-form `--note` flag from the CLI. */
+    operator_note: z.string().optional(),
+    /**
+     * Stage 9 C7 idempotency-with-audit-trail: when an operator
+     * re-runs `reconcile:enter-manual` for the same `period_date`
+     * (corrected fal-billed value, additional note), the PREVIOUS
+     * snapshot of `(fal_billed_usd, gateway_recorded_usd, drift_*,
+     * entered_at)` is pushed onto this array BEFORE the new
+     * row overwrites the parent columns. Operators can see "what
+     * we used to think" alongside "what we believe now."
+     */
+    history: z.array(BillingReconciliationHistoryEntrySchema).optional(),
+    /**
+     * fal-billed `request_id` values with no matching
+     * `requests.external_id` in Postgres. Stage 9 D1 designed
+     * this for the orphan-detection closure path; the Stage 9
+     * pivot revoked the automated orphan detection (no fal Usage
+     * API). Field kept on the schema so operator manual entries
+     * CAN write it if they do the cross-reference by hand.
+     * Empty/missing means zero orphans.
      */
     orphans: z.array(z.string()).optional(),
     /**
-     * Free-form text. Used by operator manual runs or future
-     * automation that wants to annotate the row.
+     * Legacy free-form text. Predates Stage 9 C7's `operator_note`
+     * field; kept for backward-compat. New writes should use
+     * `operator_note` instead.
      */
     notes: z.string().optional(),
   })
   .passthrough();
+
+export type BillingReconciliationHistoryEntry = z.infer<
+  typeof BillingReconciliationHistoryEntrySchema
+>;
 
 export type BillingReconciliationDetails = z.infer<typeof BillingReconciliationDetailsSchema>;
 

@@ -247,16 +247,104 @@ ORDER BY provider, model, unit;
 ## Billing reconciliation (monthly or per-incident)
 
 Stage 9 shipped reconciliation as **operator-triggered manual
-entry** since fal doesn't expose a Usage API. The job
-aggregates gateway-side cost from ClickHouse and compares to a
-fal-billed total the operator enters via CLI.
+entry** since fal doesn't expose a Usage API. The CLI aggregates
+gateway-side cost from ClickHouse and compares to a fal-billed
+total the operator enters by hand.
 
-(Detailed steps will be filled in by Stage 9 C7 + C8 — for now
-this section is a placeholder. The CLI shape is
-`pnpm reconcile:enter-manual <YYYY-MM-DD> <fal-billed-usd>
-[--note "..."]`.)
+### 1. Monthly cadence steps
 
-### Drift troubleshooting
+**1.1 Download the fal invoice for the target UTC calendar day.**
+
+- Log in to https://fal.ai → Dashboard → Billing → Invoices.
+- For monthly reconciliation, the invoice covers the WHOLE
+  month; pick one UTC day at a time when entering values.
+  (Why per-day: matches the `billing_reconciliation` table's
+  one-row-per-day shape from §8.4; you can re-aggregate across
+  rows via SQL `SUM(fal_billed_usd) GROUP BY EXTRACT(MONTH
+  FROM period_date)` if you want a monthly summary.)
+- Read the invoice's per-day breakdown. Most fal invoices show
+  daily totals; if yours doesn't, contact fal support to ask
+  for a per-day CSV export.
+
+**1.2 Run the reconcile CLI per day.**
+
+```bash
+# Single day, no note:
+pnpm reconcile:enter-manual 2026-05-18 1234.56
+
+# With operator annotation (recommended — shows up in
+# details.operator_note for audit forensics):
+pnpm reconcile:enter-manual 2026-05-18 1234.56 \
+  --note "From May invoice, line 18"
+```
+
+The CLI:
+- Validates the date (YYYY-MM-DD, must not be in future, warn
+  if > 365 days ago).
+- Validates the amount (positive Decimal, warn if > $10,000).
+- Queries ClickHouse for our aggregate over the UTC day.
+- Persists the row with drift classification.
+- Prints a JSON summary to stdout + human summary to stderr.
+
+Example stderr output:
+```
+[reconcile:enter-manual] SILENT: period=2026-05-18 fal=$1234.56 gateway=$1230.40 drift=0.336% events=1843
+```
+
+**1.3 Inspect the result.**
+
+```sql
+SELECT period_date, fal_billed_usd, gateway_recorded_usd, drift_percent, drift_level
+FROM billing_reconciliation
+ORDER BY period_date DESC
+LIMIT 10;
+```
+
+For drift > silent, investigate per §3 "Drift troubleshooting"
+below.
+
+### 2. Re-running for the same day (corrections)
+
+Re-running with a corrected `fal_billed_usd` is idempotent +
+preserves audit history:
+
+```bash
+# Initial entry — operator's first attempt.
+pnpm reconcile:enter-manual 2026-05-18 1234.56 --note "initial"
+
+# Operator notices a discrepancy with fal support; gets a
+# corrected invoice. Re-runs the same period:
+pnpm reconcile:enter-manual 2026-05-18 1250.00 \
+  --note "after fal support ticket #1234"
+```
+
+The CLI:
+- Detects the existing row for `2026-05-18`.
+- Emits `[reconcile:enter-manual] ... [OVERWROTE]` in the human
+  summary.
+- Writes a warn-log `event: 'reconcile_overwrite'` with the
+  previous fal-billed value + drift level so anyone scanning
+  logs sees the change.
+- Persists the new values to the parent columns AND pushes
+  the previous snapshot to `details.history[]`.
+
+The audit trail is visible in SQL:
+
+```sql
+SELECT period_date,
+       fal_billed_usd AS current_fal_billed,
+       jsonb_array_length(details->'history') AS rerun_count,
+       details->'history' AS history
+FROM billing_reconciliation
+WHERE period_date = '2026-05-18';
+```
+
+Each `history[]` entry contains `fal_billed_usd`,
+`gateway_recorded_usd`, `drift_percent`, `drift_level`,
+`entered_at`, `cli_version`, `operator_note` from that
+previous re-run.
+
+### 3. Drift troubleshooting
 
 Drift = `(fal_billed - gateway_recorded) / fal_billed × 100`
 (Decimal). Levels:
