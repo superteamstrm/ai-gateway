@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { RedisClient } from '../cache/client.js';
 import {
   DEFAULT_RPM,
+  RATE_LIMIT_COUNT_LUA_SCRIPT,
   RATE_LIMIT_LUA_SCRIPT,
   RateLimitService,
   WINDOW_MS,
@@ -465,5 +466,149 @@ describe('RateLimitService — defineCommand registration', () => {
     expect(cardB).toBe(50);
 
     await redis.quit();
+  });
+});
+
+describe('RATE_LIMIT_COUNT_LUA_SCRIPT — snapshot', () => {
+  it('script body is locked', () => {
+    expect(RATE_LIMIT_COUNT_LUA_SCRIPT).toMatchSnapshot();
+  });
+
+  it('runs ZREMRANGEBYSCORE before ZCARD (prune then count)', () => {
+    // Order matters: counting before prune would return stale
+    // entries that don't reflect the current window.
+    const i1 = RATE_LIMIT_COUNT_LUA_SCRIPT.indexOf('ZREMRANGEBYSCORE');
+    const i2 = RATE_LIMIT_COUNT_LUA_SCRIPT.indexOf('ZCARD');
+    expect(i1).toBeGreaterThan(-1);
+    expect(i2).toBeGreaterThan(i1);
+  });
+
+  it('does NOT contain ZADD or PEXPIRE — purely read-only path', () => {
+    // The whole point of this script is no consume() side-effect.
+    // A future "optimization" that adds either op would break the
+    // contract that readOnlyCheck doesn't mutate the limit window.
+    expect(RATE_LIMIT_COUNT_LUA_SCRIPT).not.toContain('ZADD');
+    expect(RATE_LIMIT_COUNT_LUA_SCRIPT).not.toContain('PEXPIRE');
+  });
+});
+
+describe('RateLimitService.readOnlyCheck — Stage 10 stats endpoint support', () => {
+  let redis: RedisClient;
+  let logger: ReturnType<typeof makeLogger>;
+
+  beforeEach(async () => {
+    redis = new (RedisMock as unknown as new () => RedisClient)();
+    await redis.flushall();
+    logger = makeLogger();
+  });
+
+  afterEach(async () => {
+    await redis.quit();
+  });
+
+  it('returns 0 currentRpm for unseen project (no ZSET yet)', async () => {
+    const service = new RateLimitService({ redis, logger });
+    const result = await service.readOnlyCheck({
+      projectId: PROJECT_ID,
+      limitRpm: null,
+    });
+    expect(result).toEqual({ currentRpm: 0, limitRpm: DEFAULT_RPM });
+  });
+
+  it('returns N after N consume() calls — read-only check sees prior consumes', async () => {
+    const service = new RateLimitService({ redis, logger });
+    for (let i = 0; i < 7; i++) {
+      await service.consume({ projectId: PROJECT_ID, limitRpm: null, authSource: 'jwt' });
+    }
+    const result = await service.readOnlyCheck({
+      projectId: PROJECT_ID,
+      limitRpm: null,
+    });
+    expect(result.currentRpm).toBe(7);
+    expect(result.limitRpm).toBe(DEFAULT_RPM);
+  });
+
+  it('does NOT add to the ZSET — second readOnlyCheck sees same count', async () => {
+    // Critical invariant: calling readOnlyCheck N times should
+    // not inflate the count by N. The bug-class would be calling
+    // ZADD inside the read path; this test pins it directly.
+    const service = new RateLimitService({ redis, logger });
+    await service.consume({ projectId: PROJECT_ID, limitRpm: null, authSource: 'jwt' });
+    await service.consume({ projectId: PROJECT_ID, limitRpm: null, authSource: 'jwt' });
+    // Three reads — each must return the same value.
+    const r1 = await service.readOnlyCheck({ projectId: PROJECT_ID, limitRpm: null });
+    const r2 = await service.readOnlyCheck({ projectId: PROJECT_ID, limitRpm: null });
+    const r3 = await service.readOnlyCheck({ projectId: PROJECT_ID, limitRpm: null });
+    expect(r1.currentRpm).toBe(2);
+    expect(r2.currentRpm).toBe(2);
+    expect(r3.currentRpm).toBe(2);
+    // Verify via raw Redis too — ZSET size shouldn't grow either.
+    const card = await redis.zcard(`ratelimit:${PROJECT_ID}`);
+    expect(card).toBe(2);
+  });
+
+  it('respects per-project limitRpm override', async () => {
+    const service = new RateLimitService({ redis, logger });
+    const result = await service.readOnlyCheck({
+      projectId: PROJECT_ID,
+      limitRpm: 600, // custom per-project quota
+    });
+    expect(result.limitRpm).toBe(600);
+  });
+
+  it('respects defaultRpm constructor override', async () => {
+    const service = new RateLimitService({ redis, logger, defaultRpm: 120 });
+    const result = await service.readOnlyCheck({
+      projectId: PROJECT_ID,
+      limitRpm: null, // null → fall through to defaultRpm
+    });
+    expect(result.limitRpm).toBe(120);
+  });
+
+  it('prunes stale entries before counting (matches consume() semantic)', async () => {
+    // Insert a consume in the PAST (>60s ago). readOnlyCheck
+    // should see 0 — same way the next consume() would after
+    // its own ZREMRANGEBYSCORE prune.
+    const manualClock = makeManualClock(new Date('2026-05-19T12:00:00Z'));
+    const service = new RateLimitService({ redis, logger, clock: manualClock.clock });
+    await service.consume({ projectId: PROJECT_ID, limitRpm: null, authSource: 'jwt' });
+    // Advance time past the window.
+    manualClock.advance(WINDOW_MS + 1000);
+    // Read-only check at the new time → stale entry pruned, count=0.
+    const result = await service.readOnlyCheck({
+      projectId: PROJECT_ID,
+      limitRpm: null,
+    });
+    expect(result.currentRpm).toBe(0);
+  });
+
+  it('rejects malformed limitRpm with ValidationError (defensive — same as consume)', async () => {
+    const service = new RateLimitService({ redis, logger });
+    await expect(service.readOnlyCheck({ projectId: PROJECT_ID, limitRpm: 0 })).rejects.toThrow(
+      ValidationError,
+    );
+    await expect(service.readOnlyCheck({ projectId: PROJECT_ID, limitRpm: -1 })).rejects.toThrow(
+      ValidationError,
+    );
+    await expect(service.readOnlyCheck({ projectId: PROJECT_ID, limitRpm: 1.5 })).rejects.toThrow(
+      ValidationError,
+    );
+  });
+
+  it('isolates count across projects', async () => {
+    const projectA: ProjectId = toProjectId('aaaaaaaa-aaaa-1aaa-aaaa-aaaaaaaaaaaa');
+    const projectB: ProjectId = toProjectId('bbbbbbbb-bbbb-1bbb-bbbb-bbbbbbbbbbbb');
+    const service = new RateLimitService({ redis, logger });
+    // Three consumes for A, five for B.
+    for (let i = 0; i < 3; i++) {
+      await service.consume({ projectId: projectA, limitRpm: null, authSource: 'jwt' });
+    }
+    for (let i = 0; i < 5; i++) {
+      await service.consume({ projectId: projectB, limitRpm: null, authSource: 'jwt' });
+    }
+    const a = await service.readOnlyCheck({ projectId: projectA, limitRpm: null });
+    const b = await service.readOnlyCheck({ projectId: projectB, limitRpm: null });
+    expect(a.currentRpm).toBe(3);
+    expect(b.currentRpm).toBe(5);
   });
 });

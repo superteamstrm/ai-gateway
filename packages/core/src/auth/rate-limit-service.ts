@@ -57,6 +57,46 @@ redis.call('ZADD', key, now, now .. ':' .. ARGV[4])
 redis.call('PEXPIRE', key, window)
 return { 1, 0 }`;
 
+/**
+ * Companion Lua script — sliding-window COUNT (no consume).
+ *
+ * Stage 10 C1: powers `RateLimitService.readOnlyCheck`. The
+ * `/v1/stats/me` endpoint shows operators their current usage
+ * (`rate_limit.current_rpm`) without incrementing the counter
+ * they're observing.
+ *
+ * ### Why a separate script instead of `ZCARD` directly
+ *
+ * The bare `ZCARD` of the rate-limit key would count entries
+ * **including stale ones** that are older than `window_ms`.
+ * The consume() script removes them via `ZREMRANGEBYSCORE`
+ * BEFORE counting, so a read-only check that doesn't do the
+ * same prune reports a different (inflated) "current rpm"
+ * than what consume() will actually see on the next request.
+ *
+ * The ZREMRANGEBYSCORE in this read-only path is **idempotent
+ * cleanup** — it removes entries that would've been removed
+ * by the next consume() anyway. No semantic side-effect on
+ * rate-limit behavior; the only observable change is the
+ * Redis key gets slightly smaller. Acceptable.
+ *
+ * KEYS[1] = ratelimit:{project_id}
+ * ARGV[1] = now_ms
+ * ARGV[2] = window_ms
+ *
+ * Returns the current count of entries in the window as a
+ * single integer.
+ */
+export const RATE_LIMIT_COUNT_LUA_SCRIPT = `local key = KEYS[1]
+local now = tonumber(ARGV[1])
+local window = tonumber(ARGV[2])
+if not now or not window then
+  return redis.error_reply('rateLimitCount: ARGV[1..2] must all be numeric')
+end
+local cutoff = now - window
+redis.call('ZREMRANGEBYSCORE', key, '-inf', cutoff)
+return redis.call('ZCARD', key)`;
+
 export const WINDOW_MS = 60_000;
 export const DEFAULT_RPM = 60;
 const KEY_PREFIX = 'ratelimit:';
@@ -75,6 +115,7 @@ type RedisWithRateLimit = RedisClient & {
     limit: string | number,
     suffix: string,
   ): Promise<[number, number]>;
+  rateLimitCount(key: string, now: string | number, windowMs: string | number): Promise<number>;
 };
 
 export interface RateLimitDecision {
@@ -97,6 +138,38 @@ export interface RateLimitConsumeInput {
    * cardinality). See ARCHITECTURE.md §7.4 "observability" split.
    */
   readonly authSource: AuthSource;
+}
+
+export interface RateLimitReadOnlyCheckInput {
+  /** Branded project id — matches `request.authContext.project.id`. */
+  readonly projectId: ProjectId;
+  /**
+   * Per-project override from `projects.rate_limit_rpm`. `null` →
+   * fall through to the service's `defaultRpm`. Returned in the
+   * response shape so callers don't have to re-derive it.
+   */
+  readonly limitRpm: number | null;
+}
+
+export interface RateLimitReadOnlyCheckResult {
+  /**
+   * Current count of requests in the sliding window for the
+   * project. **Includes any consume() call that has ALREADY
+   * landed in the ZSET** — when the rate-limit plugin runs
+   * BEFORE the stats handler (which is the standard auth-plugin
+   * scope shape, Stage 5 + 7), the consume() entry for the
+   * `/v1/stats/me` request itself is already in the ZSET by
+   * the time readOnlyCheck runs. The response shape's
+   * `current_rpm` therefore reflects "your current usage
+   * INCLUDING this fetch."
+   *
+   * Pinned by ARCHITECTURE.md §6.6 rate_limit field semantics
+   * (decision item 4 from Stage 10 chat). Operators see real
+   * usage; off-by-one matches reality.
+   */
+  readonly currentRpm: number;
+  /** Effective limit (per-project override or default). */
+  readonly limitRpm: number;
 }
 
 export interface RateLimitServiceOptions {
@@ -143,15 +216,21 @@ export class RateLimitService {
     this.clock = options.clock ?? systemClock;
     this.logger = options.logger;
 
-    // Register the Lua script as a custom command. ioredis caches
+    // Register both Lua scripts as custom commands. ioredis caches
     // the SHA internally and auto-reloads via EVAL on NOSCRIPT
     // errors (e.g. Redis restart drops the script cache). One-time
-    // registration here; the script is reused across all calls.
+    // registration here; scripts are reused across all calls.
     const redisRaw = options.redis;
     if (!hasRateLimitCheck(redisRaw)) {
       redisRaw.defineCommand('rateLimitCheck', {
         numberOfKeys: 1,
         lua: RATE_LIMIT_LUA_SCRIPT,
+      });
+    }
+    if (!hasRateLimitCount(redisRaw)) {
+      redisRaw.defineCommand('rateLimitCount', {
+        numberOfKeys: 1,
+        lua: RATE_LIMIT_COUNT_LUA_SCRIPT,
       });
     }
     this.redis = redisRaw as RedisWithRateLimit;
@@ -219,8 +298,69 @@ export class RateLimitService {
 
     return { allowed: false, retryAfterSec };
   }
+
+  /**
+   * Non-mutating sliding-window count for the project. Used by
+   * the `/v1/stats/me` endpoint (Stage 10) to surface
+   * `rate_limit.current_rpm` without polluting the rate-limit
+   * ZSET — calling `consume()` here would inflate the count
+   * for every operator who looks at their own stats.
+   *
+   * ## Atomicity
+   *
+   * The companion Lua script `rateLimitCount` runs
+   * `ZREMRANGEBYSCORE` + `ZCARD` as one indivisible Redis op,
+   * just like `consume()` does. A concurrent consume() running
+   * between this method's prune and count would either:
+   *   - land BEFORE: cleanup is a no-op; count reflects post-
+   *     consume value (slightly higher, by 1).
+   *   - land AFTER: count reflects pre-consume value (slightly
+   *     lower, by 1).
+   * Either way the value is bounded to ±1 from "ground truth at
+   * exact request time" — acceptable for the stats-display
+   * use case where the cache TTL (60s) makes precision below
+   * that meaningless.
+   *
+   * ## Cleanup side-effect
+   *
+   * `ZREMRANGEBYSCORE` evicts entries older than the window.
+   * This is the SAME cleanup the next `consume()` would do —
+   * idempotent, no semantic side-effect on rate-limit
+   * decisions. The only observable difference is that calling
+   * `readOnlyCheck` slightly reduces Redis memory pressure
+   * (good).
+   *
+   * ## Returned `currentRpm` includes this stats fetch
+   *
+   * See `RateLimitReadOnlyCheckResult.currentRpm` JSDoc + §6.6
+   * `rate_limit` field semantics. The rate-limit plugin runs
+   * BEFORE the stats handler in the standard plugin scope, so
+   * the consume() entry for the stats request itself is
+   * already in the ZSET when this method reads it. Operators
+   * see their REAL current usage, including the call asking
+   * the question. Off-by-one is correct.
+   */
+  async readOnlyCheck(input: RateLimitReadOnlyCheckInput): Promise<RateLimitReadOnlyCheckResult> {
+    const limit = input.limitRpm ?? this.defaultRpm;
+    if (!Number.isSafeInteger(limit) || limit < 1) {
+      throw new ValidationError(
+        `RateLimitService.readOnlyCheck: limit must be a positive integer, got ${limit}`,
+      );
+    }
+
+    const now = this.clock.now().getTime();
+    const key = `${KEY_PREFIX}${input.projectId}`;
+
+    const currentRpm = await this.redis.rateLimitCount(key, now, WINDOW_MS);
+
+    return { currentRpm, limitRpm: limit };
+  }
 }
 
 function hasRateLimitCheck(redis: RedisClient): redis is RedisWithRateLimit {
   return typeof (redis as { rateLimitCheck?: unknown }).rateLimitCheck === 'function';
+}
+
+function hasRateLimitCount(redis: RedisClient): boolean {
+  return typeof (redis as { rateLimitCount?: unknown }).rateLimitCount === 'function';
 }

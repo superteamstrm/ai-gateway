@@ -1,5 +1,17 @@
 // Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
 
+exports[`RATE_LIMIT_COUNT_LUA_SCRIPT — snapshot > script body is locked 1`] = `
+"local key = KEYS[1]
+local now = tonumber(ARGV[1])
+local window = tonumber(ARGV[2])
+if not now or not window then
+  return redis.error_reply('rateLimitCount: ARGV[1..2] must all be numeric')
+end
+local cutoff = now - window
+redis.call('ZREMRANGEBYSCORE', key, '-inf', cutoff)
+return redis.call('ZCARD', key)"
+`;
+
 exports[`RATE_LIMIT_LUA_SCRIPT — snapshot > script body is locked 1`] = `
 "local key = KEYS[1]
 local now = tonumber(ARGV[1])

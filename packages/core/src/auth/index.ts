@@ -8,6 +8,7 @@ export { JwtService } from './jwt-service.js';
 export type { JwtServiceOptions } from './jwt-service.js';
 export {
   DEFAULT_RPM,
+  RATE_LIMIT_COUNT_LUA_SCRIPT,
   RATE_LIMIT_LUA_SCRIPT,
   RateLimitService,
   WINDOW_MS,
@@ -15,6 +16,8 @@ export {
 export type {
   RateLimitConsumeInput,
   RateLimitDecision,
+  RateLimitReadOnlyCheckInput,
+  RateLimitReadOnlyCheckResult,
   RateLimitServiceOptions,
 } from './rate-limit-service.js';
 export type { AuthSource, AuthenticatedContext, ProjectSummary } from './types.js';
