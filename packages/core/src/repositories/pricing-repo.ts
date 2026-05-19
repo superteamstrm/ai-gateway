@@ -31,12 +31,24 @@ export interface PricingRepo {
    *
    * Query: `ORDER BY source DESC, effective_from DESC LIMIT 1`.
    * `source DESC` puts 'manual' before 'auto' alphabetically;
-   * `idx_pricing_lookup` covers this directly.
+   * `idx_pricing_lookup` covers this directly. **The alphabetic
+   * ordering is a lexicographic shortcut — see the source column
+   * JSDoc in pricing.ts schema for the trap and TODO #39 for the
+   * CASE-expression rewrite plan.**
    *
    * Future-dated rules (`effective_from > now()`) are ignored so
    * operator-manual rows can be future-dated (manual override
    * activates at a specific time). Auto rows from sync are always
    * stamped `now()`, so the filter is a no-op for them.
+   *
+   * **Returns `null` when:**
+   *   - No row exists for `(provider, model)` at any source.
+   *   - All rows for `(provider, model)` are future-dated.
+   *
+   * Caller MUST handle null — `PricingService.getPrice` interprets
+   * it as "unpriced model" and triggers the negative-cache path.
+   * Throwing on null would be wrong: a missing price is a normal
+   * state for a brand-new model that fal added before our sync ran.
    */
   findActive(provider: string, model: string): Promise<Pricing | null>;
 

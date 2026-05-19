@@ -791,3 +791,43 @@ should bring it back into scope.
   'pricing_drift_moderate'`) which Sentry / Loki can group
   on; PromQL is the trend-over-time view that comes with
   dashboards.
+
+## #39 `idx_pricing_lookup` relies on lexicographic 'source DESC' ordering
+
+- **Now**: Stage 9 C3 ships `findActive` with
+  `ORDER BY source DESC, effective_from DESC LIMIT 1` and a
+  matching index. Read-preference (manual > auto) works because
+  Postgres compares text lexicographically and `'manual' >
+  'auto'` alphabetically. The whole side-channel design hinges
+  on this one alphabetic coincidence.
+- **Trigger** (concrete):
+  - PR proposes adding a third source value (e.g. `'imported'`,
+    `'overlay'`, `'system'`) to the schema enum.
+  - Operator audit asks "what's the order resolution if we add
+    a fourth source?"
+  - Any time the `text({ enum: [...] })` declaration in
+    pricing.ts grows beyond two values.
+- **Plan**: rewrite the index ON expression and the findActive
+  ORDER BY to use an explicit CASE expression:
+  ```sql
+  CREATE INDEX idx_pricing_lookup ON pricing
+    (provider, model,
+     CASE source WHEN 'manual' THEN 0 WHEN 'auto' THEN 1 ELSE 2 END ASC,
+     effective_from DESC);
+  ```
+  And update findActive's Drizzle orderBy to match. Migration is
+  a one-shot drop + recreate of the index. Zero downtime via
+  `CREATE INDEX CONCURRENTLY` (if the table grows past where a
+  brief AccessExclusiveLock is acceptable, today it's not large
+  enough to matter).
+- **Defense in place**: the source column JSDoc carries a
+  ⚠-marked warning with concrete examples of how third values
+  would silently invert priority. A future contributor who
+  reads the column definition before adding a value should see
+  the trap.
+- **Текущий impact**: nil with 2 source values. If a contributor
+  ignores the JSDoc and adds a third value via migration, the
+  Stage 9 D1 invariant "manual rows always win" breaks
+  silently — auto rules from sync would start overriding
+  operator manual fixes for any source value that sorts
+  alphabetically above `'manual'`.

@@ -68,6 +68,36 @@ export const pricing = pgTable(
     model: text('model').notNull(),
     unit: text('unit', { enum: ['image', 'megapixel', 'second', 'token'] }).notNull(),
     unitPriceUsd: numeric('unit_price_usd', { precision: 12, scale: 8 }).notNull(),
+    /**
+     * Source of the price rule.
+     *
+     * **⚠ LEXICOGRAPHIC DEPENDENCY (do not add values without
+     * re-reading `idx_pricing_lookup` + `findActive` together):**
+     *
+     * The `findActive` query orders `ORDER BY source DESC,
+     * effective_from DESC LIMIT 1`. Postgres compares text values
+     * lexicographically, so `'manual' DESC` → `'manual' > 'auto'`
+     * → manual rows come first. The whole side-channel
+     * read-preference relies on this alphabetic ordering.
+     *
+     * Adding a THIRD value would silently invert priority depending
+     * on where it lands in the alphabet:
+     *   - `'imported'` → `'manual' > 'imported' > 'auto'` (manual
+     *      still wins, imported is between — but is that what you
+     *      want?)
+     *   - `'overlay'` → `'overlay' > 'manual' > 'auto'` (overlay
+     *      now wins over manual — operator overrides silently
+     *      stop taking effect)
+     *   - `'system'`  → `'system' > 'manual' > 'auto'` (same
+     *      problem — system wins over manual)
+     *
+     * If a third source is genuinely needed, the right move is to
+     * rewrite the index ON expression and the findActive ORDER BY
+     * to use an explicit CASE: `ORDER BY CASE source WHEN 'manual'
+     * THEN 0 WHEN 'auto' THEN 1 ELSE 2 END ASC` (tracked in
+     * TODO #38). The lexicographic shortcut is a Stage-9
+     * pragmatism, not a robust invariant.
+     */
     source: text('source', { enum: ['auto', 'manual'] })
       .notNull()
       .default('auto'),

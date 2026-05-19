@@ -144,3 +144,103 @@ TODO #20 with re-enable triggers.
 
 For policy on adding gated live tests for new providers,
 see TODO #24.
+
+---
+
+# Lesson 4 — Schema migrations: pre-flight check actual DB state, not assumed state (Stage 9 C3)
+
+## What happened
+
+D1 §14 sketched the C3 migration (pricing side-channel PK) as a
+4-step sequence assuming the existing PK was on `(provider, model,
+unit)`. The actual schema had:
+
+- PK on `id` (uuid surrogate)
+- `source` column already existed with default `'auto'`
+- The constraint that needed replacing was `UNIQUE(provider,
+  model, effective_from)` — historical-versioning, not a PK
+
+If the migration had been written from the D1 sketch directly:
+
+- The `DROP CONSTRAINT pricing_pk` step would have failed
+  (the PK name didn't match because the PK was on `id`).
+- The `ADD COLUMN source` step would have failed (column
+  already exists with a default).
+- The intended UNIQUE replacement (the actual goal) would
+  have been missed entirely because the sketch didn't
+  mention it.
+
+## What we did instead
+
+Before writing the migration, ran:
+
+  docker exec ai-gateway-postgres psql -U gateway -d gateway \
+    -c "\d pricing"
+
+  docker exec ai-gateway-postgres psql -U gateway -d gateway \
+    -c "SELECT provider, model, unit, source, COUNT(*)
+        FROM pricing GROUP BY provider, model, unit, source
+        HAVING COUNT(*) > 1;"
+
+  docker exec ai-gateway-postgres psql -U gateway -d gateway \
+    -c "SELECT COUNT(*) FROM pricing;"
+
+Three pieces of info:
+
+1. `\d` shows the ACTUAL columns, PK, indexes, constraints —
+   single source of truth, not the schema file (which may be
+   ahead of an unmigrated DB or behind a hand-rolled SQL fix).
+2. Duplicate-check on the NEW key shape (`(provider, model,
+   unit, source)`) proves whether adding the new UNIQUE will
+   require a dedup step. In C3 the answer was "no rows at all"
+   so trivially safe.
+3. Total row count tells you what kind of migration is
+   acceptable. 0 rows = anything goes. 100k rows = `ALTER
+   TABLE` with `AccessExclusiveLock` is a brief stall; consider
+   `CREATE INDEX CONCURRENTLY` etc. 10M rows = think hard
+   about online schema-change tooling.
+
+Flagged the D1↔reality delta in the chat BEFORE writing the
+migration, locked in the smaller actual diff, then proceeded.
+
+## The pattern
+
+**Before every schema-changing commit, run a pre-flight check
+against the live DB.** Three commands minimum:
+
+  1. `\d <table>` for actual schema state.
+  2. Duplicate-or-violation check for the NEW invariant
+     against existing rows.
+  3. `SELECT COUNT(*)` for migration sizing.
+
+If any of those reveal a mismatch from the plan:
+
+  STOP. Surface the delta in the next message. Adjust the
+  plan. THEN write the migration.
+
+The cost is 30 seconds. The savings are:
+
+- Avoid a destructive migration that drops a constraint that
+  doesn't exist (silent no-op + the actual problem stays).
+- Avoid a constraint-add that fails on existing duplicate rows
+  with no dedup step planned.
+- Avoid a 4-step migration where 2 steps would do (smaller diff
+  = smaller review surface).
+
+## Distillation
+
+1. **`\d <table>` beats the schema file**: the DB is the source
+   of truth; the schema file is intent.
+2. **Check the NEW invariant against EXISTING data**: if the
+   new UNIQUE would be violated by current rows, the migration
+   needs a dedup step before the constraint add.
+3. **Migration size scales with row count**: empty table is
+   trivial, large table needs concurrent index builds and
+   careful lock-time analysis.
+4. **Surface plan↔reality deltas BEFORE writing migration SQL**:
+   a 30-second pre-flight saves a destructive migration or a
+   constraint-add that fails on the first row.
+5. **Apply this to every C-prefixed schema commit**, not just
+   the first migration. Subsequent migrations stack on prior
+   migrations + any hand-rolled SQL operators have applied;
+   only `\d` tells you the current truth.
