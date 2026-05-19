@@ -59,8 +59,7 @@ export async function pingInfrastructure(
   const err = new Error(
     `Worker startup connectivity check failed: ${failures.map((f) => f.name).join(', ')}`,
     {
-      cause:
-        first?.result.status === 'rejected' ? (first.result.reason as unknown) : undefined,
+      cause: first?.result.status === 'rejected' ? (first.result.reason as unknown) : undefined,
     },
   );
   throw err;

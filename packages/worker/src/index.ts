@@ -173,10 +173,7 @@ async function gracefulShutdown(deps: WorkerDeps, drainTimeoutMs: number): Promi
         logger: deps.logger,
       });
     } catch (err) {
-      deps.logger.error(
-        { err, source: 'shutdown.stats' },
-        'statsWriter drain raised unexpectedly',
-      );
+      deps.logger.error({ err, source: 'shutdown.stats' }, 'statsWriter drain raised unexpectedly');
     }
   }
 
