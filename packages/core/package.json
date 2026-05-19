@@ -22,15 +22,18 @@
   "dependencies": {
     "@ai-gateway/shared": "workspace:*",
     "@clickhouse/client": "^1.8.1",
+    "cron-parser": "^4.9.0",
     "decimal.js": "^10.4.3",
     "drizzle-orm": "^0.36.4",
     "file-type": "^22.0.1",
     "ioredis": "^5.4.2",
     "jose": "^5.9.6",
+    "node-cron": "^3.0.3",
     "pg": "^8.13.1",
     "zod": "^3.23.8"
   },
   "devDependencies": {
+    "@types/node-cron": "^3.0.11",
     "@types/pg": "^8.11.10",
     "drizzle-kit": "^0.31.4",
     "ioredis-mock": "^8.9.0",

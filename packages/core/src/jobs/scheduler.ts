@@ -1,4 +1,6 @@
 import { ValidationError } from '@ai-gateway/shared';
+import { parseExpression } from 'cron-parser';
+import { type ScheduledTask, schedule as cronSchedule } from 'node-cron';
 import type { Logger } from '../observability/logger.js';
 import { noopMetricsRecorder } from '../observability/metrics/noop.js';
 import type { MetricsRecorder } from '../observability/metrics/recorder.js';
@@ -6,15 +8,18 @@ import type { Job, JobResult } from './types.js';
 
 const CONSECUTIVE_FAIL_THRESHOLD = 5;
 
-interface ScheduledEntry {
+interface BaseEntry {
   readonly job: Job;
-  readonly intervalMs: number;
-  readonly timer: NodeJS.Timeout;
   /**
    * Set true while a tick is running; subsequent timer firings
    * skip with `status: 'skipped', details.reason: 'overlap'`
    * instead of running concurrently. This is the per-job
    * in-flight mutex called out in ARCHITECTURE.md §14 Stage 8.
+   *
+   * The mutex applies UNIFORMLY to both interval and cron entries —
+   * a slow cron tick that overlaps the next scheduled fire skips
+   * the same way an interval one would. See Stage 9 D1 ARCHITECTURE.md
+   * §14 ("один Scheduler с двумя методами, общий in-flight mutex").
    */
   inFlight: boolean;
   /**
@@ -27,6 +32,20 @@ interface ScheduledEntry {
   consecutiveFails: number;
 }
 
+interface IntervalEntry extends BaseEntry {
+  readonly kind: 'interval';
+  readonly intervalMs: number;
+  readonly timer: NodeJS.Timeout;
+}
+
+interface CronEntry extends BaseEntry {
+  readonly kind: 'cron';
+  readonly expression: string;
+  readonly task: ScheduledTask;
+}
+
+type ScheduledEntry = IntervalEntry | CronEntry;
+
 export interface SchedulerOptions {
   readonly logger?: Logger;
   readonly metrics?: MetricsRecorder;
@@ -38,8 +57,27 @@ export interface ScheduleArgs {
   readonly intervalMs: number;
 }
 
+export interface ScheduleCronArgs {
+  readonly job: Job;
+  /**
+   * Standard 5-field cron expression (minute hour day-of-month month
+   * day-of-week). Validated at schedule time via `cron-parser` —
+   * malformed input throws ValidationError before any timer is
+   * registered. node-cron has its own parser; we use cron-parser
+   * for the fail-fast pre-check because its error messages are
+   * more diagnostic than node-cron's "Validation error".
+   *
+   * Example: `'0 6 * * *'` — daily at 06:00 in the scheduler's
+   * timezone (server-local; explicit timezone option not exposed
+   * on Stage 9 because all jobs run in UTC anyway via container
+   * timezone).
+   */
+  readonly expression: string;
+}
+
 /**
- * In-memory scheduler for interval-based jobs.
+ * In-memory scheduler for jobs that run on either a fixed
+ * interval (`schedule`) or a cron expression (`scheduleCron`).
  *
  * ## SINGLE-PROCESS INVARIANT
  *
@@ -51,18 +89,21 @@ export interface ScheduleArgs {
  * state. Multi-process scaling requires a distributed lock; see
  * TODO #27 for the trigger conditions and migration plan.
  *
- * ## Tick semantics
+ * ## Tick semantics (uniform across interval + cron)
  *
- * - `setInterval` fires every `intervalMs` from when the previous
- *   tick CALLBACK STARTED (Node.js semantic). If the previous
- *   tick is still running when the next fire arrives, the
- *   in-flight mutex skips the tick — `worker_jobs_processed_total
- *   {job_name, status='skipped'}` increments with
- *   `details.reason: 'overlap'`.
- * - Skip ≠ failure. The scheduler trusts the job to make progress
- *   when its tick finally runs; sustained skipping shows up as a
- *   plateau on the `success` counter and is the operator's signal
- *   to either bump the interval or speed the job up.
+ * - `setInterval` (interval entries) or `node-cron` (cron entries)
+ *   fires according to its own cadence. The CALLBACK is identical:
+ *   `void this.tick(entry)`. The mutex, recordOutcome path, log
+ *   shape, and metric emission all sit AFTER the timer fires —
+ *   nothing about the scheduling primitive leaks into the tick
+ *   logic.
+ * - If the previous tick is still running when the next fire
+ *   arrives, the in-flight mutex skips —
+ *   `worker_jobs_processed_total{job_name, status='skipped'}`
+ *   increments with `details.reason: 'overlap'`.
+ * - Skip ≠ failure. Sustained skipping shows up as a plateau on
+ *   the `success` counter and is the operator's signal to
+ *   either widen the cadence or speed the job up.
  *
  * ## Consecutive-fail signal
  *
@@ -82,6 +123,15 @@ export interface ScheduleArgs {
  * preserved in the structured warn log. Jobs SHOULD return
  * `{ status: 'fail' }` explicitly for expected failure paths;
  * throws are reserved for unexpected bugs.
+ *
+ * ## Duplicate-name rejection ACROSS kinds
+ *
+ * `worker_jobs_processed_total{job_name}` must remain a bounded
+ * enum. Scheduling an interval `'flush-stats'` and a cron job
+ * also named `'flush-stats'` would explode the metric label space
+ * and confuse log aggregation. Both `schedule` and `scheduleCron`
+ * reject duplicate names regardless of which kind already
+ * registered the name.
  */
 export class Scheduler {
   private readonly entries: ScheduledEntry[] = [];
@@ -95,21 +145,16 @@ export class Scheduler {
   }
 
   schedule(args: ScheduleArgs): void {
-    if (this.stopped) {
-      throw new ValidationError('Scheduler.schedule called after stop()');
-    }
+    this.assertNotStopped('schedule');
     if (!Number.isSafeInteger(args.intervalMs) || args.intervalMs < 1) {
       throw new ValidationError(
         `Scheduler.schedule: intervalMs must be a positive integer, got ${args.intervalMs}`,
       );
     }
-    if (this.entries.some((e) => e.job.name === args.job.name)) {
-      throw new ValidationError(
-        `Scheduler.schedule: duplicate job name ${JSON.stringify(args.job.name)}`,
-      );
-    }
+    this.assertNameUnique(args.job.name, 'schedule');
 
-    const entry: ScheduledEntry = {
+    const entry: IntervalEntry = {
+      kind: 'interval',
       job: args.job,
       intervalMs: args.intervalMs,
       timer: setInterval(() => {
@@ -126,16 +171,92 @@ export class Scheduler {
   }
 
   /**
-   * Stops every scheduled interval and awaits any in-flight tick.
-   * Idempotent — safe to call multiple times. After `stop()`,
-   * further `schedule()` calls throw.
+   * Registers a job to fire on a cron schedule.
+   *
+   * Validation order matters: stopped → expression → unique name.
+   * The cron expression is validated BEFORE the duplicate-name
+   * check because a malformed expression is a programmer error
+   * (worth surfacing first); a duplicate name is a wiring issue
+   * (worth surfacing too but downstream of the malformed-input
+   * gate).
+   *
+   * The actual cron task is created and started immediately
+   * (node-cron `scheduled: true` default). Same as `schedule()`,
+   * the caller is expected to install signal handlers BEFORE
+   * calling this so a SIGTERM mid-tick triggers `stop()` which
+   * cleanly drains.
+   */
+  scheduleCron(args: ScheduleCronArgs): void {
+    this.assertNotStopped('scheduleCron');
+    this.assertCronExpression(args.expression);
+    this.assertNameUnique(args.job.name, 'scheduleCron');
+
+    // node-cron does its own internal parsing; we already validated
+    // via cron-parser above so this should never throw. Wrap
+    // defensively anyway — if a future node-cron version disagrees
+    // with cron-parser on what's valid, ValidationError is still
+    // the right surface.
+    let task: ScheduledTask;
+    try {
+      task = cronSchedule(args.expression, () => {
+        void this.tick(entry);
+      });
+    } catch (err) {
+      throw new ValidationError(
+        `Scheduler.scheduleCron: node-cron rejected expression ${JSON.stringify(args.expression)}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
+    const entry: CronEntry = {
+      kind: 'cron',
+      job: args.job,
+      expression: args.expression,
+      task,
+      inFlight: false,
+      currentTick: null,
+      consecutiveFails: 0,
+    };
+    this.entries.push(entry);
+  }
+
+  /**
+   * Stops every scheduled entry (interval + cron) and awaits any
+   * in-flight tick. Idempotent — safe to call multiple times.
+   * After `stop()`, further `schedule()` / `scheduleCron()` calls
+   * throw.
    */
   async stop(): Promise<void> {
     this.stopped = true;
     for (const entry of this.entries) {
-      clearInterval(entry.timer);
+      if (entry.kind === 'interval') {
+        clearInterval(entry.timer);
+      } else {
+        entry.task.stop();
+      }
     }
     await Promise.allSettled(this.entries.map((e) => e.currentTick ?? Promise.resolve()));
+  }
+
+  private assertNotStopped(method: string): void {
+    if (this.stopped) {
+      throw new ValidationError(`Scheduler.${method} called after stop()`);
+    }
+  }
+
+  private assertNameUnique(name: string, method: string): void {
+    if (this.entries.some((e) => e.job.name === name)) {
+      throw new ValidationError(`Scheduler.${method}: duplicate job name ${JSON.stringify(name)}`);
+    }
+  }
+
+  private assertCronExpression(expression: string): void {
+    try {
+      parseExpression(expression);
+    } catch (err) {
+      throw new ValidationError(
+        `Scheduler.scheduleCron: malformed cron expression ${JSON.stringify(expression)}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   }
 
   private async tick(entry: ScheduledEntry): Promise<void> {

@@ -409,3 +409,163 @@ describe('Scheduler — validation', () => {
     );
   });
 });
+
+describe('Scheduler.scheduleCron — node-cron integration (Stage 9 C1)', () => {
+  // The cron-tick wall-clock test runs against REAL timers (small
+  // sleep + a cron expression that fires every second). node-cron's
+  // internal scheduling uses setTimeout based on Date.now() — fake
+  // timers interact with it inconsistently across node-cron versions,
+  // so a tight real-timer test is the only reliable pin for "tick
+  // actually fires when expected." All the OTHER cron behaviors
+  // (mutex, stop, validation) don't depend on cron firing per se —
+  // they're unit-testable against task.now() or direct schedule
+  // method calls.
+
+  let scheduler: Scheduler;
+
+  afterEach(async () => {
+    await scheduler?.stop();
+    scheduler = undefined as unknown as Scheduler;
+  });
+
+  it('cron job fires on its expression (1-second cron, ~1.5s wall-clock wait)', async () => {
+    // `'* * * * * *'` — every second (node-cron extension for
+    // seconds field; standard 5-field cron would mean every minute,
+    // too slow for a unit test). The 1.5s wait covers at least one
+    // tick deterministically.
+    const run = vi.fn(async () => ({ status: 'success' }) satisfies JobResult);
+    scheduler = new Scheduler();
+    scheduler.scheduleCron({ job: { name: 'cron-job', run }, expression: '* * * * * *' });
+
+    await new Promise((r) => setTimeout(r, 1500));
+    expect(run.mock.calls.length).toBeGreaterThanOrEqual(1);
+  }, 5000);
+
+  it('mutex covers cron entries (overlapping cron firings skip with status=skipped)', async () => {
+    // Cron fires every second; job runs ~1500ms. The second cron
+    // fire (at t≈2s while first is still running) must skip.
+    // Use 2.5s wait to capture at least one skip alongside the
+    // running tick.
+    const metrics = { inc: vi.fn(), observe: vi.fn() };
+    const slowJob: Job = {
+      name: 'slow-cron',
+      run: async () => {
+        await new Promise((r) => setTimeout(r, 1500));
+        return { status: 'success' };
+      },
+    };
+    scheduler = new Scheduler({ metrics });
+    scheduler.scheduleCron({ job: slowJob, expression: '* * * * * *' });
+
+    await new Promise((r) => setTimeout(r, 2500));
+
+    const incCalls = metrics.inc.mock.calls.filter(
+      ([n]: [string]) => n === 'worker_jobs_processed_total',
+    );
+    const skipCalls = incCalls.filter(
+      ([, labels]: [string, Record<string, string>]) => labels.status === 'skipped',
+    );
+    // At least one skip must have happened — the slow job blocks a
+    // subsequent cron fire. (Defensive: 'at least 1' not 'exactly N'
+    // because real-timer scheduling jitter can produce 1 or 2 skips
+    // depending on exactly when the test starts within the second.)
+    expect(skipCalls.length).toBeGreaterThanOrEqual(1);
+  }, 5000);
+
+  it('stop() awaits in-flight cron tick before resolving', async () => {
+    // Trigger one cron tick manually via task.now() (node-cron API
+    // for "fire right now") to avoid waiting for the wall-clock
+    // schedule. Then race stop() against the tick's completion.
+    let resolveTick!: () => void;
+    let tickFinished = false;
+    const job: Job = {
+      name: 'slow-cron-stop',
+      run: async () => {
+        await new Promise<void>((r) => {
+          resolveTick = r;
+        });
+        tickFinished = true;
+        return { status: 'success' };
+      },
+    };
+    scheduler = new Scheduler();
+    // Cron expression doesn't matter — we trigger manually.
+    scheduler.scheduleCron({ job, expression: '0 0 * * *' });
+    // Reach into the entry via task.now() — node-cron API to
+    // synchronously kick off a tick without waiting for the
+    // wall-clock schedule.
+    // biome-ignore lint/suspicious/noExplicitAny: probing private state for in-test trigger
+    const entry = (scheduler as any).entries[0];
+    entry.task.now();
+    // Yield so the tick callback registers in the microtask queue.
+    await new Promise((r) => setImmediate(r));
+
+    const stopPromise = scheduler.stop();
+    let stopResolved = false;
+    void stopPromise.then(() => {
+      stopResolved = true;
+    });
+    // stop should NOT resolve until the tick finishes.
+    await new Promise((r) => setTimeout(r, 50));
+    expect(stopResolved).toBe(false);
+    expect(tickFinished).toBe(false);
+    // Release the tick.
+    resolveTick();
+    await stopPromise;
+    expect(tickFinished).toBe(true);
+    // Mark scheduler as already stopped so afterEach doesn't
+    // double-stop. Idempotency itself is tested separately below.
+    scheduler = undefined as unknown as Scheduler;
+  }, 5000);
+
+  it('rejects malformed cron expression (cron-parser fail-fast at schedule time)', () => {
+    scheduler = new Scheduler();
+    const job: Job = { name: 'bad-cron', run: async () => ({ status: 'success' }) };
+    expect(() => scheduler.scheduleCron({ job, expression: 'not a cron' })).toThrow(
+      ValidationError,
+    );
+    expect(() => scheduler.scheduleCron({ job, expression: '99 99 99 99 99' })).toThrow(
+      ValidationError,
+    );
+    // Empty entries array — failed registration must NOT leave a
+    // partial entry behind.
+    // biome-ignore lint/suspicious/noExplicitAny: probing private state for invariant pin
+    expect((scheduler as any).entries).toHaveLength(0);
+    scheduler = undefined as unknown as Scheduler;
+  });
+
+  it('duplicate name rejected ACROSS kinds (interval first, then cron with same name)', () => {
+    // Bug-pin: worker_jobs_processed_total{job_name} cardinality
+    // requires that ONE name == ONE entry across ALL scheduling
+    // primitives. A bug that scoped the duplicate-name check to
+    // interval-only would corrupt the metric label space.
+    scheduler = new Scheduler();
+    const job = (name: string): Job => ({ name, run: async () => ({ status: 'success' }) });
+    scheduler.schedule({ job: job('shared-name'), intervalMs: 1000 });
+    expect(() =>
+      scheduler.scheduleCron({ job: job('shared-name'), expression: '0 0 * * *' }),
+    ).toThrow(ValidationError);
+    // Reverse direction too — cron first, then interval.
+    scheduler.scheduleCron({ job: job('cron-first'), expression: '0 0 * * *' });
+    expect(() => scheduler.schedule({ job: job('cron-first'), intervalMs: 1000 })).toThrow(
+      ValidationError,
+    );
+  });
+
+  it('stop() is idempotent across cron + interval mixed entries', async () => {
+    scheduler = new Scheduler();
+    const job = (name: string): Job => ({ name, run: async () => ({ status: 'success' }) });
+    scheduler.schedule({ job: job('interval-j'), intervalMs: 100 });
+    scheduler.scheduleCron({ job: job('cron-j'), expression: '0 0 * * *' });
+    await scheduler.stop();
+    await expect(scheduler.stop()).resolves.toBeUndefined();
+    // After stop, both kinds reject re-registration.
+    expect(() => scheduler.schedule({ job: job('new-interval'), intervalMs: 100 })).toThrow(
+      ValidationError,
+    );
+    expect(() => scheduler.scheduleCron({ job: job('new-cron'), expression: '0 0 * * *' })).toThrow(
+      ValidationError,
+    );
+    scheduler = undefined as unknown as Scheduler;
+  });
+});
