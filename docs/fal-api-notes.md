@@ -267,19 +267,81 @@ Every fal response carries:
 
 Host: `https://api.fal.ai` (different stack from `queue.fal.run`).
 
-ARCHITECTURE.md §8.1 / §8.3 reference:
+### Stage 9 C4 discovery (2026-05-19) — blocker found
+
+Comprehensive REST probing across the candidate hosts and paths
+turned up NO public structured pricing or usage API. Methodology +
+results below for the next time this is revisited.
+
+**Hosts probed:**
+- `https://api.fal.ai` (the candidate REST host)
+- `https://rest.alpha.fal.ai` (used for storage)
+- `https://api.alpha.fal.ai` (resolves but is a gRPC backend — see
+  below)
+- `https://queue.fal.run` (queue API, no billing surface)
+- `https://fal.ai/api` (public-website API)
+
+**Auth schemes tried:** `Key <key>` and `Bearer <key>`.
+
+**Paths probed (all returned 404 on api.fal.ai):**
+```
+/v1/pricing                  /v1/usage
+/v1/billing                  /v1/billing/customer
+/v1/billing/subscription     /v1/billing/usage_records
+/v1/billing/invoices         /v1/billing/usage
+/v1/account                  /v1/account/pricing
+/v1/account/usage            /v1/usage_records
+/v1/me                       /v2/billing
+/v1/api_keys
+/v1/models/{provider}/{model}             ← 404
+/v1/models/{provider}/{model}/pricing     ← 404
+/v1/applications/{provider}/{model}       ← 404
+```
+
+**`api.alpha.fal.ai` is gRPC, not REST.** Every path returns 200
+with `content-type: application/grpc, grpc-status: 2, grpc-message:
+"Bad method header"`. This is the gRPC catch-all for malformed
+requests, not real endpoint coverage.
+
+**What DOES exist as public REST:**
+
+| Endpoint                            | Pricing data?  | Notes |
+|-------------------------------------|----------------|-------|
+| `GET https://api.fal.ai/v1/models`  | ❌ NONE        | Returns `{ models: [{ endpoint_id, metadata: { display_name, category, status, tags, thumbnail_url, model_url, license_type, date, group, kind, ... } }] }`. **No price field at any level.** |
+| `GET https://fal.ai/api/models`     | ⚠ FREE TEXT    | Public-website API. Returns `{ items: [{ id, modelId, title, ..., pricingInfoOverride: "Your request will cost **$0.08** per image..." }] }`. `pricingInfoOverride` is a human-readable markdown string — NOT machine-parseable. Also has `hidePricing: boolean`. |
+
+**Conclusion:** fal does NOT publicly expose a structured pricing
+API (with `{ unit, unit_price_usd }` per model) or a usage-
+aggregation API at any host or auth scheme I tested. The whole
+Stage 9 design — `SyncFalPricingJob` consuming pricing, 
+`ReconcileFalUsageJob` consuming usage — has no upstream data
+source as designed.
+
+**Re-test conditions** — re-run this discovery (the curl probes
+above) when:
+1. fal publishes a developer-portal-only API token (the current
+   key is a queue-API token; an Account API might require a
+   different token type).
+2. fal announces an Account / Billing API publicly (watch
+   docs.fal.ai changelog).
+3. A pilot operator obtains direct dev contact at fal who can
+   point to internal endpoints.
+
+For the post-discovery design pivot, see TODO #40 (Stage 9 scope
+revision — manual-pricing-only MVP path).
+
+### Earlier reference (kept for context)
+
+ARCHITECTURE.md §8.1 / §8.3 originally referenced:
 - `GET /v1/models/pricing`
 - `GET /v1/models/usage?start_date=...&end_date=...`
 
-**Observed**: `/v1/models/pricing` without params returns 400
-validation error. `/v1/users/me` returns 404 ("Route not found").
-The exact paths and required params need to be verified against
-fal's public docs in Stage 9 (sync-fal-pricing + reconcile-fal-usage).
+These were the INTENT at D1 time, written before C4 verified
+the upstream surface. They do not exist as public REST endpoints
+as of 2026-05-19.
 
-Until verified, treat the §8.1/§8.3 URLs as the **intent**, not
-ground truth. Stage 9 implementation must re-curl and adjust.
-
-Error format for api.fal.ai (different from queue.fal.run):
+Error format for api.fal.ai (different from queue.fal.run, observed
+when probing non-existent paths):
 ```json
 { "error": { "type": "validation_error", "message": "Invalid request parameters" } }
 ```
