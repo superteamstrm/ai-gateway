@@ -1,0 +1,332 @@
+import { type Clock, ValidationError } from '@ai-gateway/shared';
+import type { Logger } from '../observability/logger.js';
+import { noopMetricsRecorder } from '../observability/metrics/noop.js';
+import type { MetricsRecorder } from '../observability/metrics/recorder.js';
+import type { QueueProvider } from '../providers/types.js';
+import { emitTerminalMetricsIfFirst } from '../queue/terminal-metrics.js';
+import { isTerminalStatus } from '../queue/types.js';
+import type { RequestsRepo, StaleRequest } from '../repositories/requests-repo.js';
+import type { Job, JobResult } from './types.js';
+
+const DEFAULT_STALE_THRESHOLD_MS = 10 * 60 * 1000; // 10 minutes
+const DEFAULT_RE_POLL_THRESHOLD_MS = 5 * 60 * 1000; // 5 minutes
+const DEFAULT_ANCIENT_THRESHOLD_MS = 60 * 60 * 1000; // 1 hour
+const DEFAULT_BATCH_LIMIT = 50;
+
+type Outcome = 'polled' | 'terminated' | 'timeout' | 'error';
+
+interface OutcomeCounters {
+  polled: number;
+  terminated: number;
+  timeout: number;
+  error: number;
+}
+
+export interface PollStaleJobsJobOptions {
+  readonly requestsRepo: RequestsRepo;
+  readonly provider: QueueProvider;
+  /**
+   * Default fal.ai API key from `config.FAL_API_KEY`. Used for rows
+   * whose project doesn't carry its own `fal_api_key` override.
+   */
+  readonly defaultFalApiKey: string;
+  readonly clock: Clock;
+  readonly logger?: Logger;
+  readonly metrics?: MetricsRecorder;
+  /**
+   * `created_at` cutoff — rows newer than this aren't stale. Default
+   * 10 minutes. Tracks ARCHITECTURE.md §10.4 "primary path остаётся
+   * route'ом" — the sync-poll path in /v1/queue/status handles fresh
+   * rows.
+   */
+  readonly staleThresholdMs?: number;
+  /**
+   * `last_polled_at` cutoff — rows polled inside this window are
+   * skipped to avoid hammering fal with repeats. Default 5 minutes.
+   */
+  readonly rePollThresholdMs?: number;
+  /**
+   * Rows older than this are marked `timeout` WITHOUT calling fal.
+   * Default 1 hour. The shortcut saves provider API calls on requests
+   * that have effectively given up on (clients have long since moved
+   * on; fal may also have evicted the job).
+   */
+  readonly ancientThresholdMs?: number;
+  /**
+   * Hard cap on rows processed per tick — ARCHITECTURE.md §10.4. If
+   * you ever feel tempted to bump this, see TODO #28 first: a backlog
+   * past 50 is usually a symptom, not a tuning problem.
+   *
+   * **Invariant**: bumping this without understanding root cause
+   * AMPLIFIES whatever the actual problem is — the sweeper happily
+   * makes 1000 fal calls per tick if you let it, and fal will rate
+   * limit you long before the backlog clears.
+   */
+  readonly batchLimit?: number;
+}
+
+/**
+ * Worker job that scans for in-flight requests that have gone quiet
+ * and either polls fal for an update or marks them timeout if they're
+ * past the ancient threshold.
+ *
+ * ## SINGLE-PROCESS INVARIANT (inherited from Scheduler)
+ *
+ * Two workers running this job concurrently would each see the same
+ * stale rows and double-call fal. TODO #27 (distributed lock) — until
+ * then, deploy exactly one worker replica.
+ *
+ * ## Per-row outcomes (ARCHITECTURE.md §10.4)
+ *
+ * | Condition                          | Action                                       | Outcome      |
+ * |------------------------------------|----------------------------------------------|--------------|
+ * | `created_at` older than ancient    | UPDATE `status='timeout'`, no fal call       | `timeout`    |
+ * | fal returns terminal status        | `updateStatusAndPolled` + emit-lock metric   | `terminated` |
+ * | fal returns in-flight status       | `updateStatusAndPolled` (bumps lastPolled)   | `polled`     |
+ * | terminal-protection no-op'd        | (race with route — row already terminal)     | `polled`     |
+ * | per-row error (fal, DB, network)   | log warn + skip this row, continue iteration | `error`      |
+ *
+ * Per-row errors do NOT abort the tick — one stuck row shouldn't
+ * starve 49 other rows that the sweeper could be making progress on.
+ *
+ * ## Job-level result mapping
+ *
+ * - `skipped`  — `findStaleInFlight` returned 0 rows (`reason: 'nothing_to_do'`).
+ * - `success`  — all rows processed cleanly (no `error` outcomes).
+ * - `partial`  — ≥1 row produced an `error` outcome.
+ * - `fail`     — `findStaleInFlight` itself threw (DB down).
+ *
+ * ## Metric emission
+ *
+ * - `worker_poll_stale_outcomes_total{outcome}` — per-row outcome
+ *   counter, bounded enum (`polled` / `terminated` / `timeout` /
+ *   `error`).
+ * - `gateway_requests_total` + `gateway_request_duration_seconds`
+ *   on terminal transitions — via `emitTerminalMetricsIfFirst`. The
+ *   route and the sweeper share the helper so labels stay aligned
+ *   (regression-pinned in `poll-stale-jobs-job.test.ts`).
+ *
+ * ## Race semantics with /v1/queue/status route
+ *
+ * Both observers can land on the same row in the same window:
+ *
+ * 1. Both read row as in-flight (route: findById, sweeper: findStaleInFlight).
+ * 2. Both call fal in parallel.
+ * 3. Both attempt `updateStatusAndPolled`. The first writes;
+ *    second is no-op'd by terminal-protection (`applied === false`).
+ * 4. Whichever writer succeeded calls `emitTerminalMetricsIfFirst`,
+ *    wins the emit-lock, emits counter + histogram. The other
+ *    observer's call (if it gets that far) finds the lock taken
+ *    and silently skips.
+ *
+ * Net effect: exactly one DB write, exactly one metric emit, both
+ * observers see the right terminal status on subsequent reads.
+ */
+export class PollStaleJobsJob implements Job {
+  readonly name = 'poll-stale-jobs';
+  private readonly requestsRepo: RequestsRepo;
+  private readonly provider: QueueProvider;
+  private readonly defaultFalApiKey: string;
+  private readonly clock: Clock;
+  private readonly logger: Logger | undefined;
+  private readonly metrics: MetricsRecorder;
+  private readonly staleThresholdMs: number;
+  private readonly rePollThresholdMs: number;
+  private readonly ancientThresholdMs: number;
+  private readonly batchLimit: number;
+
+  constructor(options: PollStaleJobsJobOptions) {
+    const validate = (name: string, value: number | undefined): void => {
+      if (value === undefined) return;
+      if (!Number.isSafeInteger(value) || value < 1) {
+        throw new ValidationError(
+          `PollStaleJobsJob: ${name} must be a positive integer, got ${String(value)}`,
+        );
+      }
+    };
+    validate('staleThresholdMs', options.staleThresholdMs);
+    validate('rePollThresholdMs', options.rePollThresholdMs);
+    validate('ancientThresholdMs', options.ancientThresholdMs);
+    validate('batchLimit', options.batchLimit);
+    if (options.defaultFalApiKey.length === 0) {
+      throw new ValidationError('PollStaleJobsJob: defaultFalApiKey must be non-empty');
+    }
+
+    this.requestsRepo = options.requestsRepo;
+    this.provider = options.provider;
+    this.defaultFalApiKey = options.defaultFalApiKey;
+    this.clock = options.clock;
+    this.logger = options.logger;
+    this.metrics = options.metrics ?? noopMetricsRecorder;
+    this.staleThresholdMs = options.staleThresholdMs ?? DEFAULT_STALE_THRESHOLD_MS;
+    this.rePollThresholdMs = options.rePollThresholdMs ?? DEFAULT_RE_POLL_THRESHOLD_MS;
+    this.ancientThresholdMs = options.ancientThresholdMs ?? DEFAULT_ANCIENT_THRESHOLD_MS;
+    this.batchLimit = options.batchLimit ?? DEFAULT_BATCH_LIMIT;
+  }
+
+  async run(): Promise<JobResult> {
+    const startedAt = this.clock.now();
+
+    let rows: readonly StaleRequest[];
+    try {
+      rows = await this.requestsRepo.findStaleInFlight({
+        createdBefore: new Date(startedAt.getTime() - this.staleThresholdMs),
+        lastPolledBefore: new Date(startedAt.getTime() - this.rePollThresholdMs),
+        limit: this.batchLimit,
+      });
+    } catch (err) {
+      // Initial SELECT failed → upstream/infrastructure issue. The
+      // scheduler logs at error level and emits status='fail'.
+      this.logger?.error(
+        {
+          event: 'poll_stale_jobs_select_failed',
+          jobName: this.name,
+          err,
+        },
+        'poll-stale-jobs: findStaleInFlight threw',
+      );
+      return {
+        status: 'fail',
+        details: { reason: 'select_failed', scanned: 0 },
+      };
+    }
+
+    if (rows.length === 0) {
+      return {
+        status: 'skipped',
+        details: { reason: 'nothing_to_do', scanned: 0 },
+      };
+    }
+
+    const counters: OutcomeCounters = { polled: 0, terminated: 0, timeout: 0, error: 0 };
+
+    for (const row of rows) {
+      const outcome = await this.processRow(row, startedAt);
+      counters[outcome] += 1;
+      this.metrics.inc('worker_poll_stale_outcomes_total', { outcome });
+    }
+
+    const baseDetails = {
+      scanned: rows.length,
+      ...counters,
+    };
+
+    if (counters.error > 0) {
+      return { status: 'partial', details: baseDetails };
+    }
+    return { status: 'success', details: baseDetails };
+  }
+
+  /**
+   * Processes one row and returns the bounded outcome label. Never
+   * throws — all errors are caught and mapped to `'error'`. One bad
+   * row in a batch of 50 must not abort the tick.
+   */
+  private async processRow(row: StaleRequest, tickStartedAt: Date): Promise<Outcome> {
+    try {
+      const ancient = tickStartedAt.getTime() - row.createdAt.getTime() >= this.ancientThresholdMs;
+      if (ancient) {
+        return await this.markTimeout(row, tickStartedAt);
+      }
+      return await this.pollAndUpdate(row, tickStartedAt);
+    } catch (err) {
+      this.logger?.warn(
+        {
+          event: 'poll_stale_jobs_row_error',
+          jobName: this.name,
+          requestId: row.id,
+          provider: row.provider,
+          err,
+        },
+        'poll-stale-jobs: per-row error — skipping',
+      );
+      return 'error';
+    }
+  }
+
+  /**
+   * Ancient row branch — older than `ancientThresholdMs` since
+   * `created_at`. We mark it `timeout` directly without calling fal:
+   *
+   * - fal may have evicted the job (their TTLs aren't documented).
+   * - The client almost certainly stopped polling long ago.
+   * - We'd be paying an API call to discover what we already know.
+   *
+   * Still emit the terminal metric so dashboards see the timeout
+   * even though we short-circuited the provider hop.
+   */
+  private async markTimeout(row: StaleRequest, now: Date): Promise<Outcome> {
+    const applied = await this.requestsRepo.updateStatusAndPolled({
+      id: row.id,
+      status: 'timeout',
+      lastPolledAt: now,
+      completedAt: now,
+    });
+    if (!applied) {
+      // Terminal-protection no-op — another observer already wrote a
+      // terminal status. Don't emit the timeout metric; the winning
+      // observer is responsible for the metric for the status they
+      // observed.
+      return 'polled';
+    }
+    await emitTerminalMetricsIfFirst({
+      repo: this.requestsRepo,
+      metrics: this.metrics,
+      requestId: row.id,
+      provider: row.provider,
+      status: 'timeout',
+      authSource: row.authSource,
+      createdAt: row.createdAt,
+      completedAt: now,
+    });
+    return 'timeout';
+  }
+
+  /**
+   * Normal-stale branch — call fal to learn the current status, write
+   * the result, emit the terminal metric (only) if we observed a
+   * fresh transition.
+   */
+  private async pollAndUpdate(row: StaleRequest, now: Date): Promise<Outcome> {
+    const apiKey = row.projectFalApiKey ?? this.defaultFalApiKey;
+    const upstream = await this.provider.pollStatus({
+      apiKey,
+      statusUrl: row.statusUrl,
+    });
+
+    const becameTerminal = isTerminalStatus(upstream.status);
+    const applied = await this.requestsRepo.updateStatusAndPolled({
+      id: row.id,
+      status: upstream.status,
+      lastPolledAt: now,
+      ...(becameTerminal ? { completedAt: now } : {}),
+    });
+
+    if (!applied) {
+      // Terminal-protection: another observer wrote a terminal
+      // status between our SELECT and our UPDATE. Count as polled
+      // (we DID successfully observe + dispatch) — the winning
+      // observer is responsible for its own metric emission.
+      return 'polled';
+    }
+
+    if (becameTerminal) {
+      await emitTerminalMetricsIfFirst({
+        repo: this.requestsRepo,
+        metrics: this.metrics,
+        requestId: row.id,
+        provider: row.provider,
+        // upstream.status narrows to terminal subset via isTerminalStatus
+        // — but ProviderStatus excludes 'timeout' from fal directly, so
+        // here the effective type is 'completed' | 'failed'.
+        status: upstream.status,
+        authSource: row.authSource,
+        createdAt: row.createdAt,
+        completedAt: now,
+      });
+      return 'terminated';
+    }
+
+    return 'polled';
+  }
+}

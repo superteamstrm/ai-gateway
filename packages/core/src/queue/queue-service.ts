@@ -13,6 +13,7 @@ import { noopMetricsRecorder } from '../observability/metrics/noop.js';
 import type { MetricsRecorder } from '../observability/metrics/recorder.js';
 import type { QueueProvider } from '../providers/types.js';
 import type { RequestsRepo } from '../repositories/requests-repo.js';
+import { emitTerminalMetricsIfFirst } from './terminal-metrics.js';
 import {
   type GetResultInput,
   type GetResultOutput,
@@ -258,41 +259,32 @@ export class QueueService {
   }
 
   /**
-   * Emits `gateway_requests_total` + `gateway_request_duration_seconds`
-   * exactly once per terminal transition, guarded by the DB-side
-   * emit-lock. Cardinality discipline: only bounded enum labels —
-   * provider, status (terminal subset), auth_source.
+   * Thin wrapper around `emitTerminalMetricsIfFirst` (queue/terminal-metrics.ts).
    *
-   * provider is read off the row rather than hardcoded so when
-   * Replicate lands post-MVP the metric labels Just Work without a
-   * branch here.
+   * The actual emit logic and label set are in the shared helper so the
+   * Stage 8 sweeper can reuse them verbatim — both call sites observe
+   * the same terminal transition and must emit the same metric shape
+   * exactly once (DB-side emit-lock decides the winner). The helper
+   * narrows the status to the terminal subset; callers feed only
+   * statuses that have actually passed `isTerminalStatus`.
    */
   private async emitTerminalMetrics(args: {
-    readonly upstreamStatus: 'completed' | 'failed' | 'queued' | 'in_progress' | 'timeout';
+    readonly upstreamStatus: 'completed' | 'failed' | 'timeout';
     readonly authSource: 'jwt' | 'api_key';
     readonly provider: string;
     readonly createdAt: Date;
     readonly completedAt: Date;
     readonly requestId: RequestId;
   }): Promise<void> {
-    const won = await this.requestsRepo.acquireMetricEmitLock(args.requestId);
-    if (!won) return;
-
-    const labels = {
+    await emitTerminalMetricsIfFirst({
+      repo: this.requestsRepo,
+      metrics: this.metrics,
+      requestId: args.requestId,
       provider: args.provider,
       status: args.upstreamStatus,
-      auth_source: args.authSource,
-    };
-    this.metrics.inc('gateway_requests_total', labels);
-
-    // Histogram labels are a subset (no auth_source) — auth_source
-    // belongs on the counter for rate breakdowns but not on the
-    // duration distribution where it would bloat the bucket count
-    // without adding insight.
-    const durationSec = Math.max(0, (args.completedAt.getTime() - args.createdAt.getTime()) / 1000);
-    this.metrics.observe('gateway_request_duration_seconds', durationSec, {
-      provider: args.provider,
-      status: args.upstreamStatus,
+      authSource: args.authSource,
+      createdAt: args.createdAt,
+      completedAt: args.completedAt,
     });
   }
 

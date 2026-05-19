@@ -1,4 +1,5 @@
 import { type ProjectId, toProjectId, toRequestId } from '@ai-gateway/shared';
+import { eq } from 'drizzle-orm';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { projects } from '../db/schema/projects.js';
 import { requests } from '../db/schema/requests.js';
@@ -277,6 +278,251 @@ describe.skipIf(!POSTGRES_TEST_URL)('RequestsRepo (integration)', () => {
         toRequestId('22222222-2222-2222-2222-222222222222'),
       );
       expect(won).toBe(false);
+    });
+  });
+
+  describe('findStaleInFlight', () => {
+    // The sweeper's selection contract — three filters, ordered by
+    // created_at ASC, capped by `limit`. Each `it` here pins exactly
+    // one branch of the WHERE clause; combining branches would mask
+    // which filter is the load-bearing one in a regression.
+
+    async function insertWithTimes(opts: {
+      projectId: ProjectId;
+      status?: 'queued' | 'in_progress' | 'completed' | 'failed' | 'timeout';
+      createdAt?: Date;
+      lastPolledAt?: Date | null;
+    }): Promise<string> {
+      // Drizzle insert + a follow-up raw UPDATE for created_at /
+      // last_polled_at because both columns have NOT NULL DEFAULT
+      // semantics that the insert path doesn't override. Tests need
+      // explicit timestamps to exercise the sweep window.
+      const inserted = await repo.insert({
+        projectId: opts.projectId,
+        ...validBase(),
+        status: opts.status ?? 'queued',
+      });
+      if (opts.createdAt !== undefined || opts.lastPolledAt !== undefined) {
+        await db.db
+          .update(requests)
+          .set({
+            ...(opts.createdAt !== undefined ? { createdAt: opts.createdAt } : {}),
+            ...(opts.lastPolledAt !== undefined ? { lastPolledAt: opts.lastPolledAt } : {}),
+          })
+          .where(eq(requests.id, inserted.id));
+      }
+      return inserted.id;
+    }
+
+    it('selects only in-flight statuses (queued / in_progress)', async () => {
+      // Terminal rows must never appear in the sweep — the sweeper
+      // would otherwise re-trigger metric emission paths on
+      // already-closed requests.
+      const old = new Date('2026-05-15T00:00:00Z');
+      const idQueued = await insertWithTimes({
+        projectId: projectA,
+        status: 'queued',
+        createdAt: old,
+      });
+      const idInProgress = await insertWithTimes({
+        projectId: projectA,
+        status: 'in_progress',
+        createdAt: old,
+      });
+      await insertWithTimes({
+        projectId: projectA,
+        status: 'completed',
+        createdAt: old,
+      });
+      await insertWithTimes({
+        projectId: projectA,
+        status: 'failed',
+        createdAt: old,
+      });
+      await insertWithTimes({
+        projectId: projectA,
+        status: 'timeout',
+        createdAt: old,
+      });
+
+      const stale = await repo.findStaleInFlight({
+        createdBefore: new Date('2026-05-19T00:00:00Z'),
+        lastPolledBefore: new Date('2026-05-19T00:00:00Z'),
+        limit: 50,
+      });
+      const ids = stale.map((r) => r.id).sort();
+      expect(ids).toEqual([idInProgress, idQueued].sort());
+    });
+
+    it('excludes rows that are NEWER than createdBefore (route still owns them)', async () => {
+      // Pin: a fresh submission (created 1 minute ago) should not
+      // appear in the sweep — the route's sync-poll is handling it.
+      const fresh = new Date('2026-05-19T07:59:00Z');
+      const old = new Date('2026-05-19T07:30:00Z');
+      const oldId = await insertWithTimes({
+        projectId: projectA,
+        createdAt: old,
+      });
+      await insertWithTimes({
+        projectId: projectA,
+        createdAt: fresh,
+      });
+
+      const stale = await repo.findStaleInFlight({
+        createdBefore: new Date('2026-05-19T07:50:00Z'),
+        lastPolledBefore: new Date('2026-05-19T08:00:00Z'),
+        limit: 50,
+      });
+      expect(stale.map((r) => r.id)).toEqual([oldId]);
+    });
+
+    it("excludes rows polled recently (don't re-hit fal inside its own re-poll window)", async () => {
+      const created = new Date('2026-05-19T06:00:00Z');
+      const recentPoll = new Date('2026-05-19T07:59:00Z');
+      const oldPoll = new Date('2026-05-19T07:00:00Z');
+
+      const oldPolledId = await insertWithTimes({
+        projectId: projectA,
+        createdAt: created,
+        lastPolledAt: oldPoll,
+      });
+      await insertWithTimes({
+        projectId: projectA,
+        createdAt: created,
+        lastPolledAt: recentPoll,
+      });
+
+      const stale = await repo.findStaleInFlight({
+        createdBefore: new Date('2026-05-19T07:50:00Z'),
+        lastPolledBefore: new Date('2026-05-19T07:55:00Z'),
+        limit: 50,
+      });
+      expect(stale.map((r) => r.id)).toEqual([oldPolledId]);
+    });
+
+    it('always includes never-polled rows (last_polled_at IS NULL passes regardless of threshold)', async () => {
+      // Pin: never-polled rows must NEVER be excluded by the
+      // last_polled_at filter — otherwise the very first sweep
+      // window would skip every fresh row that managed to age past
+      // createdBefore without being polled.
+      const created = new Date('2026-05-19T06:00:00Z');
+      const id = await insertWithTimes({
+        projectId: projectA,
+        createdAt: created,
+        lastPolledAt: null,
+      });
+      const stale = await repo.findStaleInFlight({
+        createdBefore: new Date('2026-05-19T07:50:00Z'),
+        lastPolledBefore: new Date('2026-05-19T07:55:00Z'),
+        limit: 50,
+      });
+      expect(stale.map((r) => r.id)).toEqual([id]);
+    });
+
+    it('orders by created_at ASC (oldest stale first)', async () => {
+      // Under burst, the oldest stuck row should be at index 0. Pin
+      // so a future refactor (e.g. switching to id-order or
+      // last_polled_at-ASC) is a loud regression.
+      const created1 = new Date('2026-05-19T01:00:00Z');
+      const created2 = new Date('2026-05-19T02:00:00Z');
+      const created3 = new Date('2026-05-19T03:00:00Z');
+      const id1 = await insertWithTimes({ projectId: projectA, createdAt: created1 });
+      const id3 = await insertWithTimes({ projectId: projectA, createdAt: created3 });
+      const id2 = await insertWithTimes({ projectId: projectA, createdAt: created2 });
+
+      const stale = await repo.findStaleInFlight({
+        createdBefore: new Date('2026-05-19T07:00:00Z'),
+        lastPolledBefore: new Date('2026-05-19T07:00:00Z'),
+        limit: 50,
+      });
+      expect(stale.map((r) => r.id)).toEqual([id1, id2, id3]);
+    });
+
+    it('enforces the limit (truncates result set)', async () => {
+      // Hard-cap pin per ARCHITECTURE.md §10.4 — if this test fails
+      // because someone removed the LIMIT clause, the sweeper would
+      // try to process every stale row in one tick which is exactly
+      // the failure mode the cap defends against.
+      const created = new Date('2026-05-19T01:00:00Z');
+      for (let i = 0; i < 5; i++) {
+        await insertWithTimes({ projectId: projectA, createdAt: created });
+      }
+      const stale = await repo.findStaleInFlight({
+        createdBefore: new Date('2026-05-19T07:00:00Z'),
+        lastPolledBefore: new Date('2026-05-19T07:00:00Z'),
+        limit: 2,
+      });
+      expect(stale).toHaveLength(2);
+    });
+
+    it('returns empty array when nothing matches (sweeper short-circuit)', async () => {
+      // Empty selection → job emits status='skipped' with reason
+      // 'nothing_to_do'. Verified at the job layer, but the repo
+      // contract is also pinned here.
+      await insertWithTimes({
+        projectId: projectA,
+        createdAt: new Date('2026-05-19T07:55:00Z'),
+      });
+      const stale = await repo.findStaleInFlight({
+        createdBefore: new Date('2026-05-19T07:50:00Z'),
+        lastPolledBefore: new Date('2026-05-19T08:00:00Z'),
+        limit: 50,
+      });
+      expect(stale).toEqual([]);
+    });
+
+    it('joins project.fal_api_key into the projection (override resolution without N+1)', async () => {
+      // The sweeper resolves apiKey = project.falApiKey ?? defaultFalApiKey
+      // for each row. JOINing here avoids a per-row SELECT projects
+      // — the test pins that the column actually rides along on the
+      // result row.
+      await db.db
+        .update(projects)
+        .set({ falApiKey: 'project-A-override-key' })
+        .where(eq(projects.id, projectA));
+
+      await insertWithTimes({
+        projectId: projectA,
+        createdAt: new Date('2026-05-19T01:00:00Z'),
+      });
+      await insertWithTimes({
+        projectId: projectB,
+        createdAt: new Date('2026-05-19T01:00:00Z'),
+      });
+
+      const stale = await repo.findStaleInFlight({
+        createdBefore: new Date('2026-05-19T07:00:00Z'),
+        lastPolledBefore: new Date('2026-05-19T07:00:00Z'),
+        limit: 50,
+      });
+      const byProject = new Map(stale.map((r) => [r.projectId, r.projectFalApiKey]));
+      expect(byProject.get(projectA)).toBe('project-A-override-key');
+      // Project B never had fal_api_key set → NULL → sweeper falls
+      // back to the env default.
+      expect(byProject.get(projectB)).toBeNull();
+    });
+
+    it('returns branded ids (RequestId, ProjectId) for type-safe downstream use', async () => {
+      // Brand pin: ensures repo doesn't accidentally regress to raw
+      // string ids that callers would have to manually brand at
+      // every consumption site.
+      await insertWithTimes({
+        projectId: projectA,
+        createdAt: new Date('2026-05-19T01:00:00Z'),
+      });
+      const [stale] = await repo.findStaleInFlight({
+        createdBefore: new Date('2026-05-19T07:00:00Z'),
+        lastPolledBefore: new Date('2026-05-19T07:00:00Z'),
+        limit: 50,
+      });
+      // toProjectId / toRequestId are nominal brands — equality with
+      // the branded string still works at runtime, type is exercised
+      // by the cast assertions in the import line at the top of this
+      // file. We just verify the shape is intact.
+      expect(typeof stale?.id).toBe('string');
+      expect(typeof stale?.projectId).toBe('string');
+      expect(stale?.id).toMatch(/^[0-9a-f-]{36}$/);
+      expect(stale?.projectId).toBe(projectA);
     });
   });
 

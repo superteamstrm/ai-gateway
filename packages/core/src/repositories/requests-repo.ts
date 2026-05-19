@@ -1,7 +1,14 @@
-import { type ProjectId, ProviderError, type RequestId } from '@ai-gateway/shared';
-import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
+import {
+  type ProjectId,
+  ProviderError,
+  type RequestId,
+  toProjectId,
+  toRequestId,
+} from '@ai-gateway/shared';
+import { and, asc, eq, inArray, isNull, lt, or, sql } from 'drizzle-orm';
 import type { DbClient } from '../db/client.js';
 import type * as schema from '../db/schema/index.js';
+import { projects } from '../db/schema/projects.js';
 import { type NewRequestRow, type RequestRow, requests } from '../db/schema/requests.js';
 
 /**
@@ -33,6 +40,63 @@ export interface UpdateStatusInput {
   readonly completedAt?: Date;
   /** Stamped on every poll, terminal or not. */
   readonly lastPolledAt: Date;
+}
+
+/**
+ * Projection returned by `findStaleInFlight` for the Stage 8 sweeper.
+ *
+ * Includes a JOIN onto `projects` for `projectFalApiKey` so the sweeper
+ * can resolve the per-project key override without an N+1 fetch loop
+ * (one batch SELECT per tick instead of `limit + 1` queries).
+ *
+ * Columns excluded vs `RequestRow`:
+ *
+ * - `response_url`, `provider_metadata`, `metric_emitted_at` — sweeper
+ *   doesn't read them on the per-row branch; `acquireMetricEmitLock`
+ *   queries `metric_emitted_at` itself, and `response_url` is only used
+ *   when fetching results (sweeper polls status, not result).
+ * - `model` — used only for log payloads, which can resolve it later
+ *   from the row via a separate SELECT if forensics need it. Keeping
+ *   the sweeper's projection narrow trims memory under burst.
+ */
+export interface StaleRequest {
+  readonly id: RequestId;
+  readonly projectId: ProjectId;
+  /** `projects.fal_api_key`. NULL → caller falls back to env default. */
+  readonly projectFalApiKey: string | null;
+  readonly provider: string;
+  /** Original status URL from the provider — passed verbatim back to it. */
+  readonly statusUrl: string;
+  readonly authSource: 'jwt' | 'api_key';
+  readonly createdAt: Date;
+  /** NULL if the row has never been polled (fresh submit). */
+  readonly lastPolledAt: Date | null;
+}
+
+export interface FindStaleInFlightInput {
+  /**
+   * Upper bound on `created_at`. Rows newer than this are excluded
+   * — the route's sync-poll path is expected to handle them, and the
+   * sweeper deliberately stays out of the hot window to keep
+   * Stage 5 cache benefits intact (§10.4 "primary path остаётся
+   * route'ом").
+   */
+  readonly createdBefore: Date;
+  /**
+   * Upper bound on `last_polled_at`. Rows that were polled more
+   * recently than this are excluded — keeps the sweeper from
+   * hammering fal with repeats inside its own re-poll window.
+   * `NULL` `last_polled_at` always passes (never-polled rows are
+   * always eligible).
+   */
+  readonly lastPolledBefore: Date;
+  /**
+   * Hard cap per tick. Per ARCHITECTURE.md §10.4: bumping this
+   * requires investigating root cause first — a backlog of 50+ stale
+   * requests usually means something else broke. Default callers
+   * should pass 50.
+   */
+  readonly limit: number;
 }
 
 export interface RequestsRepo {
@@ -72,6 +136,28 @@ export interface RequestsRepo {
    * Stage 8 sweeper.
    */
   updateStatusAndPolled(input: UpdateStatusInput): Promise<boolean>;
+
+  /**
+   * Scans for in-flight requests that the Stage 8 sweeper should
+   * re-poll. See `FindStaleInFlightInput` for the filter contract
+   * and ARCHITECTURE.md §10.4 for the row-selection SQL.
+   *
+   * Includes a JOIN onto `projects` for the per-project `fal_api_key`
+   * override so the sweeper can resolve credentials without an N+1
+   * follow-up. JOIN type is INNER because every request has a
+   * required project FK; orphan rows are impossible (FK is RESTRICT
+   * on project delete).
+   *
+   * Ordered by `created_at ASC` to prioritize the oldest stale
+   * requests — under burst, the most-stuck rows get attention first.
+   *
+   * **Hard cap on `limit`** (ARCHITECTURE.md §10.4): if you find
+   * yourself bumping this beyond 50, investigate WHY there are
+   * suddenly so many stale rows before tuning the cap. See TODO #28
+   * for the composite-index migration that becomes load-bearing
+   * once the working set exceeds ~100k in-flight rows.
+   */
+  findStaleInFlight(input: FindStaleInFlightInput): Promise<StaleRequest[]>;
 
   /**
    * Atomic single-writer lock for terminal-event metric emission.
@@ -138,6 +224,58 @@ export function createRequestsRepo(client: RequestsRepoDbClient): RequestsRepo {
         .where(and(eq(requests.id, input.id), inArray(requests.status, ['queued', 'in_progress'])))
         .returning({ id: requests.id });
       return result.length > 0;
+    },
+
+    async findStaleInFlight(input) {
+      // Triple filter (ARCHITECTURE.md §10.4):
+      //   - status IN ('queued','in_progress')  → only stuck rows
+      //   - created_at < createdBefore          → skip fresh submits the
+      //                                            route is already
+      //                                            handling synchronously
+      //   - last_polled_at IS NULL OR < ...     → don't re-hit fal too
+      //                                            soon (never-polled
+      //                                            rows always pass)
+      //
+      // ORDER BY created_at ASC + LIMIT means the oldest stale row
+      // wins the slot when the working set exceeds `limit` per tick.
+      //
+      // INNER JOIN onto projects is safe because the FK is RESTRICT on
+      // project delete — a request without a project can't exist.
+      const rows = await client.db
+        .select({
+          id: requests.id,
+          projectId: requests.projectId,
+          projectFalApiKey: projects.falApiKey,
+          provider: requests.provider,
+          statusUrl: requests.statusUrl,
+          authSource: requests.authSource,
+          createdAt: requests.createdAt,
+          lastPolledAt: requests.lastPolledAt,
+        })
+        .from(requests)
+        .innerJoin(projects, eq(requests.projectId, projects.id))
+        .where(
+          and(
+            inArray(requests.status, ['queued', 'in_progress']),
+            lt(requests.createdAt, input.createdBefore),
+            or(isNull(requests.lastPolledAt), lt(requests.lastPolledAt, input.lastPolledBefore)),
+          ),
+        )
+        .orderBy(asc(requests.createdAt))
+        .limit(input.limit);
+
+      // Brand the raw strings on the way out so callers get typed ids
+      // without sprinkling toRequestId / toProjectId at every site.
+      return rows.map((r) => ({
+        id: toRequestId(r.id),
+        projectId: toProjectId(r.projectId),
+        projectFalApiKey: r.projectFalApiKey,
+        provider: r.provider,
+        statusUrl: r.statusUrl,
+        authSource: r.authSource,
+        createdAt: r.createdAt,
+        lastPolledAt: r.lastPolledAt,
+      }));
     },
 
     async acquireMetricEmitLock(id) {
