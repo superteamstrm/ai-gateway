@@ -486,9 +486,197 @@ Content-Type: image/png
 
 ### 6.6 Stats
 
+`GET /v1/stats/me?period=<24h|7d|30d>` — per-project usage
+summary over a sliding time window ending at request time.
+Stage 10 ships this endpoint; subsequent stages add per-model
+deep dives + admin views.
+
+#### Request contract
+
+  - **Auth**: standard auth-plugin scope. Both Firebase JWT
+    (mobile clients) and `agw_live_*` API key (backends)
+    accepted. `request.authContext.project.id` is the source
+    of truth for "whose data."
+  - **Query param `period`**: Zod enum `'24h' | '7d' | '30d'`.
+    Default `'24h'` when omitted. **Sliding window** (not
+    calendar-bounded):
+      - `24h` → `[now - 24h, now)`
+      - `7d`  → `[now - 7 days, now)`
+      - `30d` → `[now - 30 days, now)`
+    Sliding matches "what's my usage RIGHT NOW" mental model
+    and avoids edge-case math at UTC-midnight boundaries.
+    JSDoc on the route + service pins this — do NOT confuse
+    with the `reconcile-enter-manual` job which is
+    calendar-bounded UTC (different concern, see §8.4).
+  - **Malformed period** (`?period=foo`, `?period=24`, missing
+    value): 400 `ValidationError` from the Zod schema. The
+    error envelope follows §10.5.
+
+#### Response shape
+
+`Content-Type: application/json`. All money strings are
+Decimal-stringified, never JS floats. snake_case top-level
+fields. Sample:
+
+```json
+{
+  "period": "24h",
+  "period_start_utc": "2026-05-19T15:00:00.000Z",
+  "period_end_utc":   "2026-05-20T15:00:00.000Z",
+  "totals": {
+    "request_count": 1234,
+    "by_status": {
+      "completed": 1100,
+      "failed":    130,
+      "timeout":   4
+    },
+    "total_cost_usd": "12.3400",
+    "unpriced_count": 7
+  },
+  "by_model": [
+    { "model": "fal-ai/flux/dev",      "request_count": 800, "total_cost_usd": "8.0000", "unpriced_count": 0 },
+    { "model": "fal-ai/flux/schnell",  "request_count": 200, "total_cost_usd": "0.6000", "unpriced_count": 2 },
+    { "model": "other",                "request_count": 234, "total_cost_usd": "3.7400", "unpriced_count": 5 }
+  ],
+  "rate_limit": {
+    "current_rpm": 7,
+    "limit_rpm": 60
+  }
+}
 ```
-GET /v1/stats/me?from=2026-05-01&to=2026-05-14
+
+Field semantics (load-bearing):
+
+  - `period_start_utc` / `period_end_utc` — anchor the
+    operator's view of WHICH window the numbers cover.
+    Always ISO-8601 UTC with millisecond precision. Stable
+    across the response for the duration of the cache TTL
+    (60s) — see §6.6 caching below.
+  - `totals.request_count` — count of `request_events` rows
+    in the period for THIS project. Excludes `queued` /
+    `in_progress` (non-terminal); includes `completed` +
+    `failed` + `timeout` (terminal, billable).
+  - `totals.by_status` — same set, broken out. Sum of values
+    in `by_status` equals `request_count` exactly.
+  - `totals.total_cost_usd` — `SUM(cost_usd)` over the
+    period. **NULL values (is_unpriced=1) are excluded from
+    the sum** — they have no cost to add. ClickHouse `SUM`
+    skips NULL natively (decision G).
+  - `totals.unpriced_count` — `SUM(is_unpriced)` for the
+    period. Visibility into how many events couldn't be
+    priced (because pricing for that model wasn't in the
+    table at request time). Operators investigate spikes via
+    SQL on `request_events`.
+  - `by_model[]` — top **10 models by `request_count`**, plus
+    an aggregate `model: "other"` row that rolls up everything
+    beyond top 10. **Ranking is by request_count, NOT
+    cost_usd** — JSDoc pins this; cost-based ranking is
+    out of scope for Stage 10. `cost_usd` is inline per entry
+    for operator visibility, not a sort key.
+  - `rate_limit.current_rpm` — current sliding-window count
+    of requests for this project. **Includes the current
+    `/v1/stats/me` call itself** — the rate-limit plugin
+    runs before this handler, so the consume() entry for
+    THIS request is already in the ZSET when readOnlyCheck
+    reads it. Operator sees "8/60 RPM" which IS reality
+    (their current usage including this fetch). JSDoc
+    inline comment + RateLimitService.readOnlyCheck JSDoc
+    pin this.
+  - `rate_limit.limit_rpm` — effective per-minute limit
+    (`projects.rate_limit_rpm ?? DEFAULT_RPM`).
+
+#### Caching
+
+Single Redis key per (project_id, period) tuple:
+
 ```
+Key:   stats:{projectId}:{period}
+Type:  STRING (JSON-encoded response body)
+TTL:   60 seconds
+```
+
+Cache-miss path: query ClickHouse + readOnlyCheck → assemble
+response → SET with 60s TTL → return. Cache-hit path: just
+return the cached JSON. Stale-up-to-60s is the documented
+acceptable bound (decision B); operators see this latency
+explained in `docs/operator-runbook.md` §"Why stats may seem
+outdated."
+
+Why no per-event invalidation: events arrive at ~1k RPS in
+worst case; invalidating the cache on every write would
+turn the cache into a write-amplifier with worse hit rate
+than a simple TTL. The 60s bound matches the dashboard
+refresh cadence operators actually use (Stage 11 Grafana).
+
+#### Performance
+
+ClickHouse `request_events` is partitioned `PARTITION BY
+toYYYYMM(ts)` and sorted `ORDER BY (project_id, ts)` (see
+§5.2). The stats query:
+
+```sql
+SELECT status, model,
+       count() AS request_count,
+       sum(cost_usd) AS total_cost_usd,
+       sum(is_unpriced) AS unpriced_count
+FROM request_events
+WHERE project_id = {projectId:String}
+  AND ts >= {startDate:DateTime64(3)}
+  AND ts <  {endDate:DateTime64(3)}
+GROUP BY status, model
+ORDER BY request_count DESC
+LIMIT 1000;
+```
+
+hits at most 2 monthly partitions (most often 1 — 24h and
+7d always within one month; 30d crosses a boundary ~once
+per month). The per-partition primary-key prefix
+(`project_id, ts`) means filter + range scan is O(log N)
+per partition. Expected p95 query latency: **< 100ms** at
+30M rows/month total. The Stage 11 SLO will be `< 500ms p99`
+once dashboards are in place.
+
+`LIMIT 1000` is a safety cap — operator-facing projects
+have ≤ 100 distinct models in practice, and the JS
+aggregation downstream takes top 10 anyway. The cap defends
+against a pathological project with thousands of models
+crashing the response builder.
+
+#### Aggregation in JS
+
+ClickHouse returns rows grouped by `(status, model)`. The
+service aggregates in two passes:
+
+  1. **Totals pass**: sum request_count, by_status, total_cost_usd,
+     unpriced_count across all rows. Decimal arithmetic via
+     `decimal.js`.
+  2. **By-model pass**: group rows by `model` (folding status
+     dimension), sort by request_count DESC, take top 10,
+     roll the rest into `model: "other"` with summed counters.
+
+Sort + slice happens in JS for two reasons: (a) JS handles
+Decimal cleanly (CH `sum(Decimal)` is fine, but we add
+multiple sums per model in JS to roll up), (b) we may add
+per-status filtering / display options in future Stages
+without re-querying.
+
+#### Metric emission
+
+Per `/v1/stats/me` call:
+
+  - `gateway_stats_requests_total{period, auth_source}` —
+    counter. Bounded labels: `period ∈ {24h, 7d, 30d}`,
+    `auth_source ∈ {jwt, api_key}` (8 distinct series total,
+    well within cardinality budget).
+  - `gateway_stats_cache_hits_total{period}` — counter,
+    incremented when the response comes from cache. The
+    cache-miss rate (`gateway_stats_requests_total -
+    gateway_stats_cache_hits_total`) is the load on
+    ClickHouse from this endpoint.
+
+No histogram for request latency yet — Stage 11 adds the
+generic `gateway_request_duration_seconds` on the response
+path which covers this route alongside others.
 
 ### 6.7 Health
 
@@ -1216,6 +1404,8 @@ Stage 3 предоставляет `noopMetricsRecorder` (truly no-op, для т
 | `gateway_rate_limit_blocked_total` | `auth_source` | Stage 7 |
 | `gateway_auth_cache_hits_total` | `type` ('jwt'\|'api_key') | Stage 5+ |
 | `gateway_provider_errors_total` | `provider` | Stage 5+ |
+| `gateway_stats_requests_total` | `period` ('24h'\|'7d'\|'30d'), `auth_source` ('jwt'\|'api_key') | Stage 10 (/v1/stats/me) |
+| `gateway_stats_cache_hits_total` | `period` ('24h'\|'7d'\|'30d') | Stage 10 (Redis cache effectiveness) |
 
 **Single-emit guard для terminal-метрик** (`gateway_requests_total`, `gateway_request_duration_seconds`):
 
@@ -1675,7 +1865,126 @@ job implementations differ.
   4 new TODOs are deferred, not blocking).
 
 ### Этап 10: Stats API
-- [ ] `/v1/stats/me`.
+
+`GET /v1/stats/me?period=<24h|7d|30d>` — per-project usage
+summary. See §6.6 for the full contract: request shape,
+sliding-window period semantics, response shape with `totals`
++ `by_status` + `by_model` (top-10 by request_count + 'other'
+rollup) + `rate_limit`, Redis 60s cache, ClickHouse aggregate
+query, in-JS top-N reduction, new metrics in §11.2.
+
+- [ ] D1: docs — this commit. §6.6 rewritten with full contract,
+  response shape sample, caching + performance + aggregation
+  notes. §11.2 adds two metrics
+  (`gateway_stats_requests_total{period, auth_source}` +
+  `gateway_stats_cache_hits_total{period}`). §14 Stage 10
+  checklist (this).
+- [ ] C1: `RateLimitService.readOnlyCheck(projectId, limitRpm)`
+  — second Lua script (`ZREMRANGEBYSCORE` + `ZCARD`, NO
+  `ZADD`) for non-mutating count. Returns `{ currentRpm,
+  limitRpm }`. ZREMRANGEBYSCORE is idempotent cleanup; matches
+  the cleanup the next `consume()` would do anyway. **5–6
+  tests**: returns 0 for unseen project, returns N after N
+  consume calls, does NOT add to ZSET (verified by counting
+  after read-only check), respects per-project limit
+  override, atomic under concurrent consume+check.
+- [ ] C2: `StatsRepo` — new repo
+  `packages/core/src/repositories/stats-repo.ts`.
+  `aggregateByPeriod({ projectId, startDate, endDate }):
+  Promise<readonly StatsRow[]>`. ClickHouse `GROUP BY status,
+  model` with the §6.6 SQL. Branded ids on input. **6–8
+  integration tests** against real CH: empty period, single-
+  model, multi-model + multi-status, NULL cost_usd excluded
+  from sum but counted in unpriced, project isolation
+  (cross-project rows ignored), monthly partition boundary
+  query, `LIMIT 1000` cap doesn't bite at realistic scale.
+- [ ] C3: `StatsService` —
+  `packages/core/src/stats/stats-service.ts`.
+  `getStats({ projectId, period, limitRpm }):
+  Promise<StatsResponse>`. Logic:
+    1. Compute `[startDate, endDate]` from `period` +
+       `clock.now()` (sliding).
+    2. Check Redis cache `stats:{projectId}:{period}` — hit
+       returns JSON.parse + metric inc, exit.
+    3. Parallel `Promise.all`: `statsRepo.aggregateByPeriod`
+       + `rateLimitService.readOnlyCheck`.
+    4. JS aggregate: totals pass (request_count, by_status,
+       total_cost_usd via Decimal.sum, unpriced_count) +
+       by-model pass (group by model, sort DESC by
+       request_count, take top 10, rest into "other").
+    5. Build response, JSON.stringify, SETEX cache 60s,
+       return.
+    Decimal arithmetic everywhere monetary. **~10 unit
+    tests**: top-N + other rollup with various model counts
+    (5, 10, 15), status breakdown sums to request_count,
+    Decimal precision in totals, cache hit short-circuits CH
+    call, cache miss writes the key, parallel fetch doesn't
+    block on slow CH. **PAUSE after C3** — cache + aggregation
+    money-related, operator-visible.
+- [ ] C4: `GET /v1/stats/me` route +
+  `packages/gateway/src/routes/stats/me.ts`. Zod
+  query-param validation (period enum default '24h'). Auth
+  via existing plugin scope; reads
+  `request.authContext.project.id` +
+  `request.authContext.project.rateLimitRpm`. Emits the new
+  metrics. **~10 integration tests** (Fastify inject +
+  mocked StatsService): JWT path, API-key path, default
+  period, malformed period → 400, project isolation (A
+  can't see B's stats), response shape Zod-checked,
+  cache-hit + cache-miss paths.
+- [ ] C5: docs — `docs/operator-runbook.md` adds "Why stats
+  may seem outdated" section (60s TTL explanation +
+  diagnostic: how to read `gateway_stats_cache_hits_total`
+  to know whether the operator hit cache or live data).
+  `docs/observability-recipes.md` adds Stage 10 PromQL
+  recipes (stats endpoint usage rate per period, cache
+  hit-rate, p95 latency once Stage 11 histogram lands).
+- [ ] C6: live e2e (real docker-compose stack smoke). Bring up
+  postgres + redis + clickhouse + gateway. Insert
+  `request_events` rows via raw CH SQL for a test project.
+  curl `/v1/stats/me` with a real API key (created via
+  `pnpm create-api-key`). Verify response shape matches the
+  §6.6 example. Verify second call within 60s hits cache
+  (check `gateway_stats_cache_hits_total` log). Verify
+  `rate_limit.current_rpm` includes the stats-fetch call
+  itself. Not gated by external API (no fal involvement); 
+  this is a real-stack smoke that catches DI / wiring bugs
+  the unit + integration tests miss.
+- [ ] C7: closure docs — §14 marked done, .env.example sync (no
+  new env vars expected — period TTL hardcoded at 60s, cache
+  key prefix hardcoded; if any operator-tunable values
+  emerge during C3, document here), Stage 10 closure
+  report. Acknowledgement section: what shipped vs what was
+  carry-over from Stage 9 (none — Stage 10 was a clean
+  slate per the §14 Stage 9 closure report).
+
+- **Не в Stage 10**: per-model deep-dive endpoints, admin
+  views over other projects' stats, custom date ranges
+  (Stage 13+ if pilot asks), cost-based ranking in
+  `by_model`, per-status filtering, CSV export.
+- **Закрытые до старта C1 решения**:
+  - A. period enum '24h'/'7d'/'30d', default '24h', sliding
+    window NOT calendar-bounded.
+  - B. Redis cache key `stats:{projectId}:{period}` TTL 60s.
+    Stale-up-to-60s acceptable; runbook section in C5
+    explains.
+  - C. `/v1/stats/me` only — admin endpoint out of scope.
+  - D. snake_case response, top-10 by request_count + "other",
+    rate_limit inline with current/limit.
+  - E. One CH SELECT with `GROUP BY status, model`, JS does
+    top-N + "other". Rate-limit separate `readOnlyCheck`,
+    parallel via `Promise.all`.
+  - F. CH monthly partition + `ORDER BY (project_id, ts)`
+    gives <100ms p95 at 30M rows/month (see §6.6 performance).
+  - G. NULL `cost_usd` excluded from sum natively by CH;
+    `unpriced_count` carries visibility (decision G from
+    chat).
+  - H. `readOnlyCheck` adds new Lua script
+    (ZREMRANGEBYSCORE+ZCARD, no ZADD) — atomic cleanup +
+    count without consume side-effect.
+  - **rate_limit.current_rpm INCLUDES the current request**
+    — operator sees their real usage. JSDoc on the response
+    field + the readOnlyCheck method pin this contract.
 
 ### Этап 11: Observability
 - [ ] Prometheus.
