@@ -458,6 +458,62 @@ should bring it back into scope.
 - **Текущий impact**: nil on MVP scale. The 60-RPM cap on members
   means each ZSET is bounded by the limit anyway; the only growth
   vector is project count, which is also bounded.
+- **Stage 8 partial close**: the Scheduler / SCAN-sweeper infra
+  now exists (Scheduler + Job interface). When this TODO triggers,
+  the new sweeper is a `class TrimRateLimitKeysJob implements Job`
+  + `scheduler.schedule(...)` in worker/di.ts — no scheduling
+  primitive to build. Reduces this from a multi-commit Stage to
+  a single commit.
+
+## Worker startup race window (signal handlers not installed)
+
+- **Now**: Stage 8 C4/C5 documents the gap between worker boot and
+  `installSignalHandlers` as acceptable — "до этого SIGTERM
+  прерывает процесс без graceful, это OK, ещё ничего не работает."
+  In normal operation the gap is microseconds and harmless.
+  Validated for current scope: nothing scheduled before signal
+  handlers, eager `pingInfrastructure` is the only async I/O
+  before handlers install, and it bounds at the per-client
+  default timeout.
+- **Trigger**: first restart-loop incident caused by a SIGTERM
+  arriving during the boot window — e.g., a Kubernetes node
+  drain that sends SIGTERM right as the pod's `pingInfrastructure`
+  step runs.
+- **Plan**: install signal handlers BEFORE `pingInfrastructure`,
+  using a `pendingShutdown` flag that defers actual cleanup until
+  deps are constructed. Adds ~10 lines of state machine glue.
+  Worth deferring until the incident shows the gap actually
+  matters in deployment.
+- **Текущий impact**: zero observed. Eager ping (Stage 8 C5) is
+  the only async call in the gap; typical wall-time is <50ms;
+  Kubernetes terminationGracePeriodSeconds is 30s by default
+  so the window is statistically negligible.
+
+## Production builds run TypeScript via tsx (not pre-compiled)
+
+- **Now**: Stage 8 C5 Docker runtime uses `tsx` to execute `.ts`
+  source directly. Workspace packages declare `main` / `exports`
+  pointing at `./src/index.ts` to support dev (`tsx watch`) — and
+  the runtime image preserves that convention rather than building
+  to `dist/index.js`. Trade-off: ~100ms per process startup vs the
+  complexity of dual-resolution `main`/`exports` or a publishConfig
+  rewrite step. Worker / gateway restart only on deploys, not
+  per-request, so the overhead is irrelevant on the hot path.
+- **Trigger**: one of:
+  - cold-start latency becomes user-visible (serverless platform,
+    rolling deploys with strict SLO on time-to-ready).
+  - CI build times explode because tsx re-parses on every container
+    start in test pipelines.
+  - profiling shows tsx adding measurable per-request overhead
+    (would indicate a regression in tsx; investigate first).
+- **Plan**: add an `esbuild` bundle step per entry point —
+  produces a single self-contained `packages/<x>/dist/index.js`
+  with all workspace deps inlined. Dockerfile switches runtime
+  CMD to `node packages/<x>/dist/index.js`. Estimated ~500ms
+  build, 0ms startup. Bundles aren't published — they're
+  Docker-image artifacts.
+- **Текущий impact**: zero in production. The tsx overhead is
+  amortized across a process lifetime measured in hours.
 
 ## Worker multi-process distributed lock
 

@@ -1,5 +1,3 @@
-# syntax=docker/dockerfile:1.7-labs
-#
 # Single image, two entry points (gateway + worker). docker-compose
 # launches each as a separate `command:` override.
 #

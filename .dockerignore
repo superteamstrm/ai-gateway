@@ -36,7 +36,8 @@ docker-compose.yml
 docker-compose.*.yml
 .dockerignore
 ops/
-scripts/
+# scripts/ is a workspace package, not a generic helpers dir —
+# it must be in the image because pnpm-lock.yaml expects it.
 
 # Logs and caches
 *.log

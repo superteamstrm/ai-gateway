@@ -1216,14 +1216,14 @@ GitHub Actions:
 
 Dashboards (Stage 11) рисуют ratio of statuses per job_name.
 
-- [ ] D1: docs — §10.4 expansion (row-selection, per-row outcomes, job-level result), §11.2 new worker metrics, §14 checklist (this commit).
-- [ ] C1: `packages/core/src/jobs/` scaffolding — `Job` interface (`{ name, run() }` returning `JobResult`), `Scheduler` primitive (setInterval-based, per-job in-flight mutex против overlap, consecutive-failure counter с warn-log 'job_continuously_failing' при >5 fail подряд для Stage 11 alert hook, exception catch → status='fail', metric emission per tick).
-- [ ] C2: `flush-stats-job.ts` — thin wrapper над `ClickHouseStatsWriter.drainOnce()` (Stage 3). Loop until empty OR per-tick wall-time cap (30s) OR maxIterations bound. JSDoc invariant: при burst scheduler interval effectively bypassed (loop drains until empty), это intentional — empty-buffer guarantee стоит дороже cadence regularity.
-- [ ] C3: `poll-stale-jobs-job.ts` + new `RequestsRepo.findStaleInFlight` query. Per-row branch (timeout shortcut / terminal transition + emit-lock / polled / error). **Critical regression test**: "race — sweeper and route both observe transition → exactly one metric emit" pins the `acquireMetricEmitLock` infrastructure across both call sites.
-- [ ] C4: worker entry point — `packages/worker/src/index.ts` mirrors gateway's shape. `config.ts` adds `WORKER_FLUSH_STATS_INTERVAL_MS=5000`, `WORKER_POLL_STALE_INTERVAL_MS=300000`. `di.ts` builds db + redis + clickhouse + repos + provider + statsWriter + jobs + scheduler.
-- [ ] C5: `Dockerfile` (multi-stage, builds all packages) + `docker-compose.yml` worker service (same image as gateway, `command:` differs).
-- [ ] C6: integration tests for scheduler+jobs lifecycle, graceful shutdown drains in-flight tick.
-- [ ] C7: live e2e (gated FAL_LIVE_TEST=1) — sweeper picks up real stuck request, polls fal, updates row. **Additional test**: "marks ancient request (>1h) as timeout without fal call" pins the timeout-shortcut branch.
+- [x] D1: docs — §10.4 expansion (row-selection, per-row outcomes, job-level result), §11.2 new worker metrics, §14 checklist.
+- [x] C1: `packages/core/src/jobs/` scaffolding — `Job` interface, `Scheduler` primitive (setInterval-based, per-job in-flight mutex, consecutive-failure counter with warn-log 'job_continuously_failing' at >5, exception catch → status='fail', metric emission per tick). 18 tests.
+- [x] C2: `flush-stats-job.ts` — thin wrapper over `ClickHouseStatsWriter.drainOnce`. Loops until empty OR wall-time cap OR maxIterations cap (per C4 review). JSDoc invariant on empty-buffer > cadence regularity. 24 unit tests.
+- [x] C3: `poll-stale-jobs-job.ts` + `RequestsRepo.findStaleInFlight` + shared `emitTerminalMetricsIfFirst` helper (extracted from QueueService so both route + sweeper emit identical labels). Race regression test pinned at unit AND integration layers. 18 unit + 10 integration tests (incl. disabled-project regression pin).
+- [x] C4: worker entry point — config.ts (Zod, all WORKER_* defaults from `WORKER_DEFAULTS`), di.ts (`WorkerDeps` reuses core `ShutdownLifecycle`), index.ts (top-level try/catch + eager parallel `pingInfrastructure` per C4 review). Extracted lifecycle primitives (drain helper + signal handler) to `packages/core/src/lifecycle/` so gateway becomes a thin adapter. 18 worker tests.
+- [x] C5: `Dockerfile` (single image, two entry points via `command:` override; tsx in runtime per the `main: ./src/index.ts` convention) + `docker-compose.yml` gateway + worker services with `depends_on: condition: service_healthy`.
+- [x] C6: integration tests for both jobs against real Postgres + real ClickHouse + ioredis-mock. Race-test integration pin: 20 parallel `acquireMetricEmitLock` calls → exactly one wins under real MVCC.
+- [x] C7: live e2e (`FAL_LIVE_TEST=1`) — real fal submit → backdate row → sweeper picks up, polls fal, marks terminal, emits metric exactly once. Additional ancient-row test: stub provider that throws on call, sweeper still marks `timeout` (proves no fal call). Both pass. `docker compose up -d` validated: 1 event LPUSH'd on stats:buffer → drained to ClickHouse within one 5s tick.
 - **Не в Stage 8**: `sync-fal-pricing` / `reconcile-fal-usage` (Stage 9), distributed-lock multi-process worker (TODO #27), composite index on `findStaleInFlight` query (TODO #28).
 - **Открытые решения** (закрыты до старта C1):
   1. setInterval over node-cron — Stage 9 adds cron alongside.
