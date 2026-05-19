@@ -1548,56 +1548,46 @@ request_ids).
   ARCHITECTURE.md §8.1 / §8.4 / §14 rewritten under the
   manual-workflow truth. **PAUSE — rewrite review.**
 
-- [ ] C5: `SyncFalPricingFromCsvJob`. Takes CSV file path (operator
-  downloads from fal dashboard, converts to CSV). Zod-validates
-  columns `(provider, model, unit, unit_price_usd)`, upserts via
+- [x] C5: `SyncFalPricingFromCsvJob` + hand-written CSV parser.
+  Takes CSV path, Zod-validates rows, upserts via
   `pricingRepo.upsertAutoRow`. **NOT scheduled — CLI-triggered
-  only** (`pnpm sync:pricing-from-csv <path>`). Per-row outcome
-  printed + JSON summary at end. Manual rows never touched
-  (immutability invariant from D1 decision I survives the pivot).
-  **Tests**: valid CSV upserts correct rows; malformed CSV
-  rejected with per-row diagnostic; empty CSV (header only)
-  → `outcome: 'nothing_to_do'`; duplicate `(provider, model,
-  unit)` rows in same CSV → rejected; unknown column headers
-  → rejected. ~10 tests.
-- [ ] C6: `docs/operator-runbook.md` — detailed monthly cadence
-  steps (download invoice → convert to CSV → run
-  sync:pricing-from-csv → verify summary). Concrete SQL
-  examples for manual override INSERTs (with `source='manual'`).
-  Troubleshooting section: "drift > 5% — что делать"
-  (investigate per-model breakdown, compare CSV vs current
-  rows, decide whether to override or accept), "fal invoice
-  doesn't match dashboard" (re-download, check date range
-  boundaries). Plus the CLI for C7 (reconcile:enter-manual)
-  documented here.
-- [ ] C7: `ReconcileFromManualEntryJob`. Operator CLI:
-  `pnpm reconcile:enter-manual <YYYY-MM-DD> <fal-billed-usd>`.
-  Job aggregates gateway-side via `SELECT sum(cost_usd) FROM
-  request_events WHERE ts >= startDate AND ts < endDate`
-  (ClickHouse), classifies drift via 3-level threshold,
-  persists to `billing_reconciliation` via `upsertByPeriod`,
-  emits structured log alert per level. **Tests**: silent /
-  moderate / significant drift levels; `fal_billed=0 +
-  gateway_recorded=0` → silent; `fal_billed=0 +
-  gateway_recorded>0` → drift_percent NULL + 'significant';
-  ClickHouse query failure → job.status='fail'; missing
-  manual entry args → CLI rejects before job runs;
-  period-date idempotency (re-run same period overwrites).
-  ~14 unit tests.
-- [ ] C8: wire C5 + C7 CLI scripts into `packages/scripts/`,
-  add `pnpm sync:pricing-from-csv` and `pnpm
-  reconcile:enter-manual` to root package.json. **NOT
-  scheduled** — no cron entries in worker/di.ts. F1 catchup
-  removed (no auto sync to catch up to). Stage 9 worker
-  surface stays at Stage 8 size (flush-stats + poll-stale only).
+  only**. Per-row outcomes (`inserted`/`updated`/`unchanged`/
+  `row_rejected`). Manual rows never touched. **Duplicate
+  handling: REJECT BOTH** (post-review change from initial
+  "first wins") — money-related data warrants conservative
+  semantic. 33 tests (17 parser unit + 16 integration).
+- [x] C6: `docs/operator-runbook.md` — 6 detailed sections
+  (monthly cadence steps with shell + SQL examples, CSV format
+  spec, 7 common error remediation guides, manual SQL override
+  templates with read-preference SQL, drift troubleshooting
+  with 3 concrete causes, where-to-find-logs with event tags +
+  PromQL placeholders). Plus `README.md` documentation map.
+  CLI smoke test scripts/sync-pricing-from-csv.test.ts (4
+  tests via child_process spawn).
+- [x] C7: `ReconcileFromManualEntryJob` + CLI. CLI:
+  `pnpm reconcile:enter-manual <YYYY-MM-DD> <fal-billed-usd>
+  [--note "..."]`. ClickHouse aggregate over `request_events`
+  with status filter (`completed`/`failed`/`timeout` —
+  billable; `queued`/`in_progress` excluded). 3-level drift
+  threshold (silent <1%, moderate 1-5%, significant >5%).
+  **Idempotency-with-history** (variant B): re-runs preserve
+  previous snapshot in `details.history[]` audit array.
+  `details` JSONB shape pinned: `{ source: 'manual_cli',
+  entered_at, cli_version, operator_note?, history?: [...] }`.
+  CLI exit codes: 0/1/2 differentiating success / transient
+  infra / permanent operator error. ATTENTION block for
+  significant drift. 20 tests (14 job integration + 6 CLI smoke
+  + 3 polish tests for ATTENTION/no-ATTENTION/env-missing).
+- [x] C8: CLI registration confirmation. `pnpm sync:pricing-from-csv`
+  + `pnpm reconcile:enter-manual` aliases at root + scripts/
+  package. **`worker/di.ts` unchanged** — no scheduled C5/C7
+  jobs, no F1 catchup (per pivot). Registration-chain smoke
+  test scripts/cli-registration.test.ts (2 tests).
 - ~~C9: live e2e~~ — **REMOVED**. No fal API to call live;
   CSV-fixture tests in C5 + ClickHouse integration tests in
   C7 cover end-to-end behavior at the layer that matters.
-- [ ] C10: closure docs — Stage 9 §14 marked done, .env.example
-  sync (no new env vars actually — all the cron / drift-percent
-  vars from D1 are removed in C8), Stage 9 closure report
-  explicitly acknowledging the **scope shift** (not an
-  "achievement summary" — what got cut and why).
+- [x] C10: closure docs — this commit. §14 checklist marked
+  done, Stage 9 closure report appended below.
 
 - **Не в Stage 9 (после pivot)**: всё что зависело от fal API —
   automated price sync, automated usage reconcile, orphan
@@ -1622,6 +1612,67 @@ request_ids).
   | I | `source='manual'` immutability | **SURVIVED** | `pricingRepo.upsertAutoRow` hard-codes `source='auto'`; manual rows physically unreachable from sync. Test pin "manual row coexists and is NEVER touched by upsertAutoRow" already in pricing-repo.test.ts.
 
   Tally: **5 SURVIVED, 2 REVISED, 4 CUT** (out of 11 numbered items — F1 and F3 counted separately).
+
+#### Stage 9 closure report
+
+**Pivot acknowledgement.** D1 designed automated cron-driven
+`SyncFalPricingJob` + `ReconcileFalUsageJob` consuming fal's
+Pricing + Usage APIs. C4 real-curl discovery (2026-05-19)
+proved fal does NOT publicly expose those APIs at any URL or
+auth scheme. Stage 9 shipped operator-curated manual workflow
+instead — CSV import for pricing, CLI manual entry for
+billing reconciliation. The schema + repo work from C2/C3 is
+correct for both manual and future-automated paths; only the
+job implementations differ.
+
+**Stage 9 final stats:**
+
+  - 17 commits (D1 + C1 + C1-polish + C2 + C2-polish + C3 +
+    C3-polish + C4-discovery + C4-pivot + C4-inline-fixes +
+    C5 + C6 + C7-followup-Lesson6 + C7 + C7-polish + C8 + C10)
+  - **848 tests pass** (was 754 at start of Stage 9, +94 net)
+  - Lint + typecheck clean (4 pre-existing errors only)
+  - 4 new TODOs (#34 cron dual-dep cleanup, #38 PromQL recipes
+    moved to Stage 11, #39 lexicographic source ordering, #40
+    fal Pricing/Usage API when available, #41 history[] growth)
+  - 4 new integration-lessons entries (Lesson 5 fal-API-not-exists,
+    Lesson 6 vitest-CJS-interop, Lesson 7 CH-INSERT-batching,
+    Lesson 8 null-vs-undefined-default)
+
+**Original D1 plan vs shipped reality:**
+
+  | Element | D1 plan | Shipped | Status |
+  |---|---|---|---|
+  | `Scheduler.scheduleCron` (C1) | Cron primitive for daily jobs | ✅ Ships in core/jobs/scheduler.ts; JSDoc marks "currently unused, reserved for future" | SURVIVED, as reserved |
+  | `billing_reconciliation` table + repo (C2) | Store automated reconcile results | ✅ Table + repo + Zod schema; `details.history[]` added in C7 for manual re-runs | SURVIVED |
+  | `pricing` side-channel PK (C3) | Manual/auto coexistence for automated sync | ✅ Migrated; PricingRepo extensions ship | SURVIVED |
+  | `SyncFalPricingJob` (C5) | Cron-driven fal Pricing API fetch | 🔄 `SyncFalPricingFromCsvJob` instead — CLI-triggered CSV import | PIVOTED |
+  | `ReconcileFalUsageJob` (C7) | Cron-driven fal Usage API reconcile + orphan detection | 🔄 `ReconcileFromManualEntryJob` instead — operator enters fal-billed manually via CLI, ClickHouse aggregate computes drift | PIVOTED (orphan detection dropped) |
+  | C9 live e2e | Gated test against real fal Account API | ❌ Removed — no API to call live | CUT |
+  | `FalAccountProvider` | New provider class for pricing + usage | ❌ Never written — no API surface to wrap | CUT |
+  | 4-level pricing drift detection | Automated drift classification on cron tick | ❌ N/A — CSV is operator-curated; any difference is intentional | CUT |
+  | Orphan detection via `requestsRepo.findByExternalIds` | Closes #15 (N≥30 days of zero) | ❌ N/A — no fal Usage API → no list of fal-billed IDs | CUT (#15 stays at Stage 8 partial) |
+  | F1 startup catchup | Worker boot checks `lastSyncAt`, fires sync if stale | ❌ N/A — no scheduled sync to catch up to | CUT |
+  | F3 manual trigger | Backup CLI alongside cron | 🔄 NOW THE PRIMARY PATH | PROMOTED |
+
+**Ready for Stage 10 (Stats API):**
+
+  - Stage 9 introduces NO new gateway routes; the `/v1/stats/me`
+    endpoint Stage 10 will add reads from `request_events` and
+    `billing_reconciliation` — both populated by Stage 8 + Stage
+    9 paths.
+  - `request_events.cost_usd` is the per-request gateway cost
+    (Stage 3 + 5 emit). Aggregations by `project_id` + `ts` are
+    what `/v1/stats/me` consumes.
+  - `billing_reconciliation.drift_*` per day surfaces "our
+    estimate vs fal's invoice" — useful for `/v1/stats/me`'s
+    "estimated cost — actual at month-end" UI copy.
+  - Side-channel pricing (C3) means `getPrice(provider, model)`
+    returns the operator-override price when present; per-request
+    cost stamping in `request_events` already reflects that.
+
+  Stage 10 starts cleanly. No Stage 9 carry-over needed (the
+  4 new TODOs are deferred, not blocking).
 
 ### Этап 10: Stats API
 - [ ] `/v1/stats/me`.
