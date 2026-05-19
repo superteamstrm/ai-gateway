@@ -1,5 +1,17 @@
 export { createApiKeysRepo } from './api-keys-repo.js';
 export type { ActiveApiKey, ApiKeysRepo, ApiKeysRepoDbClient } from './api-keys-repo.js';
+export {
+  BillingReconciliationDetailsSchema,
+  createBillingReconciliationRepo,
+} from './billing-reconciliation-repo.js';
+export type {
+  BillingReconciliation,
+  BillingReconciliationDetails,
+  BillingReconciliationRepo,
+  BillingReconciliationRepoDbClient,
+  DriftLevel,
+  UpsertBillingReconciliationInput,
+} from './billing-reconciliation-repo.js';
 export { createPricingRepo } from './pricing-repo.js';
 export type { PricingRepo, PricingRepoDbClient } from './pricing-repo.js';
 export { createProjectsRepo } from './projects-repo.js';
