@@ -6,12 +6,8 @@ import type { QueueProvider } from '../providers/types.js';
 import { emitTerminalMetricsIfFirst } from '../queue/terminal-metrics.js';
 import { isTerminalStatus } from '../queue/types.js';
 import type { RequestsRepo, StaleRequest } from '../repositories/requests-repo.js';
+import { WORKER_DEFAULTS } from './defaults.js';
 import type { Job, JobResult } from './types.js';
-
-const DEFAULT_STALE_THRESHOLD_MS = 10 * 60 * 1000; // 10 minutes
-const DEFAULT_RE_POLL_THRESHOLD_MS = 5 * 60 * 1000; // 5 minutes
-const DEFAULT_ANCIENT_THRESHOLD_MS = 60 * 60 * 1000; // 1 hour
-const DEFAULT_BATCH_LIMIT = 50;
 
 type Outcome = 'polled' | 'terminated' | 'timeout' | 'error';
 
@@ -158,10 +154,12 @@ export class PollStaleJobsJob implements Job {
     this.clock = options.clock;
     this.logger = options.logger;
     this.metrics = options.metrics ?? noopMetricsRecorder;
-    this.staleThresholdMs = options.staleThresholdMs ?? DEFAULT_STALE_THRESHOLD_MS;
-    this.rePollThresholdMs = options.rePollThresholdMs ?? DEFAULT_RE_POLL_THRESHOLD_MS;
-    this.ancientThresholdMs = options.ancientThresholdMs ?? DEFAULT_ANCIENT_THRESHOLD_MS;
-    this.batchLimit = options.batchLimit ?? DEFAULT_BATCH_LIMIT;
+    this.staleThresholdMs = options.staleThresholdMs ?? WORKER_DEFAULTS.pollStaleStaleThresholdMs;
+    this.rePollThresholdMs =
+      options.rePollThresholdMs ?? WORKER_DEFAULTS.pollStaleRePollThresholdMs;
+    this.ancientThresholdMs =
+      options.ancientThresholdMs ?? WORKER_DEFAULTS.pollStaleAncientThresholdMs;
+    this.batchLimit = options.batchLimit ?? WORKER_DEFAULTS.pollStaleBatchLimit;
   }
 
   async run(): Promise<JobResult> {

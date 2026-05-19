@@ -1,9 +1,8 @@
 import { ValidationError } from '@ai-gateway/shared';
 import type { Logger } from '../observability/logger.js';
 import type { ClickHouseStatsWriter, DrainResult } from '../stats/writer.js';
+import { WORKER_DEFAULTS } from './defaults.js';
 import type { Job, JobResult } from './types.js';
-
-const DEFAULT_WALL_TIME_BUDGET_MS = 30_000;
 
 export interface FlushStatsJobOptions {
   readonly writer: ClickHouseStatsWriter;
@@ -13,11 +12,24 @@ export interface FlushStatsJobOptions {
    * the buffer. The job loops `drainOnce()` until the buffer is
    * empty OR this budget is exceeded; whichever comes first.
    *
-   * Defaults to 30s. MUST be tuned below the worker shutdown grace
-   * period so a SIGTERM-triggered `Scheduler.stop()` doesn't have to
-   * wait the full budget for the in-flight tick to drain.
+   * Defaults to `WORKER_DEFAULTS.flushStatsWallTimeBudgetMs` (30s).
+   * MUST be tuned below the worker shutdown grace period so a
+   * SIGTERM-triggered `Scheduler.stop()` doesn't have to wait the
+   * full budget for the in-flight tick to drain.
    */
   readonly wallTimeBudgetMs?: number;
+  /**
+   * Maximum number of `drainOnce()` calls per tick. Second
+   * deterministic exit condition alongside `wallTimeBudgetMs` —
+   * under sustained burst the wall-time cap alone would let the
+   * loop run thousands of iterations on fast drains. Cap matters
+   * for operator predictability and bounds the worst-case ClickHouse
+   * load per tick.
+   *
+   * Defaults to `WORKER_DEFAULTS.flushStatsMaxIterations` (100).
+   * Operator-tunable via `WORKER_FLUSH_STATS_MAX_ITERATIONS`.
+   */
+  readonly maxIterations?: number;
 }
 
 /**
@@ -60,6 +72,9 @@ export interface FlushStatsJobOptions {
  *       reflects this.
  *     - `truncatedByBudget` — wall-time budget hit before the buffer
  *       drained; events remain queued for the next tick.
+ *     - `truncatedByIterations` — `maxIterations` cap reached; events
+ *       remain queued for the next tick. Both truncation flags can
+ *       be set simultaneously under sustained burst.
  * - `fail` — `drainOnce()` threw an unexpected error. The writer
  *   handles ClickHouse + Redis errors internally; the only path to
  *   here is a programmer bug or the Redis client itself failing on
@@ -72,8 +87,10 @@ export interface FlushStatsJobOptions {
  * - `reEnqueued`        — total events LPUSHed back after CH failure
  * - `lost`              — total events dropped (CH + Redis both failed)
  * - `durationMs`        — wall time of this tick
- * - `truncatedByBudget` — only present (true) when the budget cap
+ * - `truncatedByBudget` — only present (true) when the wall-time cap
  *                         interrupted the loop
+ * - `truncatedByIterations` — only present (true) when the iteration
+ *                         cap interrupted the loop
  * - `reason`            — only present on `skipped`, set to
  *                         `'empty_buffer'` for clarity
  *
@@ -85,18 +102,24 @@ export class FlushStatsJob implements Job {
   private readonly writer: ClickHouseStatsWriter;
   private readonly logger: Logger | undefined;
   private readonly wallTimeBudgetMs: number;
+  private readonly maxIterations: number;
 
   constructor(options: FlushStatsJobOptions) {
-    if (options.wallTimeBudgetMs !== undefined) {
-      if (!Number.isSafeInteger(options.wallTimeBudgetMs) || options.wallTimeBudgetMs < 1) {
+    const validatePositiveInt = (name: string, value: number | undefined): void => {
+      if (value === undefined) return;
+      if (!Number.isSafeInteger(value) || value < 1) {
         throw new ValidationError(
-          `FlushStatsJob: wallTimeBudgetMs must be a positive integer, got ${String(options.wallTimeBudgetMs)}`,
+          `FlushStatsJob: ${name} must be a positive integer, got ${String(value)}`,
         );
       }
-    }
+    };
+    validatePositiveInt('wallTimeBudgetMs', options.wallTimeBudgetMs);
+    validatePositiveInt('maxIterations', options.maxIterations);
+
     this.writer = options.writer;
     this.logger = options.logger;
-    this.wallTimeBudgetMs = options.wallTimeBudgetMs ?? DEFAULT_WALL_TIME_BUDGET_MS;
+    this.wallTimeBudgetMs = options.wallTimeBudgetMs ?? WORKER_DEFAULTS.flushStatsWallTimeBudgetMs;
+    this.maxIterations = options.maxIterations ?? WORKER_DEFAULTS.flushStatsMaxIterations;
   }
 
   async run(): Promise<JobResult> {
@@ -106,6 +129,7 @@ export class FlushStatsJob implements Job {
     let totalReEnqueued = 0;
     let totalLost = 0;
     let truncatedByBudget = false;
+    let truncatedByIterations = false;
 
     while (true) {
       let result: DrainResult;
@@ -153,6 +177,16 @@ export class FlushStatsJob implements Job {
         truncatedByBudget = true;
         break;
       }
+
+      // Iteration cap — second deterministic exit. Under sustained
+      // burst with fast drains (e.g. 500 events / 50ms), the wall-
+      // time cap alone would let this run for thousands of
+      // iterations. The iteration cap bounds worst-case ClickHouse
+      // load per tick to a known number.
+      if (drainCount >= this.maxIterations) {
+        truncatedByIterations = true;
+        break;
+      }
     }
 
     const durationMs = Date.now() - start;
@@ -164,13 +198,18 @@ export class FlushStatsJob implements Job {
       durationMs,
     } as const;
 
-    // Idle path: one drain, all zeros → empty buffer.
+    // Idle path: one drain, all zeros → empty buffer. (Truncation
+    // flags can't have fired on the first iteration — they require
+    // at least one prior progress drain or a budget consumed by the
+    // drain itself; either way `truncatedByBudget` plus iterations==1
+    // is the same skipped path, so we still want skipped here.)
     if (
       drainCount === 1 &&
       totalWritten === 0 &&
       totalReEnqueued === 0 &&
       totalLost === 0 &&
-      !truncatedByBudget
+      !truncatedByBudget &&
+      !truncatedByIterations
     ) {
       return {
         status: 'skipped',
@@ -178,11 +217,15 @@ export class FlushStatsJob implements Job {
       };
     }
 
-    // Any of: retried events, lost events, hit the budget cap → partial.
-    if (totalReEnqueued > 0 || totalLost > 0 || truncatedByBudget) {
+    // Any of: retried events, lost events, hit either truncation cap → partial.
+    if (totalReEnqueued > 0 || totalLost > 0 || truncatedByBudget || truncatedByIterations) {
+      const truncationFlags = {
+        ...(truncatedByBudget ? { truncatedByBudget: true } : {}),
+        ...(truncatedByIterations ? { truncatedByIterations: true } : {}),
+      };
       return {
         status: 'partial',
-        details: truncatedByBudget ? { ...baseDetails, truncatedByBudget: true } : baseDetails,
+        details: { ...baseDetails, ...truncationFlags },
       };
     }
 

@@ -1,14 +1,15 @@
-import type { ClickHouseStatsWriter, Logger, MetricsRecorder } from '@ai-gateway/core';
+import {
+  type Logger,
+  type MetricsRecorder,
+  type ShutdownLifecycle,
+  drainStatsBufferWithTimeout,
+} from '@ai-gateway/core';
 import type { FastifyInstance } from 'fastify';
 
-export interface ShutdownLifecycle {
-  /** Postgres pool. `close()` ends all connections. */
-  readonly db?: { close(): Promise<void> };
-  /** Redis client. `quit()` sends QUIT and closes cleanly. */
-  readonly redis?: { quit(): Promise<unknown> };
-  /** Drains stats:buffer before shutdown. Internal sub-timeout (default 5s). */
-  readonly statsWriter?: Pick<ClickHouseStatsWriter, 'drainOnce'>;
-}
+// Re-export so existing gateway-internal imports of `ShutdownLifecycle`
+// from this module keep working — the type itself lives in core now
+// because the worker shares it (DRY across both process entry points).
+export type { ShutdownLifecycle } from '@ai-gateway/core';
 
 export interface RegisterShutdownHooksOptions {
   readonly lifecycle: ShutdownLifecycle;
@@ -20,11 +21,15 @@ export interface RegisterShutdownHooksOptions {
 const DEFAULT_DRAIN_TIMEOUT_MS = 5_000;
 
 /**
- * Registers Fastify `onClose` hooks for shutdown cleanup.
+ * Registers Fastify `onClose` hooks for shutdown cleanup. Thin
+ * Fastify-specific adapter around the shared core lifecycle pieces:
  *
- * Fastify executes `onClose` hooks in **LIFO order**, so registration order
- * matters. We register `db → redis → statsWriter`, which yields the desired
- * teardown sequence on `app.close()`:
+ * - `ShutdownLifecycle` shape — moved to core, both processes use it.
+ * - `drainStatsBufferWithTimeout` — moved to core, both processes use it.
+ *
+ * The hook-registration order matters: Fastify executes `onClose`
+ * hooks in **LIFO order**, so registering `db → redis → statsWriter`
+ * yields the desired teardown sequence on `app.close()`:
  *
  *   statsWriter.drain  (drain pending events using redis + CH)
  *     ↓
@@ -32,12 +37,10 @@ const DEFAULT_DRAIN_TIMEOUT_MS = 5_000;
  *     ↓
  *   db.close           (close Postgres pool last)
  *
- * Each hook self-handles errors via try/catch — a failure in one hook is
- * logged but does NOT prevent the others from running. The statsWriter
- * hook additionally races its drain against a sub-timeout (default 5s);
- * on timeout, `stats_shutdown_flush_failed_total{reason='timeout'}` is
- * emitted and remaining buffer events are deferred to the next process
- * (they're still in Redis, just not flushed yet).
+ * Each hook self-handles errors via try/catch — a failure in one hook
+ * is logged but does NOT prevent the others from running. The
+ * statsWriter hook delegates to `drainStatsBufferWithTimeout` for
+ * the actual drain logic and timeout race.
  */
 export function registerShutdownHooks(
   app: FastifyInstance,
@@ -72,7 +75,12 @@ export function registerShutdownHooks(
     const writer = lifecycle.statsWriter;
     app.addHook('onClose', async (instance) => {
       try {
-        await drainBufferWithTimeout(writer, drainTimeoutMs, metrics, instance.log as Logger);
+        await drainStatsBufferWithTimeout({
+          writer,
+          timeoutMs: drainTimeoutMs,
+          metrics,
+          logger: instance.log as Logger,
+        });
       } catch (err) {
         instance.log.error(
           { err, source: 'shutdown.stats' },
@@ -80,42 +88,5 @@ export function registerShutdownHooks(
         );
       }
     });
-  }
-}
-
-/**
- * Calls `drainOnce` repeatedly until the buffer is empty or the sub-timeout
- * trips. The sub-timeout protects against a hung Redis/CH connection
- * stalling the whole 15s shutdown budget on a single drain attempt.
- *
- * On timeout: increments `stats_shutdown_flush_failed_total{reason='timeout'}`
- * and returns normally. Caller continues with the next hook (redis.quit,
- * db.close) — events stay in Redis for the next process to pick up.
- */
-async function drainBufferWithTimeout(
-  writer: Pick<ClickHouseStatsWriter, 'drainOnce'>,
-  timeoutMs: number,
-  metrics: MetricsRecorder,
-  logger: Logger,
-): Promise<void> {
-  const signal = AbortSignal.timeout(timeoutMs);
-  const timeoutPromise = new Promise<'timeout'>((resolve) => {
-    signal.addEventListener('abort', () => resolve('timeout'), { once: true });
-  });
-
-  while (!signal.aborted) {
-    const outcome = await Promise.race([writer.drainOnce(), timeoutPromise]);
-    if (outcome === 'timeout') {
-      metrics.inc('stats_shutdown_flush_failed_total', { reason: 'timeout' });
-      logger.warn(
-        { source: 'shutdown.stats', timeoutMs },
-        'StatsWriter drain hit sub-timeout — remaining events deferred to next process',
-      );
-      return;
-    }
-    if (outcome.written === 0 && outcome.reEnqueued === 0 && outcome.lost === 0) {
-      // Buffer empty — done.
-      return;
-    }
   }
 }

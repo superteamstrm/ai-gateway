@@ -521,10 +521,7 @@ describe.skipIf(!POSTGRES_TEST_URL)('RequestsRepo (integration)', () => {
       // `projects.status = 'active'` filter. If someone adds one in
       // the future, this test breaks before the production silent-
       // failure does.
-      await db.db
-        .update(projects)
-        .set({ status: 'disabled' })
-        .where(eq(projects.id, projectA));
+      await db.db.update(projects).set({ status: 'disabled' }).where(eq(projects.id, projectA));
 
       const id = await insertWithTimes({
         projectId: projectA,
