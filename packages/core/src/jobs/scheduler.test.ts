@@ -552,6 +552,33 @@ describe('Scheduler.scheduleCron — node-cron integration (Stage 9 C1)', () => 
     );
   });
 
+  it('cron-parser / node-cron parity — common expression syntaxes accepted by both', () => {
+    // Robustness pin: cron-parser is our fail-fast pre-check; node-
+    // cron's runtime is what actually fires. If the two diverge on
+    // what's valid, we'd see weird failure modes — cron-parser
+    // accepts but node-cron throws inside the schedule() call, or
+    // worse, vice versa where we accept input that never fires.
+    //
+    // This test schedules a job per expression and asserts no throw.
+    // It's defensive; today both libs agree on this set, but if a
+    // future version of either disagrees, this test surfaces the
+    // delta before production sees it.
+    scheduler = new Scheduler();
+    const expressions = [
+      '* * * * *', //         every minute (standard 5-field)
+      '0 6 * * *', //         06:00 daily (our actual pricing-sync)
+      '30 6 * * *', //        06:30 daily (our actual reconcile)
+      '*/15 * * * *', //      every 15 min (step syntax)
+      '0 9-17 * * 1-5', //    business hours Mon-Fri (range + range)
+      '0 0,12 * * *', //      midnight + noon (list)
+      '* * * * * *', //       every second (6-field seconds extension)
+    ];
+    for (const [i, expression] of expressions.entries()) {
+      const job: Job = { name: `parity-${i}`, run: async () => ({ status: 'success' }) };
+      expect(() => scheduler.scheduleCron({ job, expression })).not.toThrow();
+    }
+  });
+
   it('stop() is idempotent across cron + interval mixed entries', async () => {
     scheduler = new Scheduler();
     const job = (name: string): Job => ({ name, run: async () => ({ status: 'success' }) });

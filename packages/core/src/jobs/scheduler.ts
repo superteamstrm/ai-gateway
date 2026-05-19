@@ -243,6 +243,25 @@ export class Scheduler {
     }
   }
 
+  /**
+   * Rejects duplicate job names ACROSS BOTH KINDS (interval and cron).
+   *
+   * **Why scoped across kinds (load-bearing — do not narrow):**
+   *
+   * `worker_jobs_processed_total{job_name}` is a bounded-enum metric
+   * label per ARCHITECTURE.md §11.2 cardinality discipline. If we
+   * allowed an interval `flush-stats` AND a cron `flush-stats` to
+   * coexist, Prometheus would see ONE time-series for two distinct
+   * runtime entities — counters would mix, dashboards would lie, log
+   * aggregation grouping by `jobName` would silently mis-group.
+   *
+   * The "obvious" refactor — scoping this check per-kind so the same
+   * name can exist in each — looks harmless in code review. It is
+   * NOT. The unit test "duplicate name rejected ACROSS kinds" pins
+   * both directions specifically so a refactor that breaks this
+   * invariant fails loudly. Don't loosen without revisiting the
+   * Stage 11 dashboard schema.
+   */
   private assertNameUnique(name: string, method: string): void {
     if (this.entries.some((e) => e.job.name === name)) {
       throw new ValidationError(`Scheduler.${method}: duplicate job name ${JSON.stringify(name)}`);

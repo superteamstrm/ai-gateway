@@ -558,6 +558,45 @@ should bring it back into scope.
 - **Текущий impact**: zero in production. The tsx overhead is
   amortized across a process lifetime measured in hours.
 
+## #34 cron-parser + node-cron — двойная dep на cron-валидацию
+
+- **Now**: Stage 9 C1 ships TWO cron-parsing libraries in the
+  worker bundle:
+  - `node-cron` — actually fires the cron ticks (runtime).
+  - `cron-parser` — used in `Scheduler.scheduleCron`'s
+    `assertCronExpression` for fail-fast validation. We chose
+    cron-parser because its diagnostic error messages on
+    malformed input are MORE useful than node-cron's generic
+    "Validation error" — the operator who mistypes a cron
+    expression in an env var benefits from "Expected number,
+    received 'abc'" over "Validation error".
+  Footprint cost: ~50 KB extra (cron-parser pulls luxon as
+  a transitive dep for timezone support we don't use yet).
+- **Trigger** (concrete):
+  - Bundle audit shows worker / gateway image size > 300 MB OR
+    `node_modules/cron-parser` + `node_modules/luxon` together
+    contribute > 5 MB to the final image layer.
+  - First time someone runs `pnpm why luxon` and asks "why
+    is this in the image."
+  - Move to ESM-bundle build (TODO #33) — bundler reports
+    both libraries, prompts cleanup.
+- **Plan**: remove `cron-parser` from deps. Replace
+  `assertCronExpression` with `try { cronSchedule(expression,
+  () => {}, { scheduled: false }); } catch (err) { ... }` —
+  exercises node-cron's own parser without registering a real
+  task. Diagnostic message would be poorer (just node-cron's
+  "Validation error"); add an `expression` field to the
+  ValidationError message so operators at least see WHICH
+  expression failed, even if they don't get the WHY.
+- **Why deferred**: <5 KB of bundle bloat at MVP scale is
+  invisible. cron-parser's better error messages save
+  operator-debugging time which is worth more than the bundle
+  cost until the bundle cost is actually measurable. Pin the
+  trade-off at the limit (bundle audit) rather than the
+  perception (extra dep).
+- **Текущий impact**: nil. Bundle isn't audited; both libs
+  load lazily on first cron schedule.
+
 ## Worker multi-process distributed lock
 
 - **Now**: Stage 8 Scheduler holds a per-job in-flight mutex
