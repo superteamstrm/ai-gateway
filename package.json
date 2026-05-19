@@ -23,7 +23,8 @@
     "migrate:all": "pnpm migrate && pnpm migrate:clickhouse",
     "migrate:test:all": "pnpm migrate:test && pnpm migrate:clickhouse:test",
     "create-api-key": "pnpm --filter @ai-gateway/scripts create-api-key",
-    "seed:dev": "pnpm --filter @ai-gateway/scripts seed-dev"
+    "seed:dev": "pnpm --filter @ai-gateway/scripts seed-dev",
+    "sync:pricing-from-csv": "pnpm --filter @ai-gateway/scripts sync-pricing-from-csv"
   },
   "devDependencies": {
     "@biomejs/biome": "1.9.4",

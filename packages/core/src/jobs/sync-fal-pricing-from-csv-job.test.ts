@@ -278,28 +278,65 @@ describe.skipIf(!POSTGRES_TEST_URL)('SyncFalPricingFromCsvJob (integration)', ()
   });
 
   describe('duplicate handling within same CSV', () => {
-    it('first occurrence wins; second is rejected', async () => {
+    it('REJECT BOTH occurrences; non-duplicate sibling rows are unaffected', async () => {
+      // Per C6 decision: "first wins" / "take last" both assign
+      // semantic meaning to row order, which CSV doesn't have.
+      // Safe operator-facing behavior: ALL duplicates rejected
+      // so the operator must dedupe before re-running. Money-
+      // related data warrants the conservative semantic.
       const path = await csv(
         'dup.csv',
         [
           'provider,model,unit,unit_price_usd',
-          'fal,fal-ai/flux/dev,image,0.025', // wins
-          'fal,fal-ai/flux/dev,image,0.99', // rejected
+          'fal,fal-ai/flux/dev,image,0.025', // duplicate #1 — rejected
+          'fal,fal-ai/flux/dev,image,0.99', // duplicate #2 — rejected
           'fal,fal-ai/flux/dev,megapixel,0.05', // different unit — OK
         ]
           .join('\n')
           .concat('\n'),
       );
       const result = await job.run(path);
-      expect(result.status).toBe('partial'); // 1 row_rejected
+      expect(result.status).toBe('partial'); // 2 row_rejected
       expect(result.details.counts).toMatchObject({
-        inserted: 2,
-        row_rejected: 1,
+        inserted: 1, // only the megapixel row
+        row_rejected: 2, // BOTH image rows
       });
       const rows = await db.db.select().from(pricing);
-      expect(rows).toHaveLength(2);
-      const imageRow = rows.find((r) => r.unit === 'image');
-      expect(imageRow?.unitPriceUsd).toBe('0.02500000');
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.unit).toBe('megapixel');
+      expect(rows[0]?.unitPriceUsd).toBe('0.05000000');
+      // Both rejected rows carry the diagnostic.
+      const rejected = result.details.rows.filter((r) => r.outcome === 'row_rejected');
+      expect(rejected).toHaveLength(2);
+      for (const r of rejected) {
+        expect(r.errorReason).toMatch(/duplicate.*ALL occurrences/);
+      }
+    });
+
+    it('3+ occurrences of the same key — all rejected, no partial salvage', async () => {
+      // Defensive pin: bug-class "I only reject duplicates after
+      // the second one" would let occurrences 3, 4, 5 land.
+      // Pre-scan approach catches all of them regardless.
+      const path = await csv(
+        'triple-dup.csv',
+        [
+          'provider,model,unit,unit_price_usd',
+          'fal,fal-ai/flux/dev,image,0.025',
+          'fal,fal-ai/flux/dev,image,0.030',
+          'fal,fal-ai/flux/dev,image,0.040',
+        ]
+          .join('\n')
+          .concat('\n'),
+      );
+      const result = await job.run(path);
+      expect(result.details.counts).toMatchObject({
+        inserted: 0,
+        updated: 0,
+        unchanged: 0,
+        row_rejected: 3,
+      });
+      const rows = await db.db.select().from(pricing);
+      expect(rows).toHaveLength(0);
     });
   });
 

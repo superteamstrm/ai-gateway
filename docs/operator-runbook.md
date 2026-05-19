@@ -1,0 +1,369 @@
+# Operator runbook
+
+Operational procedures for running AI Gateway in production.
+Living document — every Stage that adds operator-facing surface
+should append to the relevant section.
+
+This is the source-of-truth for **what an operator does** during
+the workflows that don't have admin UI yet. Admin UI ships in
+Stage 10+; until then everything here is CLI + SQL.
+
+---
+
+## Pricing maintenance (monthly cadence)
+
+Stage 9 shipped `pricing` data as **operator-curated manual
+workflow** because fal does not publicly expose a structured
+pricing API (see `docs/integration-lessons.md` Lesson 5 for
+the discovery record). Until that changes (TODO #40 in
+`TODO.md` tracks the trigger), pricing rows are populated
+through CSV import + direct SQL for manual overrides.
+
+### 1. Monthly cadence steps
+
+Run once per month, OR whenever fal announces a price change
+(check the fal Discord / changelog email — there's no
+programmatic notification).
+
+**1.1 Download the invoice / pricing schedule from fal.**
+
+- Log in to https://fal.ai → Dashboard → Billing → Invoices.
+- Download the most recent invoice (PDF or HTML — fal's UI varies).
+- The invoice has a per-model breakdown with prices per unit
+  (image, megapixel, second, token).
+
+**1.2 Convert to CSV.**
+
+- Open a spreadsheet (Sheets / Excel / Numbers).
+- Create a sheet with the four required columns:
+  `provider`, `model`, `unit`, `unit_price_usd`.
+- Type each model + unit + price as a separate row.
+  Format example:
+
+```csv
+provider,model,unit,unit_price_usd
+fal,fal-ai/flux/dev,image,0.025
+fal,fal-ai/flux/schnell,image,0.003
+fal,fal-ai/flux/pro,image,0.05
+fal,fal-ai/whisper,second,0.0001
+fal,fal-ai/sd-3.5-large,image,0.065
+```
+
+- Export as CSV (File → Download → CSV).
+- Save to a known location, e.g.
+  `~/Documents/fal-pricing-2026-05.csv`.
+
+**1.3 Verify CSV with a dry-run check (optional but recommended).**
+
+```bash
+# Inspect first 10 lines + check encoding.
+head -10 ~/Documents/fal-pricing-2026-05.csv
+file ~/Documents/fal-pricing-2026-05.csv
+# Expected: "UTF-8 Unicode text" (BOM-prefix is tolerated by
+# the importer if Excel added one)
+```
+
+**1.4 Run the CSV import.**
+
+```bash
+pnpm sync:pricing-from-csv ~/Documents/fal-pricing-2026-05.csv
+```
+
+Per-row outcomes print to stdout as JSON-lines; the final line
+is a summary. Example:
+
+```
+{"lineNumber":2,"outcome":"inserted"}
+{"lineNumber":3,"outcome":"updated"}
+{"lineNumber":4,"outcome":"unchanged"}
+{"status":"success","csvPath":"...","counts":{"inserted":1,"updated":1,"unchanged":1,"row_rejected":0}}
+```
+
+**1.5 Verify in DB.**
+
+```sql
+SELECT provider, model, unit, unit_price_usd, source, effective_from
+FROM pricing
+WHERE source = 'auto'
+ORDER BY effective_from DESC
+LIMIT 20;
+```
+
+`effective_from` should be within the last minute for every
+row touched.
+
+### 2. CSV format spec
+
+Required columns (in **any order**, but exact set):
+
+| Column | Type | Constraint |
+|---|---|---|
+| `provider` | string | Literal `'fal'` (MVP single-provider) |
+| `model` | string | Non-empty; fal naming like `fal-ai/flux/dev` |
+| `unit` | enum | One of `image`, `megapixel`, `second`, `token` |
+| `unit_price_usd` | Decimal string | Positive, ≤ 8 decimal places |
+
+Encoding rules:
+- UTF-8 (BOM tolerated; Excel often adds one).
+- LF or CRLF line endings (both work).
+- NO quoted values — our domain (fal model names, unit enums,
+  Decimal strings) never contains commas. A cell with a comma
+  triggers a "cell count mismatch" rejection.
+
+Two rows for the same `(provider, model)` with **different
+units** are valid (e.g. `fal-ai/flux/dev` priced both per
+image AND per megapixel) — they land as two distinct rows.
+
+### 3. Common errors + remediation
+
+**Error: `Header columns do not match required set ...; missing:
+unit_price_usd; unexpected: price_usd`**
+
+You typo'd `price_usd` instead of `unit_price_usd` (common
+mistake). Fix the header in the CSV; re-run.
+
+**Error: `Header columns do not match required set ...; unexpected:
+notes`**
+
+You added an extra column (e.g. operator-note column for your
+own reference). The importer is strict — remove the extra
+column from the CSV before re-running. If you want to add
+operator notes per-row, use the direct SQL `UPDATE pricing SET
+notes = '...'` after import (see §4 below).
+
+**Error: `duplicate (provider, model, unit) in CSV — ALL
+occurrences rejected; dedupe and re-run`**
+
+You have two rows for the same key — most likely a
+copy-paste error in the spreadsheet. The importer rejects
+**all** occurrences (not "first wins" or "last wins") to
+force you to pick the intended value explicitly.
+
+Action: open the CSV, find duplicate `(provider, model, unit)`
+combinations (use a spreadsheet's COUNTIF or a quick `awk`),
+delete the wrong one, re-run.
+
+**Error: `unit_price_usd must be a positive Decimal-parseable
+string with ≤ 8 decimal places`**
+
+Caused by one of:
+- Negative price (operator typed `-0.025`) — fix sign.
+- Zero price (`0` or `0.00`) — pricing-of-zero is a sentinel
+  guard; if you really want a $0 model, use a manual SQL
+  override (§4) instead of the CSV path.
+- Value isn't parseable as Decimal (`0.025USD`, `0,025`
+  European comma) — write a plain decimal string.
+- More than 8 decimal places (`0.123456789`) — round to 8.
+
+**Error: `Cell count mismatch: expected 4, got 3`**
+
+Row has too few cells. Either a missing value (operator
+forgot to fill in `unit_price_usd`) or a row with a comma
+inside a cell value (we don't support quoted cells — model
+names with commas are theoretically rejected but fal doesn't
+use them).
+
+**Error: file path → `read failed: ENOENT`**
+
+The CSV file doesn't exist at the path you passed. Check the
+path; absolute paths are safest.
+
+**Result: `status: 'fail'`** with `fileError` in summary.
+Nothing was written to DB. Fix the CSV and re-run; the import
+is idempotent at the file level (a fail leaves DB untouched).
+
+**Result: `status: 'partial'`** with `row_rejected > 0`.
+Some rows landed, some were rejected. The successful rows ARE
+in the DB. Re-run is safe: re-importing the WHOLE CSV after
+fixing the rejected rows will hit "unchanged" for the
+already-landed rows and "inserted" / "updated" for the fixed
+ones. No double-billing risk.
+
+### 4. Manual SQL override (decision I — manual rows immutable from sync)
+
+Sometimes you need a price that's different from what fal
+publishes — pilot project pricing dispute, custom contract,
+internal-test discount. Use a **manual row** that side-channels
+the auto row:
+
+```sql
+-- Add an operator override at $0.99/image for fal-ai/flux/dev.
+-- The auto row stays untouched and the sync CLI never touches
+-- this manual row (decision I from D1, enforced by upsertAutoRow
+-- which hard-codes source='auto').
+INSERT INTO pricing (provider, model, unit, unit_price_usd, source, notes, effective_from)
+VALUES (
+  'fal',
+  'fal-ai/flux/dev',
+  'image',
+  0.99,
+  'manual',
+  'Pilot Cleaner Pro: contracted higher rate per agreement #1234',
+  now()
+);
+```
+
+**Read preference**: `PricingService.getPrice` prefers the
+manual row when both exist (`ORDER BY source DESC, effective_from
+DESC LIMIT 1` — `'manual' > 'auto'` alphabetically; see
+`pricing.ts` source-enum JSDoc + TODO #39 for the
+lexicographic-dependency caveat).
+
+**To remove a manual override** (restore auto-pricing for the
+key):
+
+```sql
+DELETE FROM pricing
+WHERE provider = 'fal'
+  AND model = 'fal-ai/flux/dev'
+  AND unit = 'image'
+  AND source = 'manual';
+```
+
+**To update a manual override** (change the price):
+
+```sql
+UPDATE pricing
+SET unit_price_usd = 1.25,
+    notes = 'Renegotiated contract, effective 2026-06-01',
+    effective_from = now()
+WHERE provider = 'fal'
+  AND model = 'fal-ai/flux/dev'
+  AND unit = 'image'
+  AND source = 'manual';
+```
+
+**To list all manual overrides:**
+
+```sql
+SELECT provider, model, unit, unit_price_usd, notes, effective_from
+FROM pricing
+WHERE source = 'manual'
+ORDER BY provider, model, unit;
+```
+
+---
+
+## Billing reconciliation (monthly or per-incident)
+
+Stage 9 shipped reconciliation as **operator-triggered manual
+entry** since fal doesn't expose a Usage API. The job
+aggregates gateway-side cost from ClickHouse and compares to a
+fal-billed total the operator enters via CLI.
+
+(Detailed steps will be filled in by Stage 9 C7 + C8 — for now
+this section is a placeholder. The CLI shape is
+`pnpm reconcile:enter-manual <YYYY-MM-DD> <fal-billed-usd>
+[--note "..."]`.)
+
+### Drift troubleshooting
+
+Drift = `(fal_billed - gateway_recorded) / fal_billed × 100`
+(Decimal). Levels:
+
+| % range | Level | Action |
+|---|---|---|
+| `< 1%` | silent | No action — rounding noise expected from per-request Decimal arithmetic |
+| `1–5%` | moderate | Investigate per-model. Common causes: pricing changed mid-period and operator hasn't re-run CSV import yet; some requests recorded with `is_unpriced=1` |
+| `> 5%` | significant | **Material divergence** — investigate same-day. Check ClickHouse `request_events` for `is_unpriced=1` rows in the period; compare per-model totals between our aggregate and the fal invoice line items |
+
+Common drift causes:
+1. **Pricing changed mid-period** — fal updated a price; you
+   re-ran CSV import after the period started. Gateway-side
+   `cost_usd` reflects the OLD price for events before the
+   import; fal's invoice reflects the NEW price for all
+   events. Re-running reconcile after applying the new
+   price won't fix historical events (they're stamped with
+   the price-at-time-of-write). Accept the drift and
+   re-run sync earlier next month.
+2. **Models without prices** (`is_unpriced=1` in
+   `request_events`) — we billed the request as $0 but fal
+   charged for it. Check ClickHouse:
+   ```sql
+   SELECT model, count(), sum(latency_ms)
+   FROM request_events
+   WHERE ts >= '2026-05-01' AND ts < '2026-06-01' AND is_unpriced = 1
+   GROUP BY model ORDER BY count() DESC;
+   ```
+   If a model shows up: add it to next CSV import; close the
+   gap going forward (won't backfill the missed period).
+3. **Special-case `fal_billed = 0` with `gateway_recorded > 0`** —
+   drift is undefined (NULL); classified `significant`; lookup
+   the event tag `reconcile_unexpected_gateway_charges` in
+   logs. Most likely cause: a period with no fal-billed
+   activity but our gateway recorded some test traffic
+   (operator-test, smoke test, etc.). Annotate the row via
+   `details.notes` SQL update if you want a record.
+
+---
+
+## Where to find logs
+
+### Per-event tags
+
+Structured-log events use `event: '...'` for grouping. Search
+in Loki / Sentry / local stdout by event tag:
+
+**Pricing-import events:**
+- `pricing_csv_file_error` — file read failed (ENOENT, perm)
+- `pricing_csv_header_invalid` — header columns wrong
+- `pricing_csv_empty` — header-only CSV
+- `pricing_csv_row_upsert_failed` — single-row UPSERT failed
+  (rare; DB hiccup or constraint violation)
+
+**Reconcile events (Stage 9 C7):**
+- `reconcile_drift_moderate`
+- `reconcile_drift_significant`
+- `reconcile_unexpected_gateway_charges` (fal=0 + gw>0
+  special case)
+
+### PromQL placeholders (Stage 11)
+
+Stage 11 wires Prometheus + Grafana. Until then these are
+documentation of the metric labels that will be available; the
+PromQL queries are recipes for the dashboards.
+
+```promql
+# Per-row import outcome rate (last 5min sliding window).
+rate(worker_pricing_sync_outcomes_total[5m])
+
+# Just rejections — alert if non-zero indicates operator
+# typo or schema drift.
+rate(worker_pricing_sync_outcomes_total{outcome="row_rejected"}[5m])
+
+# Reconcile drift trend over the last 30 days.
+billing_reconciliation_drift_percent
+```
+
+**NULL filtering for `billing_reconciliation_drift_percent`**:
+the metric exposes `drift_percent` from `billing_reconciliation`
+which is NULL for the `fal=0 + gateway>0` special case (see
+ARCHITECTURE.md §8.4). Aggregations must filter:
+
+```promql
+# Average drift over the last 7 days, excluding the NULL
+# special-case rows.
+avg_over_time(billing_reconciliation_drift_percent[7d])
+# Note: Prometheus naturally skips NaN in avg_over_time, so
+# this works as-written. The note is for operators who pull
+# the raw rows via SQL — there `drift_percent IS NOT NULL`
+# is required in any AVG / SUM.
+```
+
+Tracked formally in TODO #38 ("PromQL recipes for billing
+reconciliation").
+
+---
+
+## Cross-references
+
+- `ARCHITECTURE.md` §8.1 — pricing manual workflow design
+- `ARCHITECTURE.md` §8.4 — billing reconciliation design
+- `docs/fal-api-notes.md` — fal API surface notes including the
+  Stage 9 C4 "pricing/usage API doesn't exist" discovery
+- `docs/integration-lessons.md` Lesson 5 — Stage 9 pivot
+  decisions
+- `TODO.md` #40 — "fal Pricing/Usage API когда появится"
+  (revisit Stage 9 with original D1 auto-sync design)
+- `TODO.md` #15 — submit orphan detection (Stage 8 partial;
+  Stage 9 closure path revoked, see TODO #40)

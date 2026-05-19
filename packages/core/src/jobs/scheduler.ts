@@ -1,5 +1,12 @@
 import { ValidationError } from '@ai-gateway/shared';
-import { parseExpression } from 'cron-parser';
+// cron-parser is CJS; default import + property access is the only
+// shape that works at runtime under real Node ESM resolution. Named
+// imports like `import { parseExpression } from 'cron-parser'`
+// typecheck (the .d.ts pretends ESM) but throw
+// `SyntaxError: does not provide an export named 'parseExpression'`
+// the first time tsx / node imports this file outside Vite's CJS
+// interop. Surfaced by the C6 CLI smoke test on 2026-05-19.
+import cronParser from 'cron-parser';
 import { type ScheduledTask, schedule as cronSchedule } from 'node-cron';
 import type { Logger } from '../observability/logger.js';
 import { noopMetricsRecorder } from '../observability/metrics/noop.js';
@@ -299,7 +306,7 @@ export class Scheduler {
 
   private assertCronExpression(expression: string): void {
     try {
-      parseExpression(expression);
+      cronParser.parseExpression(expression);
     } catch (err) {
       throw new ValidationError(
         `Scheduler.scheduleCron: malformed cron expression ${JSON.stringify(expression)}: ${err instanceof Error ? err.message : String(err)}`,

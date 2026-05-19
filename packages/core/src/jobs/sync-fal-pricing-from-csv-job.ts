@@ -125,8 +125,18 @@ interface JobDetails {
  *   change from "we just re-ran the import."
  * - `row_rejected` — Zod validation failed (bad unit,
  *   malformed Decimal, etc.) OR duplicate `(provider, model,
- *   unit)` within the same CSV (second occurrence rejected;
- *   first wins).
+ *   unit)` within the same CSV.
+ *
+ *   **Duplicate handling: REJECT BOTH (decision from C6
+ *   review).** When the same `(provider, model, unit)` key
+ *   appears 2+ times in one CSV, ALL occurrences are marked
+ *   `row_rejected`. Reasoning: pricing data is money-related
+ *   and operator-curated; CSV row order has no semantic
+ *   meaning ("first" or "last" is arbitrary depending on how
+ *   the operator sorted their spreadsheet). The safe semantic
+ *   is "you wrote two values for the same key — pick one and
+ *   re-run." See `docs/operator-runbook.md` "Common errors"
+ *   section for the operator-facing remediation.
  *
  * ## Per-row metric emission
  *
@@ -236,17 +246,37 @@ export class SyncFalPricingFromCsvJob {
       existingMap.set(`${row.provider}|${row.model}|${row.unit}`, row);
     }
 
-    // Process rows. Track duplicates within the same CSV: the
-    // FIRST occurrence of (provider, model, unit) wins; subsequent
-    // duplicates are rejected. This is a CSV-level invariant —
-    // the operator made a typo or copy-paste error, not a DB
+    // Duplicate detection: pre-scan ALL parsed rows that pass
+    // CSV-level shape validation (cells != null), count keys.
+    // Any key appearing 2+ times → ALL occurrences rejected
+    // (decision per C6 review: most-conservative semantic;
+    // operator dedupes before re-running). This is a CSV-level
+    // invariant — the operator typo'd or copy-pasted, not a DB
     // constraint thing.
-    const seenKeys = new Set<string>();
+    //
+    // Pre-scan first so we know in the per-row loop which keys
+    // are tainted. Cell-content (Zod) validation still happens
+    // per-row in processRow — a duplicate WITH bad cell content
+    // gets rejected with the duplicate reason (matches operator
+    // mental model: "you wrote this key twice" is the cause they
+    // care about; bad cells are downstream once the duplicate
+    // is resolved).
+    const keyCounts = new Map<string, number>();
+    for (const rawRow of parsed.rows) {
+      if (rawRow.cells === null) continue;
+      const key = `${rawRow.cells.provider}|${rawRow.cells.model}|${rawRow.cells.unit}`;
+      keyCounts.set(key, (keyCounts.get(key) ?? 0) + 1);
+    }
+    const duplicateKeys = new Set<string>();
+    for (const [key, count] of keyCounts) {
+      if (count >= 2) duplicateKeys.add(key);
+    }
+
     const rowResults: CsvRowResult[] = [];
     const counts = { inserted: 0, updated: 0, unchanged: 0, row_rejected: 0 };
 
     for (const rawRow of parsed.rows) {
-      const result = await this.processRow(rawRow, seenKeys, existingMap);
+      const result = await this.processRow(rawRow, duplicateKeys, existingMap);
       rowResults.push(result);
       counts[result.outcome] += 1;
       this.metrics.inc('worker_pricing_sync_outcomes_total', { outcome: result.outcome });
@@ -280,7 +310,7 @@ export class SyncFalPricingFromCsvJob {
    */
   private async processRow(
     rawRow: CsvParseRow,
-    seenKeys: Set<string>,
+    duplicateKeys: Set<string>,
     existingMap: Map<string, { readonly unitPriceUsd: string }>,
   ): Promise<CsvRowResult> {
     // CSV-parser-level rejection (wrong cell count).
@@ -290,6 +320,22 @@ export class SyncFalPricingFromCsvJob {
         outcome: 'row_rejected',
         raw: rawRow.raw,
         errorReason: rawRow.errorReason ?? 'malformed row',
+      };
+    }
+
+    // Duplicate-in-CSV check comes BEFORE Zod validation. If a
+    // row has BOTH a Zod issue AND is a duplicate, the operator's
+    // first action is "dedupe" — Zod errors become relevant only
+    // AFTER dedup. The duplicate reason matches the operator's
+    // mental model.
+    const rawKey = `${rawRow.cells.provider}|${rawRow.cells.model}|${rawRow.cells.unit}`;
+    if (duplicateKeys.has(rawKey)) {
+      return {
+        lineNumber: rawRow.lineNumber,
+        outcome: 'row_rejected',
+        raw: rawRow.raw,
+        errorReason:
+          'duplicate (provider, model, unit) in CSV — ALL occurrences rejected; dedupe and re-run',
       };
     }
 
@@ -305,17 +351,7 @@ export class SyncFalPricingFromCsvJob {
     }
     const row: ValidRow = parsed.data;
 
-    // Duplicate-in-same-CSV check. First wins; second is rejected.
     const key = `${row.provider}|${row.model}|${row.unit}`;
-    if (seenKeys.has(key)) {
-      return {
-        lineNumber: rawRow.lineNumber,
-        outcome: 'row_rejected',
-        raw: rawRow.raw,
-        errorReason: 'duplicate (provider, model, unit) in CSV — first occurrence wins',
-      };
-    }
-    seenKeys.add(key);
 
     // Determine outcome label from the pre-fetched existing-auto
     // snapshot. Decimal equality — string compare won't work

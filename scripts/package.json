@@ -8,7 +8,8 @@
     "create-api-key": "tsx --env-file-if-exists=../.env create-api-key.ts",
     "seed-dev": "tsx --env-file-if-exists=../.env seed-dev.ts",
     "migrate-clickhouse": "tsx --env-file-if-exists=../.env migrate-clickhouse.ts",
-    "migrate-clickhouse:test": "tsx --env-file-if-exists=../.env migrate-clickhouse.ts --test"
+    "migrate-clickhouse:test": "tsx --env-file-if-exists=../.env migrate-clickhouse.ts --test",
+    "sync-pricing-from-csv": "tsx --env-file-if-exists=../.env sync-pricing-from-csv.ts"
   },
   "dependencies": {
     "@ai-gateway/core": "workspace:*",
