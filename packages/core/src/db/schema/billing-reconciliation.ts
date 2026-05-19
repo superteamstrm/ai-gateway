@@ -49,11 +49,51 @@ export const driftLevel = pgEnum('drift_level', ['silent', 'moderate', 'signific
  *   load-bearing invariant — multiple rows for the same day would
  *   make "what was yesterday's drift" ambiguous and break dashboards.
  *
+ *   **UTC INVARIANT (LOAD-BEARING — DO NOT VIOLATE)**: this column
+ *   MUST ALWAYS hold a UTC calendar date. Postgres `DATE` type has
+ *   no timezone — the literal '2026-05-18' could in principle be
+ *   interpreted as the operator's local timezone, but in this
+ *   schema it is ALWAYS UTC. Sources of truth that observe this
+ *   invariant:
+ *     1. `ReconcileFalUsageJob` (Stage 9 C7) computes the date
+ *        from `new Date().toISOString().slice(0, 10)` after
+ *        subtracting one day — pure UTC, no local-time path.
+ *     2. fal Account API `start_date` / `end_date` parameters are
+ *        UTC by API contract (verified at C4 real curl).
+ *     3. `docs/operator-runbook.md` (Stage 9 C6) explicit "always
+ *        use UTC" warning for manual SQL inserts.
+ *   A future migration or operator SQL that interprets the
+ *   period_date in local timezone would silently break the
+ *   reconcile invariant — TWO days of fal data would land on the
+ *   same `period_date` in a non-UTC operator's view, and the row
+ *   for the next day would already "exist" by the operator's
+ *   reckoning when it shouldn't yet. Defense: this comment + the
+ *   operator runbook. No CHECK constraint enforces it (Postgres
+ *   has no way to express "string must be a UTC date string"),
+ *   so this is a documentation-discipline invariant.
+ *
  * - `fal_billed_usd` / `gateway_recorded_usd` (NUMERIC(14,4)): money.
  *   Precision 14, scale 4 — covers up to ~10B USD per day with
  *   ten-thousandths-of-a-cent precision. Drift computation in
  *   Decimal.js (see `decimal.js` import path in ReconcileFalUsageJob)
  *   never touches JS floats.
+ *
+ *   **Precision asymmetry vs `pricing.unit_price_usd` (intentional)**:
+ *   `pricing.unit_price_usd` is NUMERIC(12,8) — 8 decimal places of
+ *   sub-cent precision, needed for per-token prices like
+ *   $0.00000125. These are MULTIPLIED by usage counts (e.g.
+ *   1M tokens × $0.00000125 = $1.25) and the product lands in
+ *   ClickHouse `request_events.cost_usd` at full precision.
+ *   Reconcile aggregates those products into a daily total —
+ *   sum-of-multiplications carries enough mantissa to be accurate
+ *   to a fraction of a cent. NUMERIC(14,4) on the OUTPUT side
+ *   matches operator-facing dashboard precision (no human reads
+ *   "$1234.56781234"). Round-to-4 happens at INSERT time via
+ *   Postgres's NUMERIC cast; Decimal.js arithmetic in the job
+ *   preserves full precision through the aggregation, only
+ *   rounded once at the SQL boundary. If the round affects more
+ *   than a few cents per day at MVP scale, something is wrong
+ *   elsewhere (per-row cost_usd has bugs, not this column).
  *
  * - `drift_percent` (NUMERIC(8,4), nullable): signed percent
  *   `(fal - gateway) / fal × 100`. NULLABLE because the special-case

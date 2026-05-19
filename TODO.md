@@ -661,3 +661,133 @@ should bring it back into scope.
   прямой fallback INSERT в ClickHouse в обход буфера.
 - **Текущий impact**: статистика неполная при инциденте Redis, но **запросы
   не теряются** (метрика гейтит только observability, не критический путь).
+
+## #35 `billing_reconciliation` lacks `updated_at` column
+
+- **Now**: Stage 9 C2 ships the table with `created_at` only
+  (first-write timestamp, preserved through `ON CONFLICT DO
+  UPDATE` re-runs). There is no `updated_at` column. If a row
+  for May 18 was first written at 06:30 UTC May 19 then
+  re-reconciled manually at 14:00 UTC May 20 (operator fix after
+  fal support ticket), the row reflects the LATEST values but
+  there's no DB-side audit trail of WHEN the update happened.
+- **Trigger** (concrete):
+  - First pilot incident where an operator says "why did
+    yesterday's drift go from 8% (red dashboard) to 0.3%
+    (silent)?" and we can't answer without git-archeology on
+    operator runbook actions.
+  - Audit requirement from finance ("prove what the reconcile
+    job saw vs what was manually corrected").
+  - >5 `upsertByPeriod` invocations per day for the SAME
+    `period_date` in production (excluding the initial write
+    + one manual fix — implies an automation loop that's
+    silently overwriting).
+- **Plan**: ALTER TABLE billing_reconciliation ADD COLUMN
+  updated_at timestamptz NOT NULL DEFAULT now(); plus a Postgres
+  trigger `ON UPDATE SET updated_at = now()` (Drizzle doesn't
+  emit triggers natively — write the trigger in a follow-up
+  migration file by hand).
+  Update `upsertByPeriod`'s ON CONFLICT clause to include
+  `updated_at = now()` in the SET — belt-and-suspenders if the
+  trigger isn't in place during deploy window.
+- **Текущий impact**: zero before pilot. Stage 11 dashboard
+  shows the latest row's `created_at`; until reconcile is
+  re-run manually for the same day, that timestamp is exact.
+
+## #36 `billing_reconciliation` index strategy good for ~10k rows
+
+- **Now**: Stage 9 C2 relies on the implicit B-tree from
+  `UNIQUE(period_date)` for both lookup patterns:
+  `findByPeriodDate` (exact match) and `latestN` (`ORDER BY
+  period_date DESC LIMIT N`). Both queries are <1ms at MVP
+  scale. ASC vs DESC index direction is irrelevant for
+  `LIMIT N` on a small table; Postgres can scan backward.
+- **Trigger** (concrete — any one):
+  - Row count > 10k (would be ~27 years of data at 1 row/day;
+    will only happen if reconciliation cadence increases or
+    multiple providers add their own per-day rows).
+  - `latestN(n)` p95 latency > 100ms (measure via
+    `pg_stat_statements` filtered on `fingerprint LIKE
+    '%billing_reconciliation%'`).
+  - New query pattern lands that filters by
+    `drift_level = 'critical'` for alert dashboards —
+    full-table scan once row count is non-trivial.
+- **Plan**:
+  1. `CREATE INDEX CONCURRENTLY idx_billing_reconciliation_period_desc
+     ON billing_reconciliation (period_date DESC);` — explicit
+     DESC matches `latestN`'s order, removes the backward-scan
+     branch.
+  2. `CREATE INDEX CONCURRENTLY idx_billing_reconciliation_drift_critical
+     ON billing_reconciliation (period_date DESC)
+     WHERE drift_level IN ('significant', 'critical');` —
+     partial index for the alert path; tiny since most days are
+     silent/moderate.
+- **Текущий impact**: zero at projected MVP volume (1 row/day,
+  fewer than 100 rows in the first year).
+
+## #37 `details.orphans[]` array unbounded — JSONB scale ceiling
+
+- **Now**: Stage 9 C7's orphan detection writes the LIST of
+  orphan fal request_ids into `details.orphans`. At MVP, orphan
+  counts are expected to be 0–few-per-day (per #15 the closure
+  rule is N≥30 days with zero orphans). But there's no upper
+  bound — if fal API or our INSERT path has a systemic failure,
+  a single day could see 10k+ orphans, and 10k UUIDs in a single
+  JSONB column is suboptimal:
+  - JSONB column size approaches 1MB practical limit.
+  - GIN index on `details` (TODO #36 path if it lands) becomes
+    expensive to maintain.
+  - Operator querying for "give me all orphans across the last
+    7 days" requires unnesting the JSONB array per row — fine
+    at small scale, slow at thousands.
+- **Trigger** (concrete):
+  - `orphan_count > 1000` on a single `period_date` row.
+  - OR `orphan_count > 100` for >3 consecutive `period_date`
+    rows (sustained, not a spike).
+  - OR a row's `details` JSONB exceeds 100KB (`SELECT
+    pg_column_size(details)` check).
+- **Plan**: extract orphans into a separate table
+  `billing_orphans` with FK to `billing_reconciliation.id`.
+  Migration adds the table + backfill query (`INSERT INTO
+  billing_orphans SELECT id, jsonb_array_elements_text(orphans)
+  ...`). Update `ReconcileFalUsageJob.persist()` to write
+  rows there instead of stuffing the array into `details`.
+  Keep `orphan_count` on the parent table as the
+  dashboard-cheap aggregate.
+- **Текущий impact**: zero at projected MVP volume. The closure
+  path for TODO #15 is 30 consecutive zero-orphan days — if we
+  hit the trigger above instead, that closure is far away and
+  this TODO becomes the priority work.
+
+## #38 PromQL recipes for billing reconciliation — docs/observability-recipes.md
+
+- **Now**: `docs/observability-recipes.md` exists (from Stage
+  5 closure) with PromQL recipes for queue / rate-limit /
+  upload metrics, but Stage 9's new metrics (`worker_pricing_*`,
+  `worker_reconcile_*`, `worker_orphan_fal_requests_total`)
+  have no documented recipes yet. Stage 11 dashboards will need
+  them.
+- **Trigger** (concrete):
+  - Stage 11 starts (Prometheus + Grafana wiring) — recipes
+    are the dashboard-source-of-truth.
+  - First operator asks "how do I see drift trend for the last
+    7 days?" and there's no copy-pasteable query.
+  - drift_percent NULL filtering subtlety bites someone (special
+    case fal=0 + gateway>0 has NULL drift; aggregating with
+    AVG would skew toward non-special-case data unless the
+    operator explicitly filters `drift_percent IS NOT NULL`).
+- **Plan**: add a Stage 9 section to `docs/observability-recipes.md`:
+  - Pricing drift rate per level (`rate(worker_pricing_drift_total{level="..."})[1d]`)
+  - Reconcile drift trend (`avg_over_time(billing_reconciliation_drift_percent[7d])`
+    — note: served via custom exporter that filters NULL)
+  - Orphan rate trend (closes TODO #15 path)
+  - Pricing sync outcome ratio (inserted vs updated vs unchanged)
+  - **Document the NULL filtering invariant explicitly** —
+    `drift_percent IS NULL` means "fal=0 + gateway>0 special
+    case"; aggregations over drift must filter NULL or be
+    explicit about including them as undefined.
+- **Текущий impact**: zero until Stage 11. Operator-facing
+  drift visibility lives in raw log lines (`event:
+  'pricing_drift_moderate'`) which Sentry / Loki can group
+  on; PromQL is the trend-over-time view that comes with
+  dashboards.
