@@ -502,6 +502,43 @@ describe.skipIf(!POSTGRES_TEST_URL)('RequestsRepo (integration)', () => {
       expect(byProject.get(projectB)).toBeNull();
     });
 
+    it('stale requests from disabled projects are STILL swept (billing correctness)', async () => {
+      // Regression guard for an easy-to-introduce bug: filtering on
+      // projects.status = 'active' in the JOIN would silently leave
+      // in-flight requests from disabled projects stuck forever, and
+      // their billing rows would never close.
+      //
+      // Lifecycle: when an operator disables a project (e.g. for non-
+      // payment), the auth plugin starts rejecting NEW submissions
+      // (ApiKeyService.validate + JwtService.verify both check
+      // project status). But existing in-flight rows submitted while
+      // active must STILL terminate cleanly — fal will eventually
+      // emit completed/failed for them, and the sweeper has to mark
+      // them so usage reconciliation (Stage 9) sees the closed row.
+      // Otherwise we pay fal for inference we never billed against.
+      //
+      // This test pins that the sweeper's WHERE clause never grows a
+      // `projects.status = 'active'` filter. If someone adds one in
+      // the future, this test breaks before the production silent-
+      // failure does.
+      await db.db
+        .update(projects)
+        .set({ status: 'disabled' })
+        .where(eq(projects.id, projectA));
+
+      const id = await insertWithTimes({
+        projectId: projectA,
+        createdAt: new Date('2026-05-19T01:00:00Z'),
+      });
+
+      const stale = await repo.findStaleInFlight({
+        createdBefore: new Date('2026-05-19T07:00:00Z'),
+        lastPolledBefore: new Date('2026-05-19T07:00:00Z'),
+        limit: 50,
+      });
+      expect(stale.map((r) => r.id)).toEqual([id]);
+    });
+
     it('returns branded ids (RequestId, ProjectId) for type-safe downstream use', async () => {
       // Brand pin: ensures repo doesn't accidentally regress to raw
       // string ids that callers would have to manually brand at
