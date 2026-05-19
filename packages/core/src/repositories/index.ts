@@ -13,7 +13,12 @@ export type {
   UpsertBillingReconciliationInput,
 } from './billing-reconciliation-repo.js';
 export { createPricingRepo } from './pricing-repo.js';
-export type { PricingRepo, PricingRepoDbClient } from './pricing-repo.js';
+export type {
+  PriceSource,
+  PricingRepo,
+  PricingRepoDbClient,
+  UpsertAutoRowInput,
+} from './pricing-repo.js';
 export { createProjectsRepo } from './projects-repo.js';
 export type { ProjectsRepo, ProjectsRepoDbClient } from './projects-repo.js';
 export { createRequestsRepo } from './requests-repo.js';

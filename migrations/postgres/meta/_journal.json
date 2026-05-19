@@ -29,6 +29,13 @@
       "when": 1779177629770,
       "tag": "0003_third_amazoness",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1779180980738,
+      "tag": "0004_calm_darkstar",
+      "breakpoints": true
     }
   ]
 }
