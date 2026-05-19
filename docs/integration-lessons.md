@@ -439,3 +439,132 @@ job implementations need rewriting.
    Stage 2 JWKS endpoint). Stage 9 violated it — D1 designed
    the consumer before C4 verified the producer. Next time:
    real-curl discovery commit BEFORE D1 schema design.
+
+---
+
+# Lesson 6 — vitest's CJS interop masks ESM runtime bugs (Stage 9 C6)
+
+## What happened
+
+Stage 9 C1 shipped `Scheduler.scheduleCron` with this import:
+
+```typescript
+import { parseExpression } from 'cron-parser';
+```
+
+- `pnpm typecheck` → clean (cron-parser ships `.d.ts` that
+  declares `parseExpression` as a named export).
+- `pnpm test` → 25 scheduler tests passed including the parity
+  test that actually calls `parseExpression`.
+- Code committed, reviewed, approved, three commits later.
+
+Then Stage 9 C6 added a CLI script (`scripts/sync-pricing-from-csv.ts`)
+that imports `@ai-gateway/core` (which transitively imports
+`scheduler.ts`). Smoke test spawned the script via `tsx`:
+
+```
+SyntaxError: The requested module 'cron-parser' does not
+provide an export named 'parseExpression'
+```
+
+C1 had been broken in production for three commits and we
+hadn't noticed because no test path exercised the module under
+real Node ESM resolution.
+
+## Why vitest masked it
+
+cron-parser is a CommonJS module. Its `.d.ts` declares
+`parseExpression` as a named export, but at the ESM-module-
+graph level it only exposes a `default` export (the CJS
+module's `module.exports` object). The right runtime import is:
+
+```typescript
+import cronParser from 'cron-parser';
+cronParser.parseExpression(expression);
+```
+
+Vitest runs via Vite. Vite has CJS interop that "hoists" CJS
+named-property accesses to look like ESM named exports —
+specifically for testing convenience. The named-import works
+**only because vitest is in the loop**.
+
+Production runtime paths:
+  - `node dist/index.js` after a tsc build
+  - `tsx src/index.ts` direct ESM execution
+  - Docker container running either of the above
+
+…all hit the **real** Node ESM resolver, which refuses the
+named import and throws at module load time.
+
+## How to catch this earlier
+
+Two changes that close the gap:
+
+**1. CLI / production-path tests via child_process.**
+
+A unit test imports the module the same way vitest does — via
+Vite's transformed module graph. To exercise the REAL Node
+ESM path, spawn the production entry point via `tsx` (or
+`node` after build) and inspect exit / output. Stage 9 C6
+shipped this for `sync-pricing-from-csv.ts`; the four CLI
+smoke tests caught the C1 bug on first run.
+
+Rule: **any script under `scripts/` or `packages/*/src/index.ts`
+that gets invoked by `node` / `tsx` in production needs at
+least one child_process-based smoke test**. The cost is one
+extra test file per entry point (~50 lines, ~3s wall-clock);
+the benefit is catching CJS interop bugs before deploy.
+
+**2. Prefer default + property access for known-CJS deps.**
+
+Common CJS-only npm packages in the Node ecosystem:
+`cron-parser`, `pg`, `ioredis`, anything pre-2022 without
+an explicit `"type": "module"` in their package.json. For
+these, the safer import shape is:
+
+```typescript
+import cronParser from 'cron-parser';
+import { Pool } from 'pg';  // pg has dual exports; named works
+```
+
+When unsure, run this one-liner during development:
+
+```bash
+node -e "import('PACKAGE_NAME').then(m => { \
+  console.log('default:', m.default ? Object.keys(m.default).slice(0,10) : 'n/a'); \
+  console.log('named:', Object.keys(m).slice(0,10)); \
+})"
+```
+
+If `named: [ 'default' ]` and `default:` has the methods you
+want, it's CJS — use default import. If named has the methods
+directly, ESM named works fine.
+
+## Distillation
+
+1. **Vitest's module graph is NOT the production module graph.**
+   Tests can pass while production explodes on import.
+2. **CJS interop is invisible in tests but real in production.**
+   `import { foo } from 'cjs-pkg'` may work under vitest +
+   throw under node/tsx.
+3. **Spawn-based smoke tests are the cheapest way to catch
+   this.** Test the script the same way the operator (or
+   container runtime) will run it.
+4. **Default import + property access is the conservative
+   shape for known-CJS deps.** Slightly noisier at call sites
+   (`cronParser.parseExpression(...)` vs `parseExpression(...)`)
+   in exchange for runtime correctness.
+5. **`.d.ts` lies under CJS interop.** A type declaration
+   stating "this is a named export" doesn't mean Node will
+   resolve it that way at runtime. Trust the runtime
+   resolver, not the type file.
+
+## Action items applied
+
+- Stage 9 C6 commit `d18d072` switched the cron-parser import
+  to default + property access; pinned the rationale in
+  scheduler.ts JSDoc.
+- Stage 9 C6 added `scripts/sync-pricing-from-csv.test.ts`
+  smoke test as the pattern future scripts should follow.
+- This lesson added so future contributors don't hit the same
+  trap.

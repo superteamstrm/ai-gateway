@@ -23,7 +23,9 @@ import { ValidationError } from '@ai-gateway/shared';
  *    upsert. See `docs/operator-runbook.md` for what each outcome
  *    means and how to interpret the summary.
  * 4. Prints per-row outcome to stdout (one JSON-line per row) +
- *    a final JSON summary line.
+ *    a final JSON summary line. **Also** prints a human-readable
+ *    one-line summary to stderr so operators see what happened
+ *    without parsing JSON in their head.
  * 5. Closes DB connection.
  * 6. Exits with code based on Job status:
  *      success  → 0
@@ -99,6 +101,16 @@ async function main(): Promise<number> {
       ...(result.details.fileError ? { fileError: result.details.fileError } : {}),
     };
     process.stdout.write(`${JSON.stringify(summary)}\n`);
+
+    // Human-readable summary to stderr so the operator sees the
+    // outcome without parsing JSON. stderr (not stdout) so the
+    // JSON-line stream stays parseable for tooling.
+    const c = result.details.counts;
+    const humanSummary =
+      result.status === 'fail'
+        ? `[sync-pricing-from-csv] FAIL: ${result.details.fileError ?? 'unknown error'}`
+        : `[sync-pricing-from-csv] ${result.status.toUpperCase()}: inserted=${c.inserted} updated=${c.updated} unchanged=${c.unchanged} row_rejected=${c.row_rejected}`;
+    process.stderr.write(`${humanSummary}\n`);
 
     // Exit code: fail → 1, anything else → 0 (see JSDoc).
     return result.status === 'fail' ? 1 : 0;

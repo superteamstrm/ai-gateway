@@ -103,7 +103,8 @@ describe.skipIf(!POSTGRES_TEST_URL)('sync-pricing-from-csv CLI (smoke)', () => {
 
     const { code, stdout, stderr } = await runCli([csvPath]);
     expect(code).toBe(0);
-    expect(stderr).toBe('');
+    // stderr now carries the human-readable one-line summary.
+    expect(stderr).toMatch(/\[sync-pricing-from-csv\] SUCCESS: inserted=1/);
 
     // Last JSON line in stdout is the summary.
     const lines = stdout
