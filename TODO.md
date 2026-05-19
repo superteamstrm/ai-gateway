@@ -195,8 +195,10 @@ should bring it back into scope.
 - **Текущий impact**: нулевой. Дополнительный consumer запустит
   миграцию в момент его создания.
 
-## Submit orphan detection — fal job без DB row
+## #15 Submit orphan detection — fal job без DB row
 
+- **Status**: PARTIALLY CLOSED by Stage 8. Stage 9 full closure pending —
+  see "Stage 9 partial close" subsection.
 - **Now**: Stage 5 идёт по варианту "provider.submit → INSERT requests"
   (see Stage 5 plan, open point #1). Если INSERT падает после
   успешного `provider.submit`, у fal остаётся job, который мы
@@ -213,6 +215,23 @@ should bring it back into scope.
   `worker_orphan_fal_jobs_total{provider}` + структурированный
   error log для алерта оператора. На MVP delete не делаем
   (TTL fal storage сам подтянет).
+- **Stage 8 partial close**: PollStaleJobsJob's ancient-row branch
+  (created_at >1h since insert and still in_flight) marks the row
+  `timeout` without a fal call. This catches the **orphan-with-DB-row**
+  shape — submit succeeded, INSERT succeeded, then the poll path
+  failed silently (network, timeout, etc.). The row gets resolved
+  within 1h of going silent rather than sitting forever.
+- **What's still open**: the **orphan-without-DB-row** shape —
+  fal accepted the job but our INSERT failed before recording
+  `external_id`. No row exists for `poll-stale-jobs` to scan.
+  This requires fal's Usage API to discover.
+- **Stage 9 partial close path**: `reconcile-fal-usage` cross-references
+  fal's daily-usage listing against `requests.external_id`. fal-billed
+  external_ids with no matching row → orphan. Emit
+  `worker_orphan_fal_requests_total{provider}` + record in
+  `billing_reconciliation.details`. After N consecutive days of
+  observed zero orphans in production (N≥30, configurable), close
+  this TODO entirely.
 - **Текущий impact**: нулевой пока INSERT не падает. Postgres-сосед
   локально, p99 INSERT <5ms, вероятность edge-case низкая, но
   ненулевая в долгосрочной перспективе.
@@ -432,7 +451,11 @@ should bring it back into scope.
   high quota" not "unlimited" and changes the metric meaning. An
   explicit boolean is unambiguous and forward-compatible.
 
-## ZSET memory growth for rate-limit keys (Stage 7)
+## #25 ZSET memory growth for rate-limit keys (Stage 7)
+
+- **Status**: PARTIALLY CLOSED by Stage 8 — Scheduler + Job
+  infrastructure now exists. See "Stage 8 partial close"
+  subsection.
 
 - **Now**: Stage 7 C1 sets `PEXPIRE` after every successful ZADD,
   so a project that goes silent for 60s has its ZSET garbage-
@@ -465,31 +488,42 @@ should bring it back into scope.
   primitive to build. Reduces this from a multi-commit Stage to
   a single commit.
 
-## Worker startup race window (signal handlers not installed)
+## #32 Worker startup race window (signal handlers not installed)
 
 - **Now**: Stage 8 C4/C5 documents the gap between worker boot and
   `installSignalHandlers` as acceptable — "до этого SIGTERM
   прерывает процесс без graceful, это OK, ещё ничего не работает."
-  In normal operation the gap is microseconds and harmless.
-  Validated for current scope: nothing scheduled before signal
-  handlers, eager `pingInfrastructure` is the only async I/O
-  before handlers install, and it bounds at the per-client
-  default timeout.
-- **Trigger**: first restart-loop incident caused by a SIGTERM
-  arriving during the boot window — e.g., a Kubernetes node
-  drain that sends SIGTERM right as the pod's `pingInfrastructure`
-  step runs.
+  In normal operation the gap is microseconds. Validated for
+  current scope: nothing scheduled before signal handlers, eager
+  `pingInfrastructure` is the only async I/O before handlers
+  install, and it bounds at the per-client default timeout.
+- **Trigger** (concrete — any one of these, OR-style):
+  - Kubernetes `kubectl get events --field-selector
+    reason=Killing` shows ≥1 pod terminated with `Reason: Killing`
+    BEFORE the worker's log line `"Worker ready — scheduler
+    running"` appears in pod stdout. Single occurrence is enough
+    — it means a node drain or eviction landed inside the boot
+    window in production.
+  - `worker` deployment restart count > 3 in any rolling 1h
+    window AND log inspection of the restarted pods shows the
+    last log line as `"Worker starting"` or `"Worker
+    infrastructure ping ok"` (never reached `"Worker ready"`).
+  - `pingInfrastructure` p95 in production > 500ms (measure by
+    diffing the `"Worker starting"` and `"Worker infrastructure
+    ping ok"` log timestamps in Loki / Sentry breadcrumbs). Long
+    pings widen the race window from microseconds to
+    half-seconds, making the OR-trigger above more likely.
 - **Plan**: install signal handlers BEFORE `pingInfrastructure`,
   using a `pendingShutdown` flag that defers actual cleanup until
-  deps are constructed. Adds ~10 lines of state machine glue.
-  Worth deferring until the incident shows the gap actually
-  matters in deployment.
+  deps are constructed. Adds ~10 lines of state machine glue. Pin
+  the new ordering with a unit test that asserts
+  `installSignalHandlers` is called before any `await` in `main()`.
 - **Текущий impact**: zero observed. Eager ping (Stage 8 C5) is
   the only async call in the gap; typical wall-time is <50ms;
   Kubernetes terminationGracePeriodSeconds is 30s by default
   so the window is statistically negligible.
 
-## Production builds run TypeScript via tsx (not pre-compiled)
+## #33 Production builds run TypeScript via tsx (not pre-compiled)
 
 - **Now**: Stage 8 C5 Docker runtime uses `tsx` to execute `.ts`
   source directly. Workspace packages declare `main` / `exports`
@@ -499,19 +533,28 @@ should bring it back into scope.
   complexity of dual-resolution `main`/`exports` or a publishConfig
   rewrite step. Worker / gateway restart only on deploys, not
   per-request, so the overhead is irrelevant on the hot path.
-- **Trigger**: one of:
-  - cold-start latency becomes user-visible (serverless platform,
-    rolling deploys with strict SLO on time-to-ready).
-  - CI build times explode because tsx re-parses on every container
-    start in test pipelines.
-  - profiling shows tsx adding measurable per-request overhead
-    (would indicate a regression in tsx; investigate first).
+- **Trigger** (concrete — any one of these):
+  - Cold-start p50 in production > 2500ms (measured kubelet
+    `PodScheduled` → first `/health` 200 OK; track via Prometheus
+    `kube_pod_status_ready` minus `kube_pod_start_time`). Means
+    rolling deploys take long enough that operators feel it.
+  - CI pipeline test stage wall-time > 8 minutes AND profiling
+    shows >20% of that spent in tsx parse phase (run
+    `pnpm vitest run --reporter=verbose` and grep for "transform"
+    timings — currently <500ms across the full suite).
+  - Move to a serverless / FaaS deploy target with SLO on
+    cold-start (e.g. Cloud Run with min-instances=0 + per-request
+    billing — every cold start pays the tsx parse).
+  - Any production tracing shows tsx adding p99 > 50ms to
+    per-request latency (would indicate a tsx regression that
+    requires bisect + report upstream BEFORE switching builds).
 - **Plan**: add an `esbuild` bundle step per entry point —
   produces a single self-contained `packages/<x>/dist/index.js`
   with all workspace deps inlined. Dockerfile switches runtime
   CMD to `node packages/<x>/dist/index.js`. Estimated ~500ms
   build, 0ms startup. Bundles aren't published — they're
-  Docker-image artifacts.
+  Docker-image artifacts. Pin success with a cold-start
+  benchmark added to the CI pipeline.
 - **Текущий impact**: zero in production. The tsx overhead is
   amortized across a process lifetime measured in hours.
 
