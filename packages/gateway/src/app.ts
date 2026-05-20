@@ -4,6 +4,7 @@ import type {
   MetricsRecorder,
   QueueService,
   RateLimitService,
+  StatsService,
   StorageProvider,
 } from '@ai-gateway/core';
 import { noopMetricsRecorder } from '@ai-gateway/core';
@@ -18,6 +19,7 @@ import { registerQueueImagesUploadRoute } from './routes/images/upload.js';
 import { registerQueueResultRoute } from './routes/queue/result.js';
 import { registerQueueStatusRoute } from './routes/queue/status.js';
 import { registerQueueSubmitRoute } from './routes/queue/submit.js';
+import { registerStatsMeRoute } from './routes/stats/me.js';
 
 /**
  * Default pino serializers attached to every Fastify logger created by
@@ -81,6 +83,13 @@ export interface AppOptions {
     readonly defaultFalApiKey: string;
   };
   /**
+   * Stats orchestrator. When provided, the /v1 scope registers
+   * `GET /v1/stats/me` (Stage 10). Same auth + rate-limit scope as
+   * queue / upload — the rate-limit ZSET entry from this request
+   * is reflected back in `response.rate_limit.current_rpm`.
+   */
+  statsService?: Pick<StatsService, 'getStats'>;
+  /**
    * Shutdown lifecycle handles. When provided, `buildApp` registers Fastify
    * `onClose` hooks for db, redis and statsWriter (LIFO execution — see
    * `lifecycle.ts`).
@@ -111,6 +120,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     const queueService = options.queueService;
     const storage = options.storage;
     const rateLimitService = options.rateLimitService;
+    const statsService = options.statsService;
     await app.register(
       async (scope) => {
         await scope.register(authPlugin, authServices);
@@ -145,7 +155,12 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
             { prefix: '' },
           );
         }
-        // /v1/stats — future stages.
+        if (statsService) {
+          await registerStatsMeRoute(scope, {
+            statsService,
+            metrics: options.metrics ?? noopMetricsRecorder,
+          });
+        }
       },
       { prefix: '/v1' },
     );

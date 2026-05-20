@@ -322,6 +322,39 @@ describe('StatsService', () => {
       });
     });
 
+    it('cache miss path emits gateway_stats_cache_misses_total{period}', async () => {
+      h.repo.aggregateByPeriod.mockResolvedValue([]);
+      h.rateLimit.readOnlyCheck.mockResolvedValue(rlOk());
+
+      await h.service.getStats({ projectId: PROJECT_ID, period: '7d', limitRpm: null });
+
+      expect(h.metrics.inc).toHaveBeenCalledWith('gateway_stats_cache_misses_total', {
+        period: '7d',
+      });
+      // And hits MUST NOT be incremented on the miss path.
+      expect(h.metrics.inc).not.toHaveBeenCalledWith('gateway_stats_cache_hits_total', {
+        period: '7d',
+      });
+    });
+
+    it('cache hit path does NOT emit miss counter', async () => {
+      h.repo.aggregateByPeriod.mockResolvedValue([]);
+      h.rateLimit.readOnlyCheck.mockResolvedValue(rlOk());
+
+      // Prime cache.
+      await h.service.getStats({ projectId: PROJECT_ID, limitRpm: null });
+      h.metrics.inc.mockClear();
+
+      // Second call: hit, no miss emission.
+      await h.service.getStats({ projectId: PROJECT_ID, limitRpm: null });
+      expect(h.metrics.inc).toHaveBeenCalledWith('gateway_stats_cache_hits_total', {
+        period: '24h',
+      });
+      expect(h.metrics.inc).not.toHaveBeenCalledWith('gateway_stats_cache_misses_total', {
+        period: '24h',
+      });
+    });
+
     it('cache key partitions by (projectId, period)', async () => {
       h.repo.aggregateByPeriod.mockResolvedValue([]);
       h.rateLimit.readOnlyCheck.mockResolvedValue(rlOk());

@@ -143,12 +143,15 @@ export class StatsService {
       // complaint can flip the log level and see whether the
       // response is coming from cache or live CH. projectId is safe
       // at debug log level (not in metrics labels).
-      this.logger?.debug(
-        { projectId: input.projectId, period, cacheKey },
-        'stats: cache hit',
-      );
+      this.logger?.debug({ projectId: input.projectId, period, cacheKey }, 'stats: cache hit');
       return cached;
     }
+
+    // Cache miss — explicit counter so the Grafana hit-ratio query
+    // is a single divide instead of (total - hits) / total. Emitted
+    // BEFORE the parallel fetch so an exception downstream doesn't
+    // make the miss disappear from the metric.
+    this.metrics.inc('gateway_stats_cache_misses_total', { period });
 
     // 2) Compute the sliding window. `endDate` is exclusive — the
     //    SQL filter is `ts < endDate` (half-open) per §6.6.
