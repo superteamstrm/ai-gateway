@@ -258,6 +258,133 @@ polling.
 - Block ratio > 5% over 10 min → quota tuning needed OR runaway
   client.
 
+### Stats endpoint (Stage 10 — `/v1/stats/me`)
+
+Per-project sliding-window usage summary. The endpoint is cached
+in Redis for 60 s per `(project_id, period)`; the recipes below
+separate "how many requests" from "what fraction hit the cache"
+from "what's the load on ClickHouse".
+
+Available counters:
+
+```
+gateway_stats_requests_total{period, auth_source}    # one per request
+gateway_stats_cache_hits_total{period}               # one per cache hit
+gateway_stats_cache_misses_total{period}             # one per cache miss
+gateway_stats_cache_corruption_total{period}         # one per corrupt cache row
+gateway_stats_cache_errors_total{period, op}         # op ∈ {get, set}
+```
+
+Cardinality budget: 3 periods × 2 auth_sources = 6 series on the
+entry counter; 3 series per cache counter. Total <30 across all
+stats metrics — trivial for Prometheus.
+
+#### Request rate per period
+
+```promql
+sum by (period) (rate(gateway_stats_requests_total[5m]))
+```
+
+Expected steady state: a small number, dominated by dashboard
+polling. A spike to >10 RPS suggests automation hammering the
+endpoint — check if a client is polling faster than the 60 s
+cache TTL.
+
+#### Cache hit ratio (load-bearing operator signal)
+
+```promql
+sum(rate(gateway_stats_cache_hits_total[5m]))
+  / sum(rate(gateway_stats_requests_total[5m]))
+```
+
+Threshold interpretation:
+
+  - **> 0.7** — healthy. Operators are hitting the cache as
+    intended; ClickHouse is mostly idle on the stats path.
+  - **0.3–0.7** — typical right after a deploy (cache empty) or
+    during low-traffic windows where requests are spread out
+    enough that the cache repeatedly expires between calls.
+  - **< 0.3** — investigate. Either the cache is being DEL'd
+    unusually often (operators repeatedly forcing refresh per
+    runbook §"Why stats may seem outdated"), OR there's a client
+    hitting the endpoint with a window narrower than 60 s.
+
+Sanity check identity:
+
+```promql
+# Should equal gateway_stats_requests_total within a small skew
+# (Redis error path counts as a miss but doesn't fire the request
+# counter twice — both counters are emitted once per request).
+gateway_stats_cache_hits_total + gateway_stats_cache_misses_total
+```
+
+#### Auth-source mix
+
+```promql
+sum by (auth_source) (rate(gateway_stats_requests_total[5m]))
+```
+
+Surfaces which authentication path is consuming the endpoint —
+useful for capacity / abuse triage. Mobile JWT-heavy traffic is
+expected today; a sudden jump in `auth_source="api_key"` may mean
+a backend integration is polling stats.
+
+#### Redis cache health
+
+```promql
+# Cache errors per minute — should be zero in steady state.
+sum by (op) (rate(gateway_stats_cache_errors_total[5m]))
+
+# Cache corruption — should also be zero. A non-zero rate after
+# a deploy is the classic signature of a response-schema change
+# without bumping the cache key version.
+sum by (period) (rate(gateway_stats_cache_corruption_total[5m]))
+```
+
+#### ClickHouse pressure attributable to stats
+
+```promql
+# Misses are the only stats-endpoint requests that hit CH. Use
+# this as a stand-in for ClickHouse load until the Stage 11
+# clickhouse_query_duration_seconds histogram lands.
+sum by (period) (rate(gateway_stats_cache_misses_total[5m]))
+```
+
+`30d` misses are the most expensive (cross-partition scan). A
+shift in the mix toward `30d` correlates with bigger CH cost
+per call.
+
+#### Suggested alerts
+
+- `rate(gateway_stats_cache_errors_total[5m]) > 0.01` per second
+  → Redis is failing GET/SET sometimes; the endpoint is serving
+  but at degraded latency (every miss now hits CH).
+- `rate(gateway_stats_cache_corruption_total[5m]) > 0` for more
+  than 5 minutes after a deploy → schema drift between code
+  and cached payloads; investigate `StatsResponseSchema` vs.
+  prior version.
+- Hit ratio falling below 0.3 sustained over 1 hour → either
+  client polling too aggressively or the cache is broken;
+  page if hit ratio is < 0.1.
+
+#### Future: p95 latency
+
+Stage 11 adds the cross-route
+`gateway_request_duration_seconds_bucket{route, method}`
+histogram. Once that lands:
+
+```promql
+histogram_quantile(0.95,
+  sum by (le) (
+    rate(gateway_request_duration_seconds_bucket{
+      route="/v1/stats/me", method="GET"
+    }[5m])
+  )
+)
+```
+
+SLO target per §6.6: < 500 ms p99 once dashboards are wired up.
+
 ### Stage 8 — Worker
 
 To be added with the first jobs (`flush-stats`, `poll-stale-jobs`,

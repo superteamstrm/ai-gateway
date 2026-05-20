@@ -443,10 +443,108 @@ reconciliation").
 
 ---
 
+## Why stats may seem outdated (Stage 10 — /v1/stats/me)
+
+`GET /v1/stats/me?period=...` is cached in Redis for **60 seconds**
+per `(project_id, period)` tuple. An operator who runs a request,
+fires more inference work, then immediately re-runs the stats call
+will see **stale numbers until the TTL expires**.
+
+This is intentional. ClickHouse aggregation across 30 days of
+`request_events` for a high-traffic project costs ~50–200 ms; doing
+it on every dashboard refresh would burn CH cycles for no gain.
+60 s matches the typical Grafana panel refresh cadence and the
+"check usage" reflex pattern operators actually use.
+
+### Symptoms
+
+- "I just ran 100 requests but `request_count` is still 0."
+- "The dashboard says X but the SQL query against
+  `request_events` shows X+N."
+- "My cost line hasn't moved in a minute even though I'm seeing
+  new completions in the live tail."
+
+### How to confirm cache vs. live data
+
+The diagnostic counters are `gateway_stats_cache_hits_total`
+paired with `gateway_stats_cache_misses_total` (both labeled by
+`period`). Each `/v1/stats/me` call increments exactly one of
+these depending on outcome.
+
+```promql
+# Hit ratio over the last 5 minutes. Above ~0.5 means most
+# operator requests are served from cache (expected steady state).
+sum(rate(gateway_stats_cache_hits_total[5m]))
+  / sum(rate(gateway_stats_requests_total[5m]))
+```
+
+If the operator is investigating "are MY stats stale":
+
+  - **Single-shot path**: look at the response — the
+    `period_start_utc` / `period_end_utc` ISO strings anchor the
+    window. They stay stable across cache hits, so an end stamp
+    that's 50+ seconds in the past confirms a cache hit.
+  - **Server-side path**: enable debug logging on the gateway
+    (`LOG_LEVEL=debug`). The StatsService logs
+    `'stats: cache hit'` with `projectId` and `cacheKey` whenever
+    a hit happens. The absence of that log line on a fresh call
+    proves it was a miss (live CH query).
+
+### Forcing a refresh
+
+There is no `?nocache` query param by design — exposing one would
+let a misbehaving client trivially bypass the cache and DDoS the
+ClickHouse aggregate path.
+
+Operator escalation path:
+
+  1. **Wait 60 s.** Eight out of ten "stale stats" reports resolve
+     here. Tell the user the bound.
+  2. **DEL the cache key**: `redis-cli DEL "stats:{project_uuid}:{period}"`
+     (substitute the project's UUID and the period — `24h` /
+     `7d` / `30d`). Next call will miss → fresh CH query → SETEX
+     with fresh 60 s TTL. This is the only legitimate "force
+     refresh" path; document it in the support ticket so we can
+     audit operator use over time.
+  3. **If the operator keeps DEL'ing**: their dashboard refresh
+     cadence is faster than 60 s. That's a process problem
+     (Grafana panel set to 10 s refresh against an endpoint built
+     for 60 s); the answer is to widen their panel cadence, not
+     to shrink the TTL.
+
+### Why no per-event cache invalidation
+
+Events arrive at up to ~1 k RPS during peak hours. Invalidating
+the cache on every `request_events` INSERT would turn the cache
+into a write-amplifier with a worse hit rate than TTL — and
+multiple aggregation reads per minute (which is what the cache is
+*for*) would never get any benefit. The 60 s TTL is the right
+trade-off; see `ARCHITECTURE.md` §6.6 caching section for the
+full reasoning.
+
+### Cache-corruption recovery
+
+If `StatsResponseSchema` rejects a cached payload (Zod parse
+failure or shape mismatch), the StatsService:
+
+  1. DELs the corrupted key.
+  2. Emits `gateway_stats_cache_corruption_total{period}`.
+  3. Falls through to ClickHouse and re-populates the cache.
+
+Operators do not need to intervene — the corruption metric
+should stay at zero in steady state. A non-zero rate indicates
+either a deploy that changed the response schema without
+versioning the cache key, OR external corruption (someone
+manually setting the Redis key). Both are deploy / ops issues,
+not user-facing data loss.
+
+---
+
 ## Cross-references
 
 - `ARCHITECTURE.md` §8.1 — pricing manual workflow design
 - `ARCHITECTURE.md` §8.4 — billing reconciliation design
+- `ARCHITECTURE.md` §6.6 — `/v1/stats/me` contract + cache design
 - `docs/fal-api-notes.md` — fal API surface notes including the
   Stage 9 C4 "pricing/usage API doesn't exist" discovery
 - `docs/integration-lessons.md` Lesson 5 — Stage 9 pivot
@@ -455,3 +553,5 @@ reconciliation").
   (revisit Stage 9 with original D1 auto-sync design)
 - `TODO.md` #15 — submit orphan detection (Stage 8 partial;
   Stage 9 closure path revoked, see TODO #40)
+- `TODO.md` #42 — StatsRepo schema-drift mapped to 502 should be 500
+- `TODO.md` #43 — Stats cache thundering-herd protection
