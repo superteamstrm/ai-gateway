@@ -1,5 +1,5 @@
-import type { ClickHouseClient } from '@clickhouse/client';
 import { type ProjectId, ProviderError, ValidationError } from '@ai-gateway/shared';
+import type { ClickHouseClient } from '@clickhouse/client';
 import { z } from 'zod';
 
 /**
@@ -37,13 +37,11 @@ const StatsRowSchema = z
      * downstream Decimal.js arithmetic round-trips without
      * precision loss. NULL → '0' so callers never special-case it.
      */
-    total_cost_usd: z
-      .union([z.string(), z.number(), z.null()])
-      .transform((v) => {
-        if (v === null) return '0';
-        if (typeof v === 'number') return v.toString();
-        return v;
-      }),
+    total_cost_usd: z.union([z.string(), z.number(), z.null()]).transform((v) => {
+      if (v === null) return '0';
+      if (typeof v === 'number') return v.toString();
+      return v;
+    }),
     unpriced_count: z.coerce.number().int().nonnegative(),
   })
   .strict();
@@ -186,10 +184,9 @@ export function createStatsRepo(options: StatsRepoOptions): StatsRepo {
       // always get a structured rejection when cancellation has
       // already fired (request shutdown, client disconnect).
       if (abortSignal.aborted) {
-        throw new ProviderError(
-          `StatsRepo.aggregateByPeriod: aborted before query started`,
-          { cause: abortSignal.reason },
-        );
+        throw new ProviderError('StatsRepo.aggregateByPeriod: aborted before query started', {
+          cause: abortSignal.reason,
+        });
       }
 
       let rs: Awaited<ReturnType<typeof ch.query>>;
@@ -222,10 +219,9 @@ export function createStatsRepo(options: StatsRepoOptions): StatsRepo {
         // Wrap CH client errors in ProviderError so the route /
         // service layer doesn't need to depend on @clickhouse/client
         // error types.
-        throw new ProviderError(
-          `StatsRepo.aggregateByPeriod: ClickHouse query failed`,
-          { cause: err },
-        );
+        throw new ProviderError('StatsRepo.aggregateByPeriod: ClickHouse query failed', {
+          cause: err,
+        });
       }
 
       const json = (await rs.json()) as unknown;
@@ -234,10 +230,9 @@ export function createStatsRepo(options: StatsRepoOptions): StatsRepo {
         // Schema drift — CH returned a shape we don't recognize.
         // Surface as ProviderError so caller logs include the
         // Zod issue list via `cause`.
-        throw new ProviderError(
-          `StatsRepo.aggregateByPeriod: malformed ClickHouse response`,
-          { cause: parsed.error },
-        );
+        throw new ProviderError('StatsRepo.aggregateByPeriod: malformed ClickHouse response', {
+          cause: parsed.error,
+        });
       }
       return parsed.data.data;
     },
