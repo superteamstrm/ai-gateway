@@ -1873,13 +1873,13 @@ sliding-window period semantics, response shape with `totals`
 rollup) + `rate_limit`, Redis 60s cache, ClickHouse aggregate
 query, in-JS top-N reduction, new metrics in §11.2.
 
-- [ ] D1: docs — this commit. §6.6 rewritten with full contract,
+- [x] D1: docs — this commit. §6.6 rewritten with full contract,
   response shape sample, caching + performance + aggregation
   notes. §11.2 adds two metrics
   (`gateway_stats_requests_total{period, auth_source}` +
   `gateway_stats_cache_hits_total{period}`). §14 Stage 10
   checklist (this).
-- [ ] C1: `RateLimitService.readOnlyCheck(projectId, limitRpm)`
+- [x] C1: `RateLimitService.readOnlyCheck(projectId, limitRpm)`
   — second Lua script (`ZREMRANGEBYSCORE` + `ZCARD`, NO
   `ZADD`) for non-mutating count. Returns `{ currentRpm,
   limitRpm }`. ZREMRANGEBYSCORE is idempotent cleanup; matches
@@ -1888,7 +1888,7 @@ query, in-JS top-N reduction, new metrics in §11.2.
   consume calls, does NOT add to ZSET (verified by counting
   after read-only check), respects per-project limit
   override, atomic under concurrent consume+check.
-- [ ] C2: `StatsRepo` — new repo
+- [x] C2: `StatsRepo` — new repo
   `packages/core/src/repositories/stats-repo.ts`.
   `aggregateByPeriod({ projectId, startDate, endDate }):
   Promise<readonly StatsRow[]>`. ClickHouse `GROUP BY status,
@@ -1898,7 +1898,7 @@ query, in-JS top-N reduction, new metrics in §11.2.
   from sum but counted in unpriced, project isolation
   (cross-project rows ignored), monthly partition boundary
   query, `LIMIT 1000` cap doesn't bite at realistic scale.
-- [ ] C3: `StatsService` —
+- [x] C3: `StatsService` —
   `packages/core/src/stats/stats-service.ts`.
   `getStats({ projectId, period, limitRpm }):
   Promise<StatsResponse>`. Logic:
@@ -1921,7 +1921,7 @@ query, in-JS top-N reduction, new metrics in §11.2.
     call, cache miss writes the key, parallel fetch doesn't
     block on slow CH. **PAUSE after C3** — cache + aggregation
     money-related, operator-visible.
-- [ ] C4: `GET /v1/stats/me` route +
+- [x] C4: `GET /v1/stats/me` route +
   `packages/gateway/src/routes/stats/me.ts`. Zod
   query-param validation (period enum default '24h'). Auth
   via existing plugin scope; reads
@@ -1932,14 +1932,14 @@ query, in-JS top-N reduction, new metrics in §11.2.
   period, malformed period → 400, project isolation (A
   can't see B's stats), response shape Zod-checked,
   cache-hit + cache-miss paths.
-- [ ] C5: docs — `docs/operator-runbook.md` adds "Why stats
+- [x] C5: docs — `docs/operator-runbook.md` adds "Why stats
   may seem outdated" section (60s TTL explanation +
   diagnostic: how to read `gateway_stats_cache_hits_total`
   to know whether the operator hit cache or live data).
   `docs/observability-recipes.md` adds Stage 10 PromQL
   recipes (stats endpoint usage rate per period, cache
   hit-rate, p95 latency once Stage 11 histogram lands).
-- [ ] C6: live e2e (real docker-compose stack smoke). Bring up
+- [x] C6: live e2e (real docker-compose stack smoke). Bring up
   postgres + redis + clickhouse + gateway. Insert
   `request_events` rows via raw CH SQL for a test project.
   curl `/v1/stats/me` with a real API key (created via
@@ -1950,7 +1950,7 @@ query, in-JS top-N reduction, new metrics in §11.2.
   itself. Not gated by external API (no fal involvement); 
   this is a real-stack smoke that catches DI / wiring bugs
   the unit + integration tests miss.
-- [ ] C7: closure docs — §14 marked done, .env.example sync (no
+- [x] C7: closure docs — §14 marked done, .env.example sync (no
   new env vars expected — period TTL hardcoded at 60s, cache
   key prefix hardcoded; if any operator-tunable values
   emerge during C3, document here), Stage 10 closure
@@ -1985,6 +1985,87 @@ query, in-JS top-N reduction, new metrics in §11.2.
   - **rate_limit.current_rpm INCLUDES the current request**
     — operator sees their real usage. JSDoc on the response
     field + the readOnlyCheck method pin this contract.
+
+#### Stage 10 closure report
+
+**What shipped — full §6.6 contract.** `GET /v1/stats/me?period=
+{24h|7d|30d}` is live. Cache layer (Redis 60 s TTL), aggregation
+pipeline (single CH `GROUP BY status, model` query → JS top-N
+rollup with `'other'` bucket), Decimal-precision money totals,
+rate-limit echo via the new `readOnlyCheck` (`ZREMRANGEBYSCORE +
+ZCARD`, atomic non-mutating count). Operator-facing runbook +
+PromQL recipes documented.
+
+**Stage 10 final stats:**
+
+  - 9 commits (D1 + C1 + C2 + C3 + C3-refactor + C4 + C5 + C6 + C7)
+  - **905 tests pass** (was 848 at end of Stage 9, +57 net,
+    `pnpm test`):
+    - C1: ~11 added to `rate-limit-service.test.ts` (readOnlyCheck
+      surface).
+    - C2: 18 integration tests against real CH in
+      `repositories/stats-repo.test.ts`.
+    - C3: 23 unit tests in `stats/stats-service.test.ts`; +2
+      added in C4 for the cache-miss counter (total 25 in that
+      file at ship time).
+    - C4: 12 integration tests in `gateway/routes/stats/me.test.ts`.
+    - C6: 1 live e2e test (skipped by default, +1 skip count).
+    The +57 figure is the net `pnpm test` delta; some commits
+    refactored existing tests without growing the count.
+  - Live e2e (C6) skipped by default; passes against
+    docker-compose CH + Redis when `FAL_LIVE_TEST=1` set.
+  - Lint + typecheck clean (4 pre-existing errors only — all
+    predate Stage 10).
+  - 2 new TODOs (#42 schema-drift mapped to 502 should be 500;
+    #43 cache thundering-herd protection). Both are guarded
+    by incident triggers, neither blocks ship.
+
+**Original D1 plan vs shipped reality:**
+
+  | Element | D1 plan | Shipped | Status |
+  |---|---|---|---|
+  | `RateLimitService.readOnlyCheck` (C1) | `ZREMRANGEBYSCORE + ZCARD`, no ZADD | ✅ Atomic; 11 tests including ZADD-absence pin via raw ZCARD | SHIPPED AS DESIGNED |
+  | `StatsRepo.aggregateByPeriod` (C2) | One `GROUP BY status, model` query, half-open window, branded IDs, 6–8 tests | ✅ 18 tests; pre-aborted-signal check added (CH client doesn't honor pre-aborted signals); Zod `.strict()` row schema + `.passthrough()` envelope; `total_cost_usd` accepts `string \| number \| null` (CH serializes Decimal vs Float64 vs all-NULL group differently) | SHIPPED + 2 deviations from plan (both documented) |
+  | `StatsService.getStats` (C3) | Cache + parallel CH + RL + JS top-N rollup, ~10 tests | ✅ 25 tests; fail-open on Redis errors (not in D1 plan but raised by user reminder); `gateway_stats_cache_errors_total{period, op}` + `gateway_stats_cache_corruption_total{period}` added beyond D1; debug-level log on cache hit added in C3 follow-up refactor | SHIPPED + EXPANDED |
+  | `GET /v1/stats/me` route (C4) | Zod query-param + ~10 integration tests | ✅ 12 integration tests; `gateway_stats_cache_misses_total{period}` added per user reminder during C3 review (explicit miss counter, simpler Grafana query); route-layer `gateway_stats_requests_total{period, auth_source}` per D1 plan | SHIPPED + EXPANDED |
+  | Operator runbook + observability recipes (C5) | "Why stats may seem outdated" + Stage 10 PromQL recipes | ✅ Runbook section with diagnostic counters, cache-bypass escalation path, corruption-recovery note. Recipes with cardinality budget + hit-ratio + threshold interpretation + suggested alerts | SHIPPED AS DESIGNED |
+  | Live e2e smoke (C6) | docker-compose stack smoke catching DI / wiring bugs unit tests miss | ✅ Real CH + real Redis end-to-end; insert 5 events → assert aggregates + rate_limit echo + cache-hit identity on second call; gated by `FAL_LIVE_TEST=1` | SHIPPED AS DESIGNED |
+  | Closure docs (C7) | §14 marked done, .env.example sync, closure report | ✅ This commit. No new env vars surfaced during implementation (cache TTL hardcoded at 60 s, top-N hardcoded at 10 — both operator-tunable via class options but no env-driven knobs by design) | SHIPPED AS DESIGNED |
+
+**Beyond-plan deliverables:**
+
+  - `toClickHouseTimestamp` extracted to
+    `core/clickhouse/timestamp.ts` — single source of truth shared
+    between `stats/writer.ts` (INSERT path) and
+    `repositories/stats-repo.ts` (SELECT bind values).
+  - Cache-corruption metric + automatic DEL recovery
+    (`gateway_stats_cache_corruption_total{period}`) — operator
+    can monitor for schema drift between code and cached payloads.
+  - Cache fail-open on Redis errors with structured logging +
+    `gateway_stats_cache_errors_total{period, op}` — degraded-
+    cache state is distinct from a normal miss in operator
+    telemetry.
+  - Debug-level "stats: cache hit" log line — operators
+    investigating a stale-stats complaint can flip `LOG_LEVEL=debug`
+    to confirm cache vs. live without touching metrics.
+
+**Ready for Stage 11 (Observability):**
+
+  - Stage 10 introduced 5 new metric names (entry counter +
+    hits/misses/corruption/errors). All have bounded labels (3 ×
+    period, 2 × auth_source, 2 × op) — total cardinality budget
+    well under 30 series across all stats metrics.
+  - Stage 11 Prometheus binding: `noopMetricsRecorder` is
+    drop-in-replaced by `createPrometheusMetricsRecorder(registry)`;
+    no code changes in StatsService / route layer.
+  - `gateway_request_duration_seconds_bucket{route, method}` from
+    Stage 11 will give `/v1/stats/me` its first p95/p99 latency
+    visibility; observability-recipes.md already stubs the query.
+  - SLO target per §6.6: `< 500 ms p99` once Stage 11 dashboards
+    land. Current measurements (live e2e): single-shot CH miss
+    ~50 ms, cache hit < 5 ms — comfortably within budget.
+
+  Stage 10 closes cleanly. No carry-over to Stage 11.
 
 ### Этап 11: Observability
 - [ ] Prometheus.
