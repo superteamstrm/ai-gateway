@@ -139,6 +139,14 @@ export class StatsService {
     const cached = await this.tryReadCache(cacheKey, period);
     if (cached !== null) {
       this.metrics.inc('gateway_stats_cache_hits_total', { period });
+      // Debug-level only — operators investigating a stale-stats
+      // complaint can flip the log level and see whether the
+      // response is coming from cache or live CH. projectId is safe
+      // at debug log level (not in metrics labels).
+      this.logger?.debug(
+        { projectId: input.projectId, period, cacheKey },
+        'stats: cache hit',
+      );
       return cached;
     }
 

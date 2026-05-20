@@ -960,3 +960,48 @@ should bring it back into scope.
 - **Текущий impact**: nil at MVP scale. Operator monthly
   cadence means ~1-2 re-runs per row max; history stays
   under 5 entries even after a year of corrections.
+
+## #42 StatsRepo schema-drift surfaced as ProviderError (502)
+
+- **Now**: `StatsRepo.aggregateByPeriod` wraps both ClickHouse transport
+  errors AND Zod schema-validation failures (CH returned an unexpected
+  response shape) in `ProviderError`. ProviderError → 502 Bad Gateway via
+  the gateway error plugin. Semantically a schema drift is OUR contract
+  break (or CH's, but it manifests as an internal data-validation bug),
+  not "the upstream provider returned an error" — closer to a 500.
+- **Trigger**: first incident where CH adds a column / renames a field in
+  the `request_events` SELECT response and the resulting 502 misroutes
+  the page in Sentry (provider-incident triage instead of
+  internal-error triage).
+- **Plan**: option A — new `SchemaDriftError` class (statusCode 500,
+  code `SCHEMA_DRIFT`) in `shared/errors/`. Repo throws SchemaDrift
+  for Zod failures, ProviderError only for CH client errors. Option B —
+  add a discriminator tag (`{cause: parsed.error}` already tells us;
+  the error plugin / Sentry sampler can branch on `err.cause instanceof
+  z.ZodError`). Option A is cleaner; B is zero-migration.
+- **Current impact**: nil — CH schema is frozen and we own the SELECT
+  shape end-to-end. Drift would mean somebody manually altered
+  `request_events` mid-flight.
+
+## #43 Stats cache thundering-herd: concurrent misses → duplicate CH queries
+
+- **Now**: `StatsService.getStats` has no in-flight dedup. N concurrent
+  callers for the same (projectId, period) ALL miss cache, ALL fire the
+  CH `aggregateByPeriod` in parallel, then race to SETEX. Per-call cost
+  in CH: ~50-200ms over a single project's monthly partition; N
+  duplicates ≈ N× that. Acceptable today because typical operator
+  pattern is single-user dashboard refresh.
+- **Trigger**: high-concurrency dashboard polling (Stage 11 Grafana with
+  N panels each calling `/v1/stats/me`, or operator org with M
+  simultaneous viewers), CH duplicate-query rate >10% of total
+  `/v1/stats/me` traffic, or CH CPU pressure visible in
+  `clickhouse_query_duration_seconds` histogram.
+- **Plan**: option A — singleflight pattern (one in-flight Promise per
+  cache key, others `await`'ing). `Map<key, Promise<StatsResponse>>`
+  in the service; promise removed after resolution. Pure JS, no Redis
+  primitives. Option B — Redis SETNX lease lock with short TTL (5s);
+  miss-path acquires lock or polls. Survives multi-process deployments
+  (Stage 12). Option A first; revisit if multi-process Stage 12
+  necessitates B.
+- **Current impact**: bounded by single-process MVP. Multi-worker
+  deployment would multiply duplicates by worker count.

@@ -1,6 +1,7 @@
 import { type ProjectId, ProviderError, ValidationError } from '@ai-gateway/shared';
 import type { ClickHouseClient } from '@clickhouse/client';
 import { z } from 'zod';
+import { toClickHouseTimestamp } from '../clickhouse/timestamp.js';
 
 /**
  * Bounded set of terminal statuses that the stats endpoint cares
@@ -237,13 +238,4 @@ export function createStatsRepo(options: StatsRepoOptions): StatsRepo {
       return parsed.data.data;
     },
   };
-}
-
-/**
- * Converts an ISO-8601 UTC Date into the
- * `YYYY-MM-DD HH:MM:SS.sss` form that ClickHouse `DateTime64(3)`
- * parses natively. Mirrors the helper in `stats/writer.ts`.
- */
-function toClickHouseTimestamp(d: Date): string {
-  return d.toISOString().replace('T', ' ').replace(/Z$/, '');
 }

@@ -6,3 +6,4 @@ export type {
   RunClickHouseMigrationsOptions,
 } from './migrate.js';
 export { connectTestClickHouse, truncateAllClickHouseTables } from './testing.js';
+export { toClickHouseTimestamp } from './timestamp.js';

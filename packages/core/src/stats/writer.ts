@@ -2,6 +2,7 @@ import { ValidationError } from '@ai-gateway/shared';
 import type { ClickHouseClient } from '@clickhouse/client';
 import type { RedisClient } from '../cache/client.js';
 import { type LpopBatcher, createLpopBatcher } from '../cache/lpop-batcher.js';
+import { toClickHouseTimestamp } from '../clickhouse/timestamp.js';
 import type { Logger } from '../observability/logger.js';
 import type { MetricsRecorder } from '../observability/metrics/recorder.js';
 import { type RequestEvent, RequestEventSchema } from './types.js';
@@ -326,18 +327,6 @@ export class ClickHouseStatsWriter {
       await sleep(opts.intervalMs, opts.signal);
     }
   }
-}
-
-/**
- * Converts an ISO-8601 UTC timestamp (`2026-05-15T10:00:00.000Z`) into the
- * `YYYY-MM-DD HH:MM:SS.sss` form that ClickHouse `DateTime64(3)` parses
- * natively via JSONEachRow. CH does not accept the ISO `T` separator nor
- * the `Z` suffix without `parseDateTime64BestEffort`; we control the input
- * shape so the explicit conversion is cheaper than relying on best-effort
- * parsing.
- */
-function toClickHouseTimestamp(iso: string): string {
-  return iso.replace('T', ' ').replace(/Z$/, '');
 }
 
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
