@@ -116,6 +116,19 @@ const ConfigSchema = z.object({
     .positive()
     .default(WORKER_DEFAULTS.pollStaleBatchLimit),
 
+  /**
+   * TCP port for the Prometheus `/metrics` scrape target (Stage 11
+   * §11.6). Default 9100. Set to 0 to pick a random ephemeral port
+   * (tests only — production deployments must pin a known port for
+   * Prometheus's static scrape config).
+   *
+   * Collision note: 9100 is the conventional `node_exporter` port.
+   * If a host adds node_exporter alongside the worker, override
+   * this to 9091 (pushgateway slot, which we don't use) or a
+   * deployment-specific value.
+   */
+  WORKER_METRICS_PORT: z.coerce.number().int().nonnegative().max(65535).default(9100),
+
   /** Overall shutdown grace period in ms. */
   WORKER_SHUTDOWN_TIMEOUT_MS: z.coerce
     .number()

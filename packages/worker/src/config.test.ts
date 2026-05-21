@@ -64,6 +64,26 @@ describe('loadWorkerConfig — defaults', () => {
     expect(config.WORKER_POLL_STALE_LIMIT).toBe(WORKER_DEFAULTS.pollStaleBatchLimit);
     expect(config.WORKER_SHUTDOWN_TIMEOUT_MS).toBe(WORKER_DEFAULTS.shutdownTimeoutMs);
     expect(config.WORKER_SHUTDOWN_DRAIN_TIMEOUT_MS).toBe(WORKER_DEFAULTS.shutdownDrainTimeoutMs);
+    // Stage 11 §11.6: worker /metrics port defaults to 9100. Bumped via
+    // WORKER_METRICS_PORT override (e.g. when node_exporter collides).
+    expect(config.WORKER_METRICS_PORT).toBe(9100);
+  });
+
+  it('WORKER_METRICS_PORT honors override', () => {
+    const config = loadWorkerConfig({
+      ...REQUIRED_ENV,
+      WORKER_METRICS_PORT: '9091',
+    });
+    expect(config.WORKER_METRICS_PORT).toBe(9091);
+  });
+
+  it('WORKER_METRICS_PORT rejects values outside the TCP range', () => {
+    expect(() => loadWorkerConfig({ ...REQUIRED_ENV, WORKER_METRICS_PORT: '70000' })).toThrow(
+      ValidationError,
+    );
+    expect(() => loadWorkerConfig({ ...REQUIRED_ENV, WORKER_METRICS_PORT: '-1' })).toThrow(
+      ValidationError,
+    );
   });
 
   it('NODE_ENV defaults to development; LOG_LEVEL defaults to info', () => {
