@@ -1443,28 +1443,328 @@ RETURNING id;
 
 ### 11.3 Sentry
 
-Один проект, теги `service=gateway|worker`, `env=prod`.
+**One project**, two services (`gateway` + `worker`), tagged so
+operators filter triage queue by surface area.
+
+Mandatory tags on every event:
+
+  - `service` ∈ {`gateway`, `worker`} — which process emitted it.
+  - `environment` ∈ {`dev`, `staging`, `prod`} — Stage 12 env, but
+    the tag ships in Stage 11 so dev events stay separate during
+    pre-prod testing.
+  - `event_tag` — bounded category used for alert/group routing
+    (see table below).
+
+Transport: pino logger has a Sentry transport attached at
+`error` level. The pino log shape (`err`, `cause`, contextual
+fields like `project_id`/`request_id`) feeds Sentry context
+without manual `Sentry.captureException` calls in business code.
+A handful of explicit `Sentry.captureException` are reserved for
+boundary paths where the error doesn't go through pino (e.g.
+Fastify's `setErrorHandler` already-formatted 5xx responses).
+
+#### Event-tag routing rules
+
+`event_tag` is the discriminator. Per-event-tag decision table:
+
+  | event_tag | Severity | Routing | Notes |
+  |---|---|---|---|
+  | `provider_error` | error | **page** (PagerDuty Stage 12) | fal returned non-2xx after retries. Customer-facing 502. |
+  | `provider_timeout` | error | **page** | retry exhausted on a hung fal endpoint. Customer-facing 504. |
+  | `auth_unexpected` | error | **page** | JWT/API-key verify threw something other than AuthError — likely a bug or Firebase outage. |
+  | `migration_failure` | fatal | **page** | DB or CH migration crashed mid-run. Production data-loss adjacent. |
+  | `shutdown_flush_failed` | error | **page** | stats buffer didn't drain within shutdown deadline. Data loss confirmed. |
+  | `validation_error` | warn | **group** (no page) | client-side bad input. Group by route + error message; spikes raise an aggregate ticket. |
+  | `rate_limit_block` | info | **throwaway** (sample 1/100) | high-volume, low-signal. Sampled in case of a forensics need. |
+  | `cache_corruption` | warn | **group** | Redis cache returned non-parsing payload. Almost always a deploy issue. |
+  | `pricing_drift_lookup_miss` | warn | **group** | request hit an unpriced model. Aggregate ticket per (provider, model) pair. |
+  | `reconcile_drift_significant` | warn | **page** during operator hours, group off-hours | billing reconciliation >5% drift on a row. Operator must investigate next business day. |
+  | `job_failed` | error | **group** | scheduler job `fail` outcome. Page if same job_name fails 3× in a row (alert rule, not Sentry). |
+  | `unexpected` | fatal | **page** | catch-all for uncategorized errors. Tag is added at the Fastify error plugin / pino `error.uncaught` handler when no other tag applies. Should trend to zero — non-zero = missing tag definition. |
+
+Implementation: an `eventTag` field on log calls is mapped by
+the Sentry transport to `Sentry.setTag('event_tag', value)` on
+the captured event. Calls that don't set it fall under
+`unexpected` — that's a code smell to fix, not a runtime feature.
+
+#### PII guards
+
+- `user.id` not set (mobile JWT `sub` is a Firebase UID, not PII
+  per our privacy contract, but excluded by default — operator
+  opt-in via Stage 12 config if a debugging case arises).
+- Request bodies NEVER attached. Pino's `request.body` is already
+  excluded from logs (§11.1); the Sentry transport doesn't
+  re-fetch it.
+- Sentry's default `beforeSend` strips `Authorization`,
+  `Cookie`, `api-key` headers — verify in C2 with a unit test
+  that plants those in the captured event payload.
 
 ### 11.4 Grafana дашборды
 
-- Overview (RPS, latency, errors).
-- По проектам.
-- По моделям.
-- Provider health.
-- Worker state.
-- Unpriced models.
-- Billing reconciliation тренд.
+**Provisioning**: file-based (`ops/grafana/dashboards/*.json`
++ `ops/grafana/provisioning/*.yaml`). Dashboards are in git;
+manual edits in the Grafana UI are documentation-only (any
+real change must go through a PR). Same convention as Prometheus
+rule files (§11.5).
+
+#### Dashboard inventory (5 boards)
+
+**1. `gateway-overview.json`** — single-pane health for the
+gateway service. Pinned panels in left-to-right top-to-bottom
+order:
+
+  - **Top row (single-stats)**: RPS (`sum(rate(gateway_requests_submitted_total[5m]))`),
+    error rate % (`sum(rate(gateway_requests_total{status="failed"}[5m])) / sum(rate(gateway_requests_total[5m]))`),
+    p95 latency (`histogram_quantile(0.95, sum by (le) (rate(gateway_request_duration_seconds_bucket[5m])))`).
+  - **Submit-vs-complete divergence (in-flight)** — line:
+    `sum(rate(gateway_requests_submitted_total[5m])) - sum by () (rate(gateway_requests_total[5m]))`.
+    Useful for detecting stuck queues.
+  - **Per-status terminal mix** — stacked area, broken down by
+    `status` ∈ {completed, failed, timeout}.
+  - **Auth-source mix** — pie: `sum by (auth_source) (rate(gateway_requests_submitted_total[5m]))`.
+  - **Provider retries** — `sum by (operation) (rate(provider_retry_attempt_total[5m]))` +
+    `sum by (operation) (rate(provider_retry_exhausted_total[5m]))` overlay.
+  - **Rate-limit block rate** — `sum by (auth_source) (rate(gateway_rate_limit_blocked_total[5m]))`.
+  - **Upload health** — stacked: `sum by (status) (rate(gateway_upload_total[5m]))`;
+    p95 upload duration; upload byte size histogram heatmap.
+  - **Process** — Node.js heap, event-loop lag, file descriptors
+    (prom-client defaults).
+
+**2. `worker-overview.json`** — single-pane health for the worker
+service.
+
+  - **Job tick rate** — `sum by (job_name) (rate(worker_jobs_processed_total[5m]))`.
+  - **Job outcome mix** — stacked by `status` ∈ {success, partial,
+    skipped, fail}.
+  - **Job duration p50/p95** — `histogram_quantile(0.5, ...) by (job_name)`
+    + `histogram_quantile(0.95, ...) by (job_name)`.
+  - **Stats flush throughput** — `rate(worker_stats_written_total[5m])`,
+    overlay `rate(worker_stats_parse_failed_total[5m])` (error
+    line, should be flat at 0).
+  - **Stats integrity** — `rate(worker_stats_repush_total[5m])`
+    (re-push events) + `rate(worker_stats_data_loss_total[5m])`
+    (data loss, RED alert if non-zero).
+  - **Poll-stale outcomes** — `sum by (outcome) (rate(worker_poll_stale_outcomes_total[5m]))`.
+  - **Process** — same Node.js defaults as gateway.
+
+**3. `billing-pricing.json`** — operator-facing financial-ops
+board.
+
+  - **Unpriced model rate** — `sum by (provider) (rate(pricing_unpriced_total[5m]))`.
+    Action: investigate when non-zero — pricing CSV is missing
+    a row.
+  - **Pricing cache corruption** — `rate(pricing_cache_corruption_total[5m])`.
+  - **CSV import outcomes** — `sum by (outcome) (rate(worker_pricing_sync_outcomes_total[5m]))`
+    (one-shot CLI events; rare in steady state).
+  - **Reconciliation drift trend** — over 30d:
+    `sum by (level) (worker_reconcile_drift_total)`. Shows the
+    operator's monthly reconciliation pattern.
+  - **Annotation row**: deploy markers + manual CLI invocations
+    (operator-driven events). Stage 11 only auto-annotates deploy
+    via `GIT_SHA` env; operator CLI annotations are a Stage 13
+    polish.
+
+**4. `stats-api.json`** — `/v1/stats/me` operations board (per
+the C5 observability-recipes Stage 10 section).
+
+  - **Request rate per period** — `sum by (period) (rate(gateway_stats_requests_total[5m]))`.
+  - **Cache hit ratio** — `sum(rate(gateway_stats_cache_hits_total[5m])) / sum(rate(gateway_stats_requests_total[5m]))`.
+  - **Auth-source mix** — `sum by (auth_source) (rate(gateway_stats_requests_total[5m]))`.
+  - **Cache health** — `sum by (op) (rate(gateway_stats_cache_errors_total[5m]))`
+    + `sum by (period) (rate(gateway_stats_cache_corruption_total[5m]))`.
+  - **ClickHouse load (proxied via misses)** — `sum by (period) (rate(gateway_stats_cache_misses_total[5m]))`.
+  - **Future panel placeholder** — p95 latency once
+    `gateway_request_duration_seconds_bucket{route="/v1/stats/me"}`
+    pivots from Stage 5 to per-route (C4 of Stage 11 adds
+    per-route labels to the histogram).
+
+**5. `provider-fal.json`** — fal-specific health.
+
+  - **Retry attempt rate per operation** — `sum by (operation) (rate(provider_retry_attempt_total[5m]))`.
+  - **Retry exhausted rate per operation** — same metric `_exhausted_total`.
+  - **Storage cache corruption** — `rate(storage_cache_corruption_total[5m]) by (reason)`.
+  - **Per-operation p95 (when histogram lands)** — placeholder for
+    Stage 13's `provider_operation_duration_seconds_bucket{operation}`.
+
+#### Optional later (Stage 11 stretch — not in primary scope)
+
+  - `rate-limit-detail.json` — per-`auth_source` blocked rate
+    + Retry-After distribution (needs a Stage 12 histogram).
+  - `queue-detail.json` — per-`status` flow with submit→
+    in_progress→completed conversion funnel.
+
+These are stretch only because the primary 5 already cover the
+on-call needs; we add them when pilot operators ask for the slice.
 
 ### 11.5 Алерты
 
-- Error rate > 5% / 5 min.
-- Latency p95 на `/submit` > 5s.
-- Worker stats не флашил > 5 min.
-- Unpriced model появилась.
-- Reconciliation delta > 5%.
-- `sync-fal-pricing` упал.
-- fal storage upload error rate > 1%.
-- Диск > 80%.
+**Provisioning**: file-based Prometheus rules
+(`ops/prometheus/rules/*.yaml`) + Alertmanager routes
+(`ops/alertmanager/*.yaml`). Same git convention as dashboards.
+Production routes go to PagerDuty (high-severity) +
+email/Slack (warning); dev environment routes to
+`#ai-gateway-dev-alerts` Slack only.
+
+**Routing tiers**:
+
+  - **page** — operator gets paged. Reserved for customer-facing
+    breakage + irrecoverable data loss.
+  - **email/Slack warning** — non-paging, business-hours triage.
+  - **dashboard-only** — no notification, just shows up in
+    dashboards (informational).
+
+#### Critical alerts (page)
+
+  | Rule name | Expression | For | Routing |
+  |---|---|---|---|
+  | `gateway_high_error_rate` | `sum(rate(gateway_requests_total{status="failed"}[5m])) / sum(rate(gateway_requests_total[5m])) > 0.05` | 5m | page |
+  | `gateway_p95_latency_high` | `histogram_quantile(0.95, sum by (le, provider) (rate(gateway_request_duration_seconds_bucket[5m]))) > 5` | 10m | page |
+  | `worker_stats_flush_stalled` | `rate(worker_stats_written_total[5m]) == 0 and rate(gateway_requests_submitted_total[5m]) > 0` | 5m | page |
+  | `worker_stats_data_loss` | `rate(worker_stats_data_loss_total[1m]) > 0` | 0s (immediate) | page |
+  | `provider_retry_storm` | `sum by (operation) (rate(provider_retry_exhausted_total[5m])) > 0.5` | 10m | page |
+  | `gateway_upload_failure_rate_high` | `sum(rate(gateway_upload_total{status="fail"}[5m])) / sum(rate(gateway_upload_total[5m])) > 0.01` | 10m | page |
+  | `migration_or_startup_failure` | Direct Sentry page (no Prometheus expression — events tagged `migration_failure` in §11.3) | — | page |
+  | `shutdown_flush_failed` | `rate(stats_shutdown_flush_failed_total[5m]) > 0` | 0s | page |
+
+#### Warning alerts (Slack/email)
+
+  | Rule name | Expression | For | Routing |
+  |---|---|---|---|
+  | `pricing_unpriced_model_appeared` | `increase(pricing_unpriced_total[1h]) > 0` | 1h | Slack `#ai-gateway-ops` |
+  | `reconcile_drift_significant_appeared` | `increase(worker_reconcile_drift_total{level="significant"}[1d]) > 0` | 1d | Slack `#ai-gateway-ops` + email operator |
+  | `csv_pricing_sync_rejection` | `increase(worker_pricing_sync_outcomes_total{outcome="row_rejected"}[1h]) > 0` | 1h | Slack |
+  | `cache_corruption_post_deploy` | `rate(gateway_stats_cache_corruption_total[5m]) > 0` OR `rate(pricing_cache_corruption_total[5m]) > 0` OR `rate(storage_cache_corruption_total[5m]) > 0` | 5m | Slack |
+  | `stats_endpoint_cache_hit_low` | `sum(rate(gateway_stats_cache_hits_total[1h])) / sum(rate(gateway_stats_requests_total[1h])) < 0.3` | 1h | Slack (informational threshold) |
+  | `rate_limit_block_rate_high` | `sum(rate(gateway_rate_limit_blocked_total[10m])) / sum(rate(gateway_requests_submitted_total[10m])) > 0.05` | 10m | Slack |
+  | `job_repeated_failure` | `sum by (job_name) (increase(worker_jobs_processed_total{status="fail"}[15m])) >= 3` | 15m | Slack |
+
+#### Informational (dashboard-only)
+
+Not Prometheus rules — surfaced via dashboard color thresholds:
+
+  - Disk usage warning (>80%) — node_exporter metric, dashboard
+    color → red; no alert (operator should see at glance).
+  - Process memory > 80% of cgroup limit — Node.js
+    `nodejs_heap_size_used_bytes / nodejs_heap_size_total_bytes`
+    panel with red threshold at 0.8.
+
+#### Cross-environment notes
+
+- Dev/staging routes never page. Same rules evaluate, but
+  Alertmanager's environment-keyed routes silence them in dev.
+- The "for" duration on production rules buffers against
+  transient flutter (e.g. a single bad CH query shouldn't page).
+
+### 11.6 `/metrics` endpoint
+
+**Path**: `GET /metrics` on BOTH gateway and worker. Worker
+exposes it on a separate HTTP server (the worker doesn't host
+business routes, but Prometheus needs a scrape target — a
+minimal Fastify or `http.createServer` on a side port).
+
+**Authentication**: Stage 11 keeps `/metrics` unauthenticated.
+The endpoint reveals operational metadata (no PII, no secrets,
+no auth bypass surface), and Prometheus's pull model requires
+network reachability between scraper and target. Stage 12
+deployment shape places both behind the same private network
+boundary; the endpoint is not exposed to the public internet.
+
+**Performance budget**: **< 100 ms wall-clock per scrape**, per
+the Prometheus operator-pattern standard. At the current ~220
+series total (§11.7), `prom-client`'s `register.metrics()`
+serializes in ~5-15 ms on commodity hardware — full order of
+magnitude under budget. C15 live e2e includes a smoke test that
+pulls `/metrics` and asserts response time.
+
+**Bypass auth + rate-limit plugins**: the `/metrics` endpoint is
+registered OUTSIDE the `/v1` scope on the gateway, alongside
+`/health` and `/health/ready`. Same exemption as health: scrapers
+don't have JWTs and the rate-limit plugin would otherwise
+reject them.
+
+**Content-Type**: `text/plain; version=0.0.4; charset=utf-8`
+(Prometheus text exposition format, set by `prom-client`).
+
+### 11.7 Cardinality audit
+
+Per CLAUDE.md §6 / cardinality discipline pinned in §11.2 — every
+metric below is hand-bounded. Total series count is the sum of
+(distinct label combinations) × (instances).
+
+Stage 11 introduces ONE new auto-added label per series:
+`instance` (Prometheus scrape target id). With 1 gateway pod + 1
+worker pod, this is a × 1 multiplier per metric (each metric
+lives on one process only).
+
+#### Counter / gauge series
+
+  | Metric | Labels | Series at launch |
+  |---|---|---|
+  | gateway_rate_limit_blocked_total | auth_source(2) | 2 |
+  | gateway_requests_submitted_total | provider(1)×auth_source(2) | 2 |
+  | gateway_requests_total | provider(1)×status(3)×auth_source(2) | 6 |
+  | gateway_stats_cache_corruption_total | period(3) | 3 |
+  | gateway_stats_cache_errors_total | period(3)×op(2) | 6 |
+  | gateway_stats_cache_hits_total | period(3) | 3 |
+  | gateway_stats_cache_misses_total | period(3) | 3 |
+  | gateway_stats_requests_total | period(3)×auth_source(2) | 6 |
+  | gateway_upload_total | provider(1)×status(3) | 3 |
+  | pricing_cache_corruption_total | provider(1) | 1 |
+  | pricing_unpriced_total | provider(1) | 1 |
+  | provider_retry_attempt_total | provider(1)×operation(5) | 5 |
+  | provider_retry_exhausted_total | provider(1)×operation(5) | 5 |
+  | stats_emit_failed_total | reason(4) | 4 |
+  | stats_shutdown_flush_failed_total | reason(1) | 1 |
+  | storage_cache_corruption_total | reason(2) | 2 |
+  | worker_jobs_processed_total | job_name(2)×status(4) | 8 |
+  | worker_poll_stale_outcomes_total | outcome(4) | 4 |
+  | worker_pricing_sync_outcomes_total | outcome(4) | 4 |
+  | worker_reconcile_drift_total | level(3) | 3 |
+  | worker_stats_data_loss_total | — | 1 |
+  | worker_stats_parse_failed_total | — | 1 |
+  | worker_stats_repush_total | — | 1 |
+  | worker_stats_written_total | — | 1 |
+
+Subtotal: **76 counter/gauge series.**
+
+#### Histogram series
+
+Each histogram emits `_bucket{le}` + `_sum` + `_count`. The
+`_bucket` lines explode the series count: N buckets per
+combination. `prom-client` defaults to 12 buckets unless we set
+custom ones (C2 picks per-metric buckets — fal latency is ~100ms-30s
+range, upload size is bytes 1KB-25MB).
+
+Series formula: `combinations × (buckets + 2)` for the +2 of
+_sum + _count.
+
+  | Histogram | Combinations | Buckets | Series |
+  |---|---|---|---|
+  | gateway_request_duration_seconds | provider(1)×status(3) = 3 | 12 | 42 |
+  | gateway_upload_bytes | provider(1) = 1 | 12 | 14 |
+  | gateway_upload_duration_seconds | provider(1) = 1 | 12 | 14 |
+  | worker_jobs_duration_seconds | job_name(2) = 2 | 12 | 28 |
+
+Subtotal: **98 histogram series.**
+
+#### Auto-emitted prom-client defaults
+
+`prom-client`'s `collectDefaultMetrics()` adds ~13 standard Node.js
+metrics (process_cpu_seconds_total, nodejs_heap_*, etc.) each as
+1 series (no labels by default) × 2 processes = **~26 series.**
+
+#### Total Stage 11 budget
+
+**~200 series** at launch (76 + 98 + 26).
+
+**Overrun threshold**: 1000. We have 5× headroom for Stage 12+
+additions before getting close. If a future PR adds a metric and
+total goes over 500, the PR should justify the cardinality.
+
+**Forbidden labels** (enforced in code review, not at runtime):
+`project_id`, `request_id`, `model`, `user_id`, free-form
+user input. Each violation would multiply the affected metric
+by the number of distinct values — pathological growth.
 
 ---
 
@@ -2068,9 +2368,177 @@ PromQL recipes documented.
   Stage 10 closes cleanly. No carry-over to Stage 11.
 
 ### Этап 11: Observability
-- [ ] Prometheus.
-- [ ] Grafana dashboards.
-- [ ] Sentry integration.
+
+Lock the operational surface for the pilot: Prometheus exporters
+on both processes, Sentry transport on pino at error+, file-based
+Grafana dashboards + Prometheus alert rules in git, and close
+four TODOs that have been waiting for the observability layer to
+land. See §11.3 (Sentry routing), §11.4 (dashboard inventory),
+§11.5 (alert table), §11.6 (`/metrics` endpoint), §11.7
+(cardinality audit).
+
+- [ ] D1: docs — this commit. §11.3 rewritten with mandatory tags +
+  full event-tag routing table + PII guards. §11.4 expanded
+  from one-liners to per-dashboard panel inventory (5 boards:
+  gateway-overview, worker-overview, billing-pricing, stats-api,
+  provider-fal). §11.5 expanded with critical-page table +
+  warning-Slack table + thresholds + `for` durations. New §11.6
+  `/metrics` endpoint (path, auth, perf budget, bypass plugins).
+  New §11.7 cardinality audit with actual series counts (~200
+  at launch, 1000 overrun threshold). §14 Stage 11 checklist
+  (this). **PAUSE after D1** — scope decisions are large.
+- [ ] C1: `createPrometheusMetricsRecorder(registry)` in
+  `packages/core/src/observability/metrics/prometheus.ts`. Wraps
+  `prom-client` — `Counter` + `Histogram` instances declared
+  up-front from a schema (metric name + labels + bucket boundaries).
+  Lazy-create on first emit if missing (defensive — but the
+  schema covers all known names from §11.7). Bucket sets:
+  `gateway_request_duration_seconds` = [0.025, 0.05, 0.1, 0.25, 0.5,
+  1, 2.5, 5, 10, 30] (fal queue latency band);
+  `gateway_upload_bytes` = [1024, 10*1024, 100*1024, 1024*1024,
+  5*1024*1024, 25*1024*1024] (1KB → 25MB);
+  `gateway_upload_duration_seconds` = [0.1, 0.5, 1, 2.5, 5, 10, 30, 60];
+  `worker_jobs_duration_seconds` = [0.01, 0.1, 0.5, 1, 5, 30, 60, 300].
+  **~12 unit tests**: counter inc, histogram observe, label
+  validation rejects unknown keys, bucket-set correctness via
+  snapshot, `register.metrics()` returns valid Prometheus text
+  format, missing-metric lazy-create path.
+- [ ] C2: Sentry pino transport in
+  `packages/core/src/observability/sentry.ts`. Pino destination
+  stream that wraps `@sentry/node` — emits events only at
+  `error` + `fatal` levels (level mapping pinned in code so a
+  deploy can't accidentally page on warn). Tag mapping from
+  `eventTag` log field → `Sentry.setTag('event_tag', value)`.
+  `beforeSend` strips Authorization / Cookie / api-key headers
+  + verifies request body absence. PII guard via unit test.
+  **~10 unit tests**: error level captures, warn level does not,
+  beforeSend strips sensitive headers, eventTag → tag mapping,
+  unknown event tag falls back to `unexpected`, `cause` chain
+  preserved.
+- [ ] C3: Gateway `/metrics` endpoint +
+  `packages/gateway/src/routes/metrics.ts`. Registered OUTSIDE
+  `/v1` scope (same exemption pattern as `/health`). Calls
+  `register.metrics()` from the Prometheus recorder. Sets
+  Content-Type to the Prometheus exposition format. **~6
+  integration tests**: 200 + correct content-type, response
+  body contains a known metric name, response under 100 ms even
+  with all metrics emitted, no auth required, no rate-limit
+  fires.
+- [ ] C4: Worker `/metrics` HTTP server +
+  `packages/worker/src/metrics-server.ts`. Minimal `http.createServer`
+  on a configurable port (default 9090, env
+  `WORKER_METRICS_PORT`). Same response shape as gateway. Boot
+  before scheduler starts; shutdown LIFO with the rest of the
+  lifecycle hooks. **~6 integration tests**: starts on default
+  port, env override honored, body contains worker_* metric
+  names, shutdown closes the listener.
+- [ ] C5: DI swap — gateway/worker entry points construct
+  `createPrometheusMetricsRecorder` instead of
+  `createPinoMetricsRecorder` when `PROMETHEUS_METRICS=1`.
+  Sentry transport conditional on `SENTRY_DSN` being set.
+  `.env.example` documents both. **~4 integration tests** per
+  process: env-driven recorder selection, Sentry transport
+  attached when DSN set, env unset → fallback to pino metrics
+  recorder + console-only logs.
+  **PAUSE after C5** — Sentry + Prometheus are system-level
+  changes; verify integration with real Sentry sandbox before
+  proceeding.
+- [ ] C6: Close TODO #7 (Redis ops timeouts). Extract
+  `withTimeout(promise, ms)` to `packages/core/src/cache/with-timeout.ts`.
+  Wrap every service-level Redis call with default
+  50ms (reads) / 200ms (writes). On timeout: emit
+  `<service>_cache_timeout_total{op}` + fall through to source.
+  Touches: JwtService, ApiKeyService, PricingService.getPrice,
+  RateLimitService (consume + readOnlyCheck), StatsService cache
+  paths (already wrapped — verify symmetry). **~15 unit tests**
+  (timeout per call site + metric emission + fall-through
+  behavior). New metric in §11.7 cardinality table.
+- [ ] C7: Close TODO #8 (Redis cache parse Zod). JwtService +
+  ApiKeyService cache reads currently `JSON.parse` without
+  schema validation. Add per-service Zod schemas matching
+  `JwtCacheEntry` + `ApiKeyCacheEntry` shapes; corruption →
+  DEL + `<service>_cache_corruption_total{type}` + fallthrough
+  to verifier. Same pattern as PricingService already follows.
+  **~6 unit tests** per service (corrupt JSON → DEL + metric,
+  shape mismatch → DEL + metric, valid round-trip preserved,
+  unknown extra fields rejected).
+- [ ] C8: Close TODO #18 (stale_observer event tag + counter).
+  Stage 8 sweeper emits a structured log when it fires; add the
+  `eventTag: 'stale_observer'` field + bump a counter
+  `worker_stale_observer_fired_total{terminal_status}` so the
+  Stage 11 worker-overview dashboard surfaces "sweeper saved
+  us" as a tracked signal. **~4 unit tests** (counter emission
+  per terminal_status, eventTag propagates to Sentry transport
+  via fake transport mock).
+- [ ] C9: Close TODO #38 (PromQL recipes for billing). Append
+  to `docs/observability-recipes.md` Stage 9-equivalent recipes:
+  CSV import outcome rate, drift trend per level, ANNOTATION
+  query for "operator manually re-ran for day X". Mirrors the
+  Stage 10 stats section style. **No tests** — docs only.
+  **PAUSE after C9** — TODO closures done; system tier is
+  stable; move to provisioning artefacts.
+- [ ] C10: Dashboard JSON +
+  `ops/grafana/dashboards/gateway-overview.json`. Hand-built
+  (Grafana's UI export tends to produce noisy diffs; keep the
+  JSON minimal + readable). Provisioning yaml in
+  `ops/grafana/provisioning/dashboards.yaml`. **C15** live e2e
+  verifies the file imports cleanly into a fresh Grafana.
+- [ ] C11: Dashboard JSON +
+  `ops/grafana/dashboards/worker-overview.json`. Per §11.4
+  panel inventory.
+- [ ] C12: Dashboard JSON +
+  `ops/grafana/dashboards/billing-pricing.json` +
+  `ops/grafana/dashboards/stats-api.json`. Operator-facing pair.
+- [ ] C13: Dashboard JSON +
+  `ops/grafana/dashboards/provider-fal.json`. Last of the 5
+  primary boards. C15 will smoke-test the bundle.
+- [ ] C14: Prometheus rule file +
+  `ops/prometheus/rules/gateway.yaml`,
+  `ops/prometheus/rules/worker.yaml`. All critical-page rules
+  + warning-Slack rules from §11.5 table. Alertmanager route
+  config in `ops/alertmanager/routes.yaml`. **~8 unit tests**
+  via `promtool test rules` (CI-friendly — promtool ships with
+  the prom-client image). Each test: insert synthetic metric
+  series at known values + assert which alerts fire / don't.
+- [ ] C15: Live e2e (real docker-compose Prometheus + Grafana
+  alongside the existing stack). Bring up prometheus + grafana
+  + alertmanager containers (Stage 11 extension to
+  docker-compose.yml). Scrape both gateway + worker `/metrics`,
+  verify dashboards load + rule files parse + at least one
+  test alert fires when synthetic load is injected. Gated by
+  `OBSERVABILITY_LIVE_TEST=1` (separate from `FAL_LIVE_TEST`
+  since this doesn't need fal). **Catches**: dashboard JSON
+  schema drift across Grafana versions, rule expression typos,
+  Alertmanager route YAML structure errors.
+- [ ] C16: Closure docs — §14 marked done, `.env.example` sync
+  (new vars: `WORKER_METRICS_PORT`, `PROMETHEUS_METRICS=1`,
+  `SENTRY_DSN`, `SENTRY_ENVIRONMENT`), Stage 11 closure report
+  in §14 (what shipped, plan-vs-reality matrix, beyond-plan
+  deliverables, ready-for-Stage-12 handoff with PagerDuty
+  routing as the explicit Stage 12 wire).
+
+- **Не в Stage 11**: per-project Grafana dashboards (decision
+  closed — Stage 13 if pilot asks), Sentry org/team RBAC tuning
+  (Stage 12 ops setup), Tempo / OpenTelemetry tracing (out
+  of MVP scope), Loki log aggregation (pino → JSON files are
+  sufficient at MVP scale; pilot evaluates).
+- **Закрытые до старта C1 решения**:
+  - A. One Sentry project, tags `service` + `environment` +
+    `event_tag`. Per-tag routing rules pinned in §11.3 table.
+  - B. Prometheus PULL model (scrape `/metrics`), not push.
+    Stage 12 networking topology places Prometheus + targets
+    in the same private network — `/metrics` not exposed
+    publicly.
+  - C. Grafana file-based provisioning. Dashboards in git as
+    JSON. UI edits are documentation-only.
+  - D. `/metrics` endpoint Stage 11 only. Full `/health/ready`
+    completeness check (DB + Redis + CH reachability) deferred
+    to Stage 12 where deployment shape is stable.
+  - E. Cardinality discipline pinned in §11.7 — total ~200
+    series at launch, 1000 overrun threshold. Forbidden labels
+    enforced via code review.
+  - F. Performance budget `/metrics` < 100 ms scrape — single
+    smoke test in C15 verifies.
 
 ### Этап 12: Deployment
 - [ ] GitHub Actions.
