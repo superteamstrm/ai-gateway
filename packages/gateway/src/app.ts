@@ -8,6 +8,7 @@ import type {
   StorageProvider,
 } from '@ai-gateway/core';
 import { noopMetricsRecorder } from '@ai-gateway/core';
+import type { MetricsRegistry } from '@ai-gateway/core';
 import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastify';
 import { type SerializerFn, stdSerializers } from 'pino';
 import { type ShutdownLifecycle, registerShutdownHooks } from './lifecycle.js';
@@ -16,6 +17,7 @@ import { errorHandlerPlugin } from './plugins/error.js';
 import { rateLimitPlugin } from './plugins/rate-limit.js';
 import { registerHealthRoutes } from './routes/health.js';
 import { registerQueueImagesUploadRoute } from './routes/images/upload.js';
+import { registerMetricsRoute } from './routes/metrics.js';
 import { registerQueueResultRoute } from './routes/queue/result.js';
 import { registerQueueStatusRoute } from './routes/queue/status.js';
 import { registerQueueSubmitRoute } from './routes/queue/submit.js';
@@ -99,6 +101,15 @@ export interface AppOptions {
   metrics?: MetricsRecorder;
   /** Sub-timeout for the statsWriter drain hook (ms). Default 5000. */
   shutdownDrainTimeoutMs?: number;
+  /**
+   * Prometheus registry. When provided, the gateway exposes
+   * `GET /metrics` outside the `/v1` scope (same exemption pattern as
+   * `/health`). Omitted = no `/metrics` route — the existing test
+   * `metrics` field carries the recorder for service emit; the
+   * registry is a SEPARATE concern (exposure). C5 wires both
+   * env-driven from `loadConfig()`.
+   */
+  metricsRegistry?: MetricsRegistry;
 }
 
 const defaultLoggerOptions: FastifyServerOptions['logger'] = {
@@ -114,6 +125,13 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
 
   await app.register(errorHandlerPlugin);
   await registerHealthRoutes(app);
+
+  // `/metrics` mounts OUTSIDE the `/v1` scope so the auth + rate-limit
+  // plugins below do NOT apply (same exemption as `/health`). Stage 12
+  // private-network deployment shape keeps it from the public internet.
+  if (options.metricsRegistry) {
+    await registerMetricsRoute(app, { registry: options.metricsRegistry });
+  }
 
   if (options.authServices) {
     const authServices = options.authServices;
