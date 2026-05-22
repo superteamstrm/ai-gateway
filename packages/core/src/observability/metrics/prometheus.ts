@@ -211,7 +211,7 @@ export const METRIC_SCHEMA: Readonly<Record<string, MetricSpec>> = {
   },
   rate_limit_cache_timeout_total: {
     type: 'counter',
-    help: 'RateLimitService Redis Lua script ops that exceeded their wall-clock budget. op ∈ {eval}.',
+    help: 'RateLimitService Redis Lua script ops that exceeded their wall-clock budget. op ∈ {check, count} — split between mutating consume() and read-only readOnlyCheck() so operators diagnose "writes slow" vs "reads slow" patterns.',
     labelNames: ['op'],
   },
   // ---- Stage 11 C7 — Auth cache corruption counters ----

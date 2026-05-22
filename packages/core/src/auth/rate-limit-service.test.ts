@@ -612,3 +612,78 @@ describe('RateLimitService.readOnlyCheck — Stage 10 stats endpoint support', (
     expect(b.currentRpm).toBe(5);
   });
 });
+
+describe('RateLimitService — Lua timeout op-label split (Stage 11 C6 follow-up)', () => {
+  /**
+   * Operator-diagnostics pin: consume() emits op='check' on
+   * timeout, readOnlyCheck() emits op='count'. Both timeouts
+   * unify under `rate_limit_cache_timeout_total` but split via
+   * the op label so dashboards distinguish "mutating Lua slow"
+   * from "read-only Lua slow".
+   *
+   * Forces a timeout by replacing the defineCommand'd Lua method
+   * with a never-resolving stub — ioredis-mock is too fast for a
+   * wall-clock race even at 1ms.
+   */
+  function hangingRedis(): RedisClient {
+    const redis = new (RedisMock as unknown as new () => RedisClient)() as RedisClient & {
+      rateLimitCheck: () => Promise<unknown>;
+      rateLimitCount: () => Promise<unknown>;
+    };
+    const hang = (): Promise<never> =>
+      new Promise<never>(() => {
+        // Never resolves — withTimeout's timer wins.
+      });
+    redis.rateLimitCheck = hang;
+    redis.rateLimitCount = hang;
+    return redis;
+  }
+
+  it('consume timeout uses op="check"', async () => {
+    const redis = hangingRedis();
+    const metrics = { inc: vi.fn(), observe: vi.fn() };
+    const service = new RateLimitService({
+      redis,
+      defaultRpm: 60,
+      logger: makeLogger(),
+      metrics,
+      consumeTimeoutMs: 5,
+    });
+
+    try {
+      await service.consume({ projectId: PROJECT_ID, limitRpm: null, authSource: 'jwt' });
+    } catch {
+      // expected — timeout throws CacheTimeoutError
+    }
+
+    expect(metrics.inc).toHaveBeenCalledWith('rate_limit_cache_timeout_total', { op: 'check' });
+    expect(metrics.inc).not.toHaveBeenCalledWith('rate_limit_cache_timeout_total', {
+      op: 'count',
+    });
+    await redis.quit();
+  });
+
+  it('readOnlyCheck timeout uses op="count"', async () => {
+    const redis = hangingRedis();
+    const metrics = { inc: vi.fn(), observe: vi.fn() };
+    const service = new RateLimitService({
+      redis,
+      defaultRpm: 60,
+      logger: makeLogger(),
+      metrics,
+      readOnlyCheckTimeoutMs: 5,
+    });
+
+    try {
+      await service.readOnlyCheck({ projectId: PROJECT_ID, limitRpm: null });
+    } catch {
+      // expected
+    }
+
+    expect(metrics.inc).toHaveBeenCalledWith('rate_limit_cache_timeout_total', { op: 'count' });
+    expect(metrics.inc).not.toHaveBeenCalledWith('rate_limit_cache_timeout_total', {
+      op: 'check',
+    });
+    await redis.quit();
+  });
+});

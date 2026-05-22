@@ -299,12 +299,17 @@ export class RateLimitService {
     // Stage 11 C6 — Lua wall-clock timeout. On timeout the rate-
     // limit plugin treats this as a Redis error and fails CLOSED
     // (5xx) per the §7.4 contract; we throw to propagate.
+    //
+    // op='check' (mutating) — distinct from op='count' in
+    // readOnlyCheck so operators see "writes slow" vs "reads slow"
+    // patterns separately on the dashboard (Stage 11 C14 alert
+    // rules + observability-recipes Stage 9 section).
     const [allowedFlag, retryMs] = await withTimeout(
       this.redis.rateLimitCheck(key, now, WINDOW_MS, limit, suffix),
       {
         ms: this.consumeTimeoutMs,
         service: 'rate_limit',
-        op: 'eval',
+        op: 'check',
         metrics: this.metrics,
         logger: this.logger,
       },
@@ -390,10 +395,13 @@ export class RateLimitService {
     // Same wall-clock contract as consume(). Timeout throws —
     // caller (StatsService) lets it bubble through; the route
     // surfaces a 5xx instead of a silent zero.
+    //
+    // op='count' (read-only) — see consume's matching JSDoc for
+    // the diagnostic-split rationale.
     const currentRpm = await withTimeout(this.redis.rateLimitCount(key, now, WINDOW_MS), {
       ms: this.readOnlyCheckTimeoutMs,
       service: 'rate_limit',
-      op: 'eval',
+      op: 'count',
       metrics: this.metrics,
       logger: this.logger,
     });

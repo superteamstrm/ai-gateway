@@ -39,11 +39,16 @@ export interface WithTimeoutOptions {
    */
   readonly service: 'jwt' | 'api_key' | 'pricing' | 'rate_limit';
   /**
-   * Bounded operation label. Stage 11 uses {get, set, del, eval}.
+   * Bounded operation label. Stage 11 uses:
+   *   - 'get' / 'set' / 'del'  — plain Redis commands.
+   *   - 'check' / 'count'      — RateLimitService Lua scripts
+   *     (mutating consume vs read-only count). Split so operators
+   *     diagnose "writes slow vs reads slow" patterns instead of
+   *     a single 'eval' bucket.
    * Anything outside this set indicates a call site that should be
    * normalized before wrapping.
    */
-  readonly op: 'get' | 'set' | 'del' | 'eval';
+  readonly op: 'get' | 'set' | 'del' | 'check' | 'count';
   readonly metrics?: MetricsRecorder;
   readonly logger?: Logger;
 }
