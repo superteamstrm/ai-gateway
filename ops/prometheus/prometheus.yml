@@ -1,0 +1,58 @@
+# Prometheus scrape + rule configuration.
+#
+# Stage 11 §11.6: pull model, /metrics endpoint on both gateway
+# and worker. Local docker-compose has both services on the same
+# private network, so service names resolve directly.
+#
+# `external_labels.environment` is the silence pivot — Alertmanager
+# routes (ops/alertmanager/routes.yaml) match on this label to gate
+# PagerDuty paging to production only.
+#
+# Stage 12 production deployment will override this file with a
+# per-environment variant (different external_labels.environment,
+# possibly additional scrape targets for node_exporter).
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  external_labels:
+    environment: dev
+    cluster: local-compose
+
+rule_files:
+  - /etc/prometheus/rules/gateway.yaml
+  - /etc/prometheus/rules/worker.yaml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets:
+            - 'alertmanager:9093'
+
+scrape_configs:
+  # Gateway business-route process. /metrics is registered outside
+  # the /v1 scope so auth + rate-limit plugins don't reject scrapes.
+  - job_name: 'gateway'
+    metrics_path: /metrics
+    static_configs:
+      - targets: ['gateway:3000']
+        labels:
+          service: gateway
+
+  # Worker side-port — `startMetricsServer({ port: WORKER_METRICS_PORT })`.
+  # Default port 9100. The worker has no business routes, only this
+  # endpoint, so the perf budget is purely register.metrics() cost.
+  - job_name: 'worker'
+    metrics_path: /metrics
+    static_configs:
+      - targets: ['worker:9100']
+        labels:
+          service: worker
+
+  # Self-scrape so dashboards can show Prometheus's own scrape duration.
+  # Useful when diagnosing "is the gateway slow or is Prometheus slow?"
+  - job_name: 'prometheus'
+    static_configs:
+      - targets: ['localhost:9090']
+        labels:
+          service: prometheus

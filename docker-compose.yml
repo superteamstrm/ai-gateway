@@ -105,6 +105,10 @@ services:
       POSTGRES_URL: postgres://gateway:gateway@postgres:5432/gateway
       REDIS_URL: redis://redis:6379/0
       CLICKHOUSE_URL: http://gateway:gateway@clickhouse:8123/gateway
+    ports:
+      # Worker /metrics side-port. Exposed to host so the C15 live
+      # e2e test can scrape directly when validating <100ms budget.
+      - '9100:9100'
     depends_on:
       postgres:
         condition: service_healthy
@@ -113,7 +117,89 @@ services:
       clickhouse:
         condition: service_healthy
 
+  # ---------------------------------------------------------------
+  # Stage 11 observability stack (C15). Three containers wire the
+  # gateway+worker /metrics endpoints into a real Prometheus +
+  # Grafana + Alertmanager toolchain.
+  #
+  # All three are opt-in via `docker compose --profile observability up`
+  # so contributors who only need the app stack don't pay the boot
+  # cost. The OBSERVABILITY_LIVE_TEST=1 vitest test starts them
+  # explicitly.
+  #
+  # Versions pinned: bumping requires re-running `pnpm test:rules`
+  # (rule file format) + the C15 live e2e (dashboard JSON schema).
+  # ---------------------------------------------------------------
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    container_name: ai-gateway-prometheus
+    profiles: ['observability']
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.console.libraries=/usr/share/prometheus/console_libraries'
+      - '--web.console.templates=/usr/share/prometheus/consoles'
+    volumes:
+      - ./ops/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./ops/prometheus/rules:/etc/prometheus/rules:ro
+      - prometheus-data:/prometheus
+    ports:
+      - '9090:9090'
+    healthcheck:
+      test: ['CMD', 'wget', '--no-verbose', '--tries=1', '--spider', 'http://127.0.0.1:9090/-/ready']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    container_name: ai-gateway-alertmanager
+    profiles: ['observability']
+    command:
+      - '--config.file=/etc/alertmanager/routes.yaml'
+      - '--storage.path=/alertmanager'
+    volumes:
+      - ./ops/alertmanager/routes.yaml:/etc/alertmanager/routes.yaml:ro
+      - alertmanager-data:/alertmanager
+    ports:
+      - '9093:9093'
+    healthcheck:
+      test: ['CMD', 'wget', '--no-verbose', '--tries=1', '--spider', 'http://127.0.0.1:9093/-/ready']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  grafana:
+    image: grafana/grafana:11.2.0
+    container_name: ai-gateway-grafana
+    profiles: ['observability']
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_AUTH_ANONYMOUS_ENABLED: 'true'
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+    volumes:
+      # File-based provisioning — dashboards + datasource live in git
+      # under ops/grafana/, mounted read-only here. UI edits are not
+      # persisted, by design (§11.4: dashboards-as-code).
+      - ./ops/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./ops/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - '3001:3000'
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    healthcheck:
+      test: ['CMD', 'wget', '--no-verbose', '--tries=1', '--spider', 'http://127.0.0.1:3000/api/health']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
 volumes:
   postgres-data:
   redis-data:
   clickhouse-data:
+  prometheus-data:
+  alertmanager-data:
+  grafana-data:
