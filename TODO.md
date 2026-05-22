@@ -1005,3 +1005,33 @@ should bring it back into scope.
   necessitates B.
 - **Current impact**: bounded by single-process MVP. Multi-worker
   deployment would multiply duplicates by worker count.
+
+## #44 Pre-commit hook: secret-leak detection on `console.log` adjacency
+
+- **Now**: no mechanical gate catches a local-only debug
+  `console.log` that prints a secret-name variable. Lint catches
+  `console.log` at commit time, but a debug line removed before
+  commit (the common operator pattern) never reaches lint.
+  Integration-lessons.md Lesson 10 documents the incident
+  (Stage 11 C5 — working-tree `console.log` exposed
+  `FAL_API_KEY.slice(0, 10)`).
+- **Trigger**: first incident where a debug log of a secret-named
+  variable IS committed AND reaches a non-private branch, OR
+  Stage 12 deploy preparation (where prod logs become visible to
+  more eyes than dev).
+- **Plan**:
+  - Add husky + lint-staged.
+  - Pre-commit grep rule:
+    `\bconsole\.(log|error|warn|info|debug)\s*\([^)]*\b(KEY|SECRET|TOKEN|PASSWORD|API_KEY|DSN|JWT|BEARER)`
+    (case-insensitive). Match in staged diffs only (lint-staged
+    handles the scope).
+  - Block commit on match; output the offending line + file with
+    a hint to use `logger.debug` instead. Allow override via
+    `--no-verify` for explicit intentional commits (rare, e.g.
+    redacting via masking helper), but log the override locally
+    so it shows up in retrospect.
+  - Optional secondary rule: any new `console.*` in a PR
+    triggers a friendly review comment via GitHub Actions.
+- **Current impact**: nil at MVP — the recovered incident was
+  caught at review (Lesson 10), not in production. Risk grows
+  as the team / open-source surface expands.

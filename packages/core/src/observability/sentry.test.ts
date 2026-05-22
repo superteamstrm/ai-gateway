@@ -108,6 +108,21 @@ describe('validateSentryDsn', () => {
     expect(() => validateSentryDsn('https://key@host/')).toThrow(ValidationError);
     expect(() => validateSentryDsn('https://key@host/a/b')).toThrow(ValidationError);
   });
+
+  it('accepts DSN with trailing slash (common operator copy-paste)', () => {
+    // Both forms occur in the wild — UI export sometimes adds `/`,
+    // hand-typed versions don't. Both must resolve to the same valid
+    // DSN without raising a false positive.
+    const withSlash = validateSentryDsn('https://abc123@o12345.ingest.sentry.io/789/');
+    const withoutSlash = validateSentryDsn('https://abc123@o12345.ingest.sentry.io/789');
+    expect(withSlash).not.toBeNull();
+    expect(withoutSlash).not.toBeNull();
+  });
+
+  it('accepts DSN with multi-slash variants (defensive)', () => {
+    const result = validateSentryDsn('https://key@host//789//');
+    expect(result).not.toBeNull();
+  });
 });
 
 // --------------------------------------------------------------------------
@@ -246,6 +261,27 @@ describe('gatewayBeforeSend', () => {
     const event = { tags: { event_tag: 'job_failed' } } as unknown as Sentry.ErrorEvent;
     const result = gatewayBeforeSend(event);
     expect(result).toEqual(event);
+  });
+
+  it('redacts array-valued sensitive headers element-by-element (Set-Cookie shape)', () => {
+    const event = {
+      request: {
+        headers: {
+          'Set-Cookie': ['session=abc; Path=/', 'csrf=def; Secure'],
+          'X-API-Key': 'agw_live_xxx',
+          host: 'api.example.com',
+        },
+      },
+    } as unknown as Sentry.ErrorEvent;
+
+    const result = gatewayBeforeSend(event);
+    const headers = result?.request?.headers as unknown as Record<string, string | string[]>;
+    // Array preserved as array, every element redacted — protects
+    // future Sentry type linting that may enforce array shape on
+    // multi-value headers.
+    expect(headers['Set-Cookie']).toEqual(['[Redacted]', '[Redacted]']);
+    expect(headers['X-API-Key']).toBe('[Redacted]');
+    expect(headers.host).toBe('api.example.com');
   });
 });
 

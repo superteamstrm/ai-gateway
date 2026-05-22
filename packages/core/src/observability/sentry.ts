@@ -66,15 +66,21 @@ export function gatewayBeforeSend(event: Sentry.ErrorEvent): Sentry.ErrorEvent |
   if (event.request !== undefined) {
     const req = event.request;
     if (req.headers !== undefined) {
-      const headers: Record<string, string> = {};
+      // Header values may be `string | string[]` in some Sentry SDK
+      // versions (Set-Cookie famously arrives as an array under
+      // Node's http types). Preserve the original value shape on
+      // redaction so future Sentry type tightening doesn't reject
+      // a redacted-but-mis-typed header.
+      const headers: Record<string, string | string[]> = {};
       for (const [key, value] of Object.entries(req.headers)) {
-        if (SENSITIVE_HEADER_NAMES.has(key.toLowerCase())) {
-          headers[key] = REDACTED;
+        const redactNeeded = SENSITIVE_HEADER_NAMES.has(key.toLowerCase());
+        if (redactNeeded) {
+          headers[key] = Array.isArray(value) ? value.map(() => REDACTED) : REDACTED;
         } else {
-          headers[key] = value as string;
+          headers[key] = value as string | string[];
         }
       }
-      req.headers = headers;
+      req.headers = headers as Record<string, string>;
     }
     // Request body is NEVER attached — prompts/uploads may carry PII per
     // CLAUDE.md §6.3. Explicit purge guards against future Sentry HTTP
@@ -115,8 +121,14 @@ export function validateSentryDsn(dsn: string | undefined): URL | null {
       'SENTRY_DSN must include a public key (user component): https://<KEY>@host/<project_id>',
     );
   }
-  // Path must be /<projectId> — single non-empty segment.
-  const path = parsed.pathname.replace(/^\/+/, '');
+  // Path must be /<projectId> — single non-empty segment. We strip
+  // BOTH leading and trailing slashes so common operator-friendly
+  // variants are accepted without raising a false positive:
+  //   /123       → '123'  ✓
+  //   /123/      → '123'  ✓  (trailing slash from copy-paste)
+  //   //123//    → '123'  ✓  (defensive against multi-slash typos)
+  //   /123/extra → '123/extra' ✗ (still rejected — multi-segment)
+  const path = parsed.pathname.replace(/^\/+/, '').replace(/\/+$/, '');
   if (path === '' || path.includes('/')) {
     throw new ValidationError(`SENTRY_DSN must end in /<project_id>, got path: ${parsed.pathname}`);
   }

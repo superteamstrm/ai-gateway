@@ -148,6 +148,28 @@ export function buildAppFromConfig(config: Config): BuiltApp {
       // Sentry first so pending error captures aren't dropped, then
       // infrastructure. Symmetric with the lifecycle hooks (redis
       // quit, then db).
+      //
+      // ## Why Sentry shutdown lives in two places
+      //
+      // GATEWAY (here, in `built.close`): runs ONLY on startup failure
+      // — `main()` invokes it from the `app.listen` catch block. The
+      // happy-path shutdown (SIGTERM during steady-state) is driven by
+      // Fastify's `app.close()` → onClose hook chain wired in
+      // `registerShutdownHooks` (lifecycle.ts). To attach Sentry to
+      // THAT chain too, the next iteration should add an onClose hook
+      // that awaits `sentry.close(2000)`. Left as a follow-up since
+      // Stage 11's only Sentry-emitting path during steady-state is
+      // route 5xx → AppError, and Fastify drains in-flight requests
+      // before onClose fires — the Sentry queue is small by the time
+      // shutdown begins.
+      //
+      // WORKER (in `gracefulShutdown` in `index.ts`): the worker has
+      // no Fastify lifecycle, so its main() wires shutdown directly
+      // via `installSignalHandlers`. `sentry.close()` sits as step 3
+      // there — after scheduler.stop + stats drain (so in-flight
+      // job-failure captures get queued first), before the metrics
+      // listener tears down (so Sentry's outbound HTTP can drain on
+      // the same network).
       await sentry.close(2000);
       await Promise.allSettled([redis.quit(), db.close()]);
     },
@@ -192,8 +214,21 @@ function buildGatewayLogger(opts: {
 
 /**
  * Maps `NODE_ENV` to a Sentry environment tag when
- * `SENTRY_ENVIRONMENT` isn't set explicitly. The Zod schema only
- * accepts the same enum, so the result is type-safe.
+ * `SENTRY_ENVIRONMENT` isn't set explicitly.
+ *
+ * **Identity-only TODAY** — every NODE_ENV value also appears in the
+ * SentryEnvironment enum. The function exists as a single deliberate
+ * place for future divergence: when Stage 12 deployment topology
+ * introduces additional environments (e.g. `staging-eu` vs
+ * `staging-us`, or `canary`), `NODE_ENV` will still be coarse
+ * (`production`) but the Sentry tag will refine via this mapper. No
+ * call site needs to change — only the body grows a switch.
+ *
+ * Kept in BOTH `gateway/src/di.ts` and `worker/src/di.ts` as a
+ * private helper rather than extracted to core: the mapping rules
+ * may legitimately differ per service (e.g. worker on canary still
+ * pages Sentry, gateway doesn't). Cross-service grep covers the
+ * "stays in sync if rules ARE identical" invariant.
  */
 function mapNodeEnv(
   nodeEnv: 'development' | 'production' | 'test',

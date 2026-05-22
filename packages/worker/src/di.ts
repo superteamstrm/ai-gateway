@@ -203,13 +203,43 @@ function buildWorkerLogger(opts: { level: string; sentryEnabled: boolean }): Log
   ) as unknown as Logger;
 }
 
+/**
+ * Maps `NODE_ENV` to a Sentry environment tag — see the matching
+ * helper in `packages/gateway/src/di.ts` for the full rationale
+ * (identity today, deliberate divergence point for Stage 12+
+ * topology refinement). Kept per-service rather than extracted to
+ * core so the two processes can evolve independently if Stage 12
+ * canary semantics differ between gateway and worker.
+ */
 function mapNodeEnv(
   nodeEnv: 'development' | 'production' | 'test',
 ): 'development' | 'staging' | 'production' | 'test' {
   return nodeEnv;
 }
 
-/** Stripped-down pino error serializer — matches the gateway's shape. */
+/**
+ * Pino error serializer for the worker process.
+ *
+ * Hand-rolled rather than reused from pino's `stdSerializers.err`
+ * because the worker builds pino EXTERNALLY (not through Fastify),
+ * so the gateway's trick of mapping `cause: stdSerializers.err`
+ * via Fastify's `serializers` option doesn't apply here.
+ *
+ * **MUST stay structurally compatible with the gateway's
+ * `defaultLogSerializers` in `packages/gateway/src/app.ts`.** Both
+ * paths produce the same `{ type, message, stack, cause }` shape
+ * because:
+ *   - The Sentry pino-stream transport (`core/observability/
+ *     sentry.ts`) inflates this shape back into an Error via
+ *     `inflateError()` and forwards to Sentry. A shape divergence
+ *     between the two services would mean Sentry sees structurally
+ *     different errors depending on which process emitted them.
+ *   - The pino log format docs CLAUDE.md §6.2 + the operator
+ *     runbook reference fields by name.
+ *
+ * Cross-service grep: `pinoStdErrorSerializer` (worker) +
+ * `defaultLogSerializers` (gateway, app.ts:42).
+ */
 function pinoStdErrorSerializer(err: unknown): unknown {
   if (err instanceof Error) {
     return {

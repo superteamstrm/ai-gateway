@@ -759,3 +759,98 @@ semantic, not structural.
   optional-vs-explicit-null split is visible in the type.
 - Repo-wide: future PRs that introduce `?:` + `| null`
   together on the same field should be flagged in review.
+
+
+# Lesson 10 — Local debug `console.log` of secrets sneaking past commit boundary (Stage 11 C5)
+
+## What happened
+
+During Stage 11 C5 review, a working-copy diff surfaced two
+`console.log` statements in `packages/gateway/src/index.ts`:
+
+```typescript
+// в начале main() в index.ts, ПОСЛЕ loadConfig():
+console.log('[startup] FAL_API_KEY length:', config.FAL_API_KEY.length);
+console.log('[startup] FAL_API_KEY first 10:', config.FAL_API_KEY.slice(0, 10));
+```
+
+The lines were never staged or committed — they only existed in
+the operator's local working tree, added during a debug session
+that never got cleaned up. Several commits in the C1-C4 chain
+were created without the local change being flagged, so the
+diff persisted across multiple `git status` invocations as a
+"M packages/gateway/src/index.ts" line that became background
+noise.
+
+Why this matters even though nothing reached `git log`:
+
+- The first 10 characters of `FAL_API_KEY` form the key id
+  (`<KEY_ID>:<SECRET>` per §6.2). Printing them at process start
+  reveals the fal key id to anyone scraping stdout from a
+  shared dev terminal / shared screen recording / Slack
+  console paste.
+- The length-of-secret leak narrows brute-force search space —
+  not catastrophic for fal's high-entropy keys, but a habit
+  worth not forming.
+- The pattern matches CLAUDE.md §6.3's "никогда не логируем
+  API-keys, JWT, секреты" verbatim. We have a process rule;
+  this snuck past the process.
+
+## Why it survived
+
+1. **Local-only changes are invisible in `git log`.** No commit
+   history scan would catch them.
+2. **Frequent `git status` desensitization.** Modified-file
+   markers blend into background after enough `git status`
+   calls in a session.
+3. **No mechanical gate.** The repo runs lint + test in
+   pre-commit / CI, but neither inspects `console.log`
+   adjacency to secret-name variables. Biome's
+   `noConsoleLog` would catch the call but only at lint
+   time, which only runs on commit.
+
+## Mitigation patterns
+
+In order of strength:
+
+1. **Never write `console.log` for debugging.** Use
+   `logger.debug({ ... }, 'msg')` with the structured pino
+   logger — `debug` level is suppressed in prod by default,
+   AND the structured object is easier to grep for cleanup
+   later (`logger.debug.*KEY|SECRET|TOKEN`).
+2. **If `console.log` IS used for one-off debug, prefix the
+   line with a marker that pre-commit hooks can grep.** E.g.
+   `console.log('[DEBUG-REMOVE-ME] ...')` — the marker is the
+   pre-commit gate trigger.
+3. **Pre-commit hook MUST grep for the
+   `console.log.*(KEY|SECRET|TOKEN|PASSWORD)` pattern AND
+   block the commit.** Tracked as TODO #44 (next section).
+4. **Code review heuristic: any new `console.log` in a PR is
+   a question, not a feature.** Reviewer asks "why not pino?"
+   — author has to justify.
+
+## Distillation
+
+1. **`git status`'s "modified" marker is signal-to-noise high
+   ratio in long sessions.** Trust the diff content, not the
+   filename count.
+2. **Lint at commit-time is a wall, not a gate.** A debug line
+   that gets cleaned up before commit never trips lint —
+   exactly the case where it matters.
+3. **Mechanical gates beat process rules at scale.** §6.3
+   is a strong rule; pre-commit grep enforces it without
+   relying on memory.
+4. **One-off debug always becomes someone-else's permanent
+   debug if the cleanup step isn't automatic.** Pre-allocate
+   the cleanup mechanism (`#DEBUG-REMOVE-ME` grep) before
+   adding the debug line.
+
+## Action items applied
+
+- C5 commit removed the working-copy `console.log` lines as
+  part of the index.ts cleanup; gateway/src/index.ts now
+  matches its pre-debug HEAD shape.
+- TODO #44 captures the pre-commit hook plan with explicit
+  trigger conditions.
+- This lesson cross-references CLAUDE.md §6.3 so a future
+  reader sees the connection between rule + incident.
