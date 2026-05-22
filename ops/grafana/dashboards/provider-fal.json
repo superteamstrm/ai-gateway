@@ -1,0 +1,167 @@
+{
+  "uid": "provider-fal",
+  "title": "fal Provider",
+  "tags": ["ai-gateway", "provider", "fal"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": { "from": "now-1h", "to": "now" },
+  "templating": { "list": [] },
+  "annotations": { "list": [] },
+  "links": [
+    {
+      "title": "Gateway overview",
+      "url": "/d/gateway-overview",
+      "type": "link",
+      "icon": "external link",
+      "targetBlank": false
+    },
+    {
+      "title": "Worker overview",
+      "url": "/d/worker-overview",
+      "type": "link",
+      "icon": "external link",
+      "targetBlank": false
+    }
+  ],
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Retry exhaustion /s",
+      "description": "fal HTTP calls that burned through the retry budget. Red ≥ 0.5/s sustained pages on-call per §11.5 provider_retry_storm — indicates fal-side outage.",
+      "gridPos": { "h": 4, "w": 8, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(provider_retry_exhausted_total[5m]))",
+          "legendFormat": "exhausted/s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "decimals": 3,
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 0.1 },
+              { "color": "red", "value": 0.5 }
+            ]
+          }
+        }
+      },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "area", "textMode": "auto" }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Retry attempts /s",
+      "description": "fal HTTP calls that triggered a retry (any reason). Steady > 0 means some fal endpoints are flaky — usually transient.",
+      "gridPos": { "h": 4, "w": 8, "x": 8, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(provider_retry_attempt_total[5m]))",
+          "legendFormat": "attempts/s"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ops", "decimals": 3 } },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "area", "textMode": "auto" }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Storage cache corruption /s",
+      "description": "Upload-token cache corruption (json_parse or schema). Spikes after a deploy usually mean the storage-token cache schema changed without bumping the cache key.",
+      "gridPos": { "h": 4, "w": 8, "x": 16, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(storage_cache_corruption_total[5m]))",
+          "legendFormat": "corruption/s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "decimals": 4,
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 0.001 }
+            ]
+          }
+        }
+      },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "area", "textMode": "auto" }
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Retry attempts by operation",
+      "description": "Per-operation breakdown. operation ∈ {submit, pollStatus, fetchResult, upload, issueToken}. A single hot operation usually means a specific fal endpoint is degraded.",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (operation) (rate(provider_retry_attempt_total[5m]))",
+          "legendFormat": "{{operation}}"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ops", "custom": { "drawStyle": "line", "fillOpacity": 10 } } }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Retry exhaustion by operation",
+      "description": "Per-operation breakdown of retries that exhausted the budget. Sustained > 0 on `submit` or `pollStatus` = customer-facing 502s. Alert wired in §11.5.",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (operation) (rate(provider_retry_exhausted_total[5m]))",
+          "legendFormat": "{{operation}}"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ops", "custom": { "drawStyle": "line", "fillOpacity": 10 } } }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Storage cache corruption by reason",
+      "description": "Stage 4 storage-token cache. reason ∈ {json_parse, schema}. Non-zero after a deploy = response shape changed without cache invalidation.",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (reason) (rate(storage_cache_corruption_total[5m]))",
+          "legendFormat": "{{reason}}"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ops", "custom": { "drawStyle": "line", "fillOpacity": 10 } } }
+    },
+    {
+      "id": 7,
+      "type": "text",
+      "title": "Future: per-operation p95",
+      "description": "Placeholder for Stage 13's `provider_operation_duration_seconds_bucket{operation}` histogram. Until then, per-operation latency is invisible (gateway_request_duration_seconds only carries provider+status, not operation).",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "options": {
+        "mode": "markdown",
+        "content": "### Future panel: per-operation p95 latency\n\nThis panel will populate once Stage 13 adds the\n`provider_operation_duration_seconds_bucket{operation}`\nhistogram. The PromQL recipe will be:\n\n```\nhistogram_quantile(0.95,\n  sum by (le, operation) (\n    rate(provider_operation_duration_seconds_bucket[5m])\n  )\n)\n```\n\nUntil then, end-to-end latency is visible on the\n**Gateway overview** dashboard (gateway_request_duration_seconds\np95 panel) but not split by `operation` — a slow `pollStatus`\nspecifically would show up there as elevated p95 without\nattribution. If that becomes a recurring triage need before\nStage 13, the histogram can land sooner as a follow-up."
+      }
+    }
+  ]
+}
