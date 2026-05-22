@@ -1,0 +1,179 @@
+{
+  "uid": "billing-pricing",
+  "title": "Billing & Pricing",
+  "tags": ["ai-gateway", "billing", "pricing", "operator"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "5m",
+  "time": { "from": "now-30d", "to": "now" },
+  "templating": { "list": [] },
+  "annotations": {
+    "list": [
+      {
+        "name": "Operator CSV import",
+        "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+        "enable": true,
+        "iconColor": "blue",
+        "titleFormat": "csv import: {{outcome}}",
+        "expr": "increase(worker_pricing_sync_outcomes_total[$__interval]) > 0"
+      },
+      {
+        "name": "Operator reconcile",
+        "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+        "enable": true,
+        "iconColor": "orange",
+        "titleFormat": "reconcile: {{level}}",
+        "expr": "increase(worker_reconcile_drift_total[$__interval]) > 0"
+      }
+    ]
+  },
+  "links": [
+    {
+      "title": "Gateway overview",
+      "url": "/d/gateway-overview",
+      "type": "link",
+      "icon": "external link",
+      "targetBlank": false
+    },
+    {
+      "title": "Worker overview",
+      "url": "/d/worker-overview",
+      "type": "link",
+      "icon": "external link",
+      "targetBlank": false
+    },
+    {
+      "title": "Stats API",
+      "url": "/d/stats-api",
+      "type": "link",
+      "icon": "external link",
+      "targetBlank": false
+    }
+  ],
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Unpriced lookups /s (1h)",
+      "description": "Pricing lookups that hit the negative cache OR missed entirely. Steady > 0 means a model is missing from the CSV — operator should publish a new pricing CSV.",
+      "gridPos": { "h": 4, "w": 12, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (provider) (rate(pricing_unpriced_total[1h]))",
+          "legendFormat": "{{provider}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "decimals": 4,
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 0.001 }
+            ]
+          }
+        }
+      },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "area", "textMode": "auto" }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Significant drift this month",
+      "description": "Reconciliation rows tagged `significant` drift (>5%) in the last 30 days. Pages the operator via §11.5 alert + appears as orange annotation lines on every panel.",
+      "gridPos": { "h": 4, "w": 12, "x": 12, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(increase(worker_reconcile_drift_total{level=\"significant\"}[30d]))",
+          "legendFormat": "rows"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 1 }
+            ]
+          }
+        }
+      },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "none", "textMode": "auto" }
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Reconciliation drift trend by level (30d)",
+      "description": "Per-level counts over the rolling 30-day window. silent = within ±2% tolerance, moderate = 2-5%, significant = >5%. See operator-runbook §Billing reconciliation for the thresholds + audit-history pattern.",
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 4 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (level) (increase(worker_reconcile_drift_total[1d]))",
+          "legendFormat": "{{level}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": { "drawStyle": "bars", "fillOpacity": 50, "stacking": { "mode": "normal", "group": "A" } }
+        }
+      }
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "CSV import outcomes (per-row)",
+      "description": "Per-outcome breakdown of `pnpm sync:pricing-from-csv` CLI runs. row_rejected non-zero = operator typo or schema drift in the CSV — investigate immediately.",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (outcome) (increase(worker_pricing_sync_outcomes_total[24h]))",
+          "legendFormat": "{{outcome}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": { "drawStyle": "bars", "fillOpacity": 50, "stacking": { "mode": "normal", "group": "B" } }
+        }
+      }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Pricing cache health",
+      "description": "Cache corruption + per-service timeout rates. Spikes after a deploy almost always mean PriceEntry schema changed without bumping the cache key.",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (provider) (rate(pricing_cache_corruption_total[5m]))",
+          "legendFormat": "corruption — {{provider}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (op) (rate(pricing_cache_timeout_total[5m]))",
+          "legendFormat": "timeout — {{op}}"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ops", "custom": { "drawStyle": "line", "fillOpacity": 10 } } }
+    }
+  ]
+}

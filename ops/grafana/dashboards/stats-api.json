@@ -1,0 +1,185 @@
+{
+  "uid": "stats-api",
+  "title": "Stats API (/v1/stats/me)",
+  "tags": ["ai-gateway", "stats", "operator"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": { "from": "now-1h", "to": "now" },
+  "templating": { "list": [] },
+  "annotations": { "list": [] },
+  "links": [
+    {
+      "title": "Gateway overview",
+      "url": "/d/gateway-overview",
+      "type": "link",
+      "icon": "external link",
+      "targetBlank": false
+    },
+    {
+      "title": "Billing & pricing",
+      "url": "/d/billing-pricing",
+      "type": "link",
+      "icon": "external link",
+      "targetBlank": false
+    }
+  ],
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Cache hit ratio (5m)",
+      "description": "Fraction of /v1/stats/me requests served from the Redis cache. Healthy steady state > 0.7; < 0.3 sustained means the cache is being DEL'd too often OR clients poll faster than the 60s TTL. See operator-runbook §Why stats may seem outdated.",
+      "gridPos": { "h": 4, "w": 8, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(sum(rate(gateway_stats_cache_hits_total[5m])) or vector(0)) / (sum(rate(gateway_stats_requests_total[5m])) > 0)",
+          "legendFormat": "hit ratio"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "decimals": 2,
+          "min": 0,
+          "max": 1,
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "orange", "value": 0.3 },
+              { "color": "green", "value": 0.7 }
+            ]
+          }
+        }
+      },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "area", "textMode": "auto" }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Requests /s",
+      "description": "Entry-counter rate for /v1/stats/me. Dominated by dashboard polling in steady state. Spike > 10 RPS means an automation is hammering the endpoint.",
+      "gridPos": { "h": 4, "w": 8, "x": 8, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(gateway_stats_requests_total[5m]))",
+          "legendFormat": "RPS"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "reqps", "decimals": 3 } },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "area", "textMode": "auto" }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Cache errors /s (Redis health)",
+      "description": "Redis GET/SET errors on the stats cache. Non-zero = degraded cache (endpoint still serves via fall-open but every miss hits ClickHouse).",
+      "gridPos": { "h": 4, "w": 8, "x": 16, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(gateway_stats_cache_errors_total[5m]))",
+          "legendFormat": "errors/s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "decimals": 4,
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 0.01 }
+            ]
+          }
+        }
+      },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "area", "textMode": "auto" }
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Request rate per period",
+      "description": "Breakdown by sliding-window selector. 24h/7d/30d — usage pattern operators care about.",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (period) (rate(gateway_stats_requests_total[5m]))",
+          "legendFormat": "{{period}}"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "reqps", "custom": { "drawStyle": "line", "fillOpacity": 10 } } }
+    },
+    {
+      "id": 5,
+      "type": "piechart",
+      "title": "Auth-source mix",
+      "description": "JWT vs API-key share on /v1/stats/me. api_key surge often means a backend integration started polling.",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (auth_source) (rate(gateway_stats_requests_total[5m]))",
+          "legendFormat": "{{auth_source}}"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "reqps" } },
+      "options": { "legend": { "displayMode": "list", "placement": "right", "values": ["value"] }, "pieType": "donut" }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Cache hit vs miss",
+      "description": "Side-by-side hits and misses per period. The miss rate is also the ClickHouse load attributable to this endpoint (until Stage 11's clickhouse_query_duration histogram lands).",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (period) (rate(gateway_stats_cache_hits_total[5m]))",
+          "legendFormat": "hits — {{period}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (period) (rate(gateway_stats_cache_misses_total[5m]))",
+          "legendFormat": "misses — {{period}}"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ops", "custom": { "drawStyle": "line", "fillOpacity": 10 } } }
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Cache corruption + errors",
+      "description": "Corruption events = JSON.parse or Zod shape mismatch (typically deploy-time schema drift). Error events = Redis GET/SET failures. Both should sit at zero in steady state.",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (period) (rate(gateway_stats_cache_corruption_total[5m]))",
+          "legendFormat": "corruption — {{period}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (op) (rate(gateway_stats_cache_errors_total[5m]))",
+          "legendFormat": "redis {{op}} error"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ops", "custom": { "drawStyle": "line", "fillOpacity": 10 } } }
+    }
+  ]
+}
