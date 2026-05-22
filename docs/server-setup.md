@@ -1,7 +1,7 @@
 # Server Setup — AI Gateway Production
 
-Operator playbook: bare-metal-style setup of a single Hetzner VPS from a fresh
-Ubuntu image to a working AI Gateway prod deployment.
+Operator playbook: bare-metal-style setup of a single VPS from a fresh Ubuntu
+image to a working AI Gateway prod deployment.
 
 This is the *exact-commands* layer. Architecture decisions and rationale live
 in `ARCHITECTURE.md §13`; if anything below contradicts the architecture doc,
@@ -18,15 +18,15 @@ the architecture doc wins and this playbook is wrong.
 
 | Item | Choice | Source |
 |---|---|---|
-| Provider | Hetzner Cloud | §13.1 |
-| Server | CPX31 (4 vCPU, 8 GB RAM, 160 GB NVMe) | §13.1 |
-| OS | Ubuntu 24.04 LTS | §13.1 |
-| Region | Falkenstein (fsn1) recommended for EU latency | operator pick |
+| Provider | Any VPS provider (Hetzner Cloud reference; operator's existing VPS works too) | §13.1 |
+| Server spec | 4 vCPU / 8 GB RAM / 80+ GB SSD (NVMe preferred) / public IPv4 | §13.1 |
+| OS | Ubuntu 24.04 LTS (or Ubuntu 22.04 / Debian 12 if pinned) | §13.1 |
+| Region | Operator pick — closest to the bulk of pilot traffic | operator pick |
 | Domain | `api.<TBD>.tld` | §14 open |
-| DNS | Cloudflare (DNS-only, grey cloud) | Stage 12 D1 |
+| DNS | Any DNS provider (registrar / Cloudflare / hosting-provider) | Stage 12 D1 |
 | TLS | Caddy auto-Let's Encrypt | Stage 12 D1 |
 | Secrets | `.env` on host, edited manually via SSH | Stage 12 D1 |
-| Backups | Cloudflare R2 (S3-compatible, zero egress) | Stage 12 D1 |
+| Backups | Backblaze B2 (S3-compatible, $0.005/GB) — R2 / Hetzner Storage Box are documented alternates | Stage 12 D1 |
 | Sentry | Single project, environment tag splits prod/staging | Stage 12 D1 |
 | PagerDuty | placeholder until first incident drill | Stage 12 D1 |
 | Deploy mechanics | Simple recreate (5-10s downtime); migrate to rolling later (TODO #45) | Stage 12 D1 |
@@ -34,21 +34,51 @@ the architecture doc wins and this playbook is wrong.
 
 ---
 
-## 1. Provision the Hetzner server
+## 1. Provision the VPS
+
+Two paths — pick one.
+
+### 1A. Operator already has a VPS
+
+Use the existing VPS if it meets the spec table in §0:
+
+```bash
+# Verify spec on the existing box.
+ssh root@<server-ip>
+nproc                            # expect >= 4
+free -h | awk '/^Mem:/ {print $2}'   # expect >= 7.5 GiB
+df -h /                          # expect >= 80 GB available on root or a mounted data disk
+lsb_release -a                   # expect Ubuntu 22.04+ or Debian 12+
+```
+
+If anything fails, either resize the VPS at the provider or fall back
+to path 1B.
+
+**Firewall:** make sure the provider firewall (or host `ufw`) allows
+inbound on:
+
+- TCP 22 (SSH) — restrict to operator IP allowlist if the provider
+  supports it.
+- TCP 80 + 443 (HTTP/HTTPS).
+
+Block everything else. Postgres / Redis / ClickHouse / Prometheus /
+Grafana / Alertmanager bind to the docker network only — they are
+**never** exposed to the public internet (see §10 production
+compose overlay).
+
+### 1B. Fresh Hetzner Cloud server (reference path)
 
 1. Hetzner Cloud Console → New project `ai-gateway` → Add Server.
 2. Image: **Ubuntu 24.04**.
-3. Type: **CPX31**.
-4. Location: Falkenstein (fsn1) unless pilot traffic is geo-locked elsewhere.
+3. Type: **CPX31** (4 vCPU AMD, 8 GB RAM, 160 GB NVMe — matches the
+   §0 spec table).
+4. Location: Falkenstein (fsn1) unless pilot traffic is geo-locked
+   elsewhere.
 5. Networking: **IPv4 + IPv6**, both enabled.
-6. SSH keys: upload the operator's `~/.ssh/id_ed25519.pub`. **No password
-   login.**
-7. Firewall: create `ai-gateway-public` rule set:
-   - Inbound TCP 22 (SSH) — restricted to operator IP allowlist if possible.
-   - Inbound TCP 80 + 443 (HTTP/HTTPS).
-   - Everything else closed. Prometheus/Grafana/Alertmanager + DB ports are
-     NOT exposed to the public internet — they bind to the docker network
-     only.
+6. SSH keys: upload the operator's `~/.ssh/id_ed25519.pub`. **No
+   password login.**
+7. Firewall: create `ai-gateway-public` rule set with the same
+   inbound rules as 1A.
 8. Confirm + wait for boot.
 
 ```bash
@@ -113,20 +143,45 @@ docker compose version   # expect: Docker Compose version v2.x
 
 ---
 
-## 4. DNS — Cloudflare
+## 4. DNS
 
 > Domain choice is **TBD** (§14 open question). Pick before this step.
 
+Any DNS provider works. The only contract: `api.<domain>` (and
+`grafana.<domain>` if you expose Grafana publicly per §5) must
+resolve to the server's public IPv4. Caddy auto-LE then issues
+certs over HTTP-01 challenge on port 80.
+
+Pick whichever path matches your provider:
+
+### 4A. Generic registrar DNS (Namecheap, GoDaddy, REG.RU, etc.)
+
+1. Log in to the registrar's DNS panel.
+2. Add records on the root zone:
+   - `A    api      <server-ipv4>    TTL 300`
+   - `AAAA api      <server-ipv6>    TTL 300`   (skip if no IPv6)
+   - Optional: `A grafana <server-ipv4>` if exposing Grafana publicly.
+3. TTL 300 (5 min) is short enough to swap IPs quickly during
+   provider migration.
+
+### 4B. Cloudflare (optional — only if you want Cloudflare's DNS UI)
+
 1. Cloudflare → Add Site → enter root domain.
 2. Update domain registrar nameservers to Cloudflare's.
-3. Cloudflare DNS records:
-   - `A   api   <server-ipv4>   DNS only (grey cloud)`
-   - `AAAA api  <server-ipv6>   DNS only (grey cloud)`
-   - **Grey cloud, not orange.** We rely on Caddy auto-LE; orange-cloud
-     proxy would require Cloudflare origin certs + Real IP restoration
-     (CF-Connecting-IP). Defer until DDoS becomes a real concern.
-4. `dig +short api.<domain>` from operator laptop should return the server's
-   IPv4 within a minute.
+3. DNS records:
+   - `A   api    <server-ipv4>   DNS only (grey cloud)`
+   - `AAAA api   <server-ipv6>   DNS only (grey cloud)`
+   - **Grey cloud, not orange.** We rely on Caddy auto-LE;
+     orange-cloud proxy would require Cloudflare origin certs +
+     Real IP restoration (CF-Connecting-IP). Defer until DDoS
+     becomes a real concern. Documented in TODO #46 (future).
+
+### Verification (any provider)
+
+```bash
+dig +short api.<domain>
+# expect: <server-ipv4>, propagation usually < 1 minute.
+```
 
 ---
 
@@ -384,26 +439,56 @@ the long form.
 
 ---
 
-## 11. Backups — Cloudflare R2
+## 11. Backups
 
-R2 bucket setup (one-time, in Cloudflare dashboard):
+**Default target: Backblaze B2.** All backups go to an S3-API-
+compatible object store; B2 is the cheapest such option for
+backup-heavy workloads ($0.005/GB storage, no per-request egress
+fee until restore). Documented alternates at the bottom of this
+section.
 
-1. R2 → Create bucket → name `ai-gateway-backups`.
-2. R2 → Manage API tokens → Create token with R2 R/W on this bucket.
-3. Save `Access Key ID` + `Secret Access Key` + `Endpoint URL`. These are
-   the S3-API credentials.
+### 11.1 Backblaze B2 bucket setup (one-time)
 
-Install rclone on the host (lightweight, S3-compatible):
+1. Sign up at backblaze.com (B2 Cloud Storage tier).
+2. B2 dashboard → Buckets → Create Bucket:
+   - Name: `ai-gateway-backups` (must be globally unique; prefix
+     with org name if taken).
+   - Files in Bucket: **Private**.
+   - Object Lock + Encryption: defaults are fine for MVP.
+3. App Keys → Add a New Application Key:
+   - Allow access to: `ai-gateway-backups` only (scope-limited).
+   - Type: Read and Write.
+   - Save `keyID`, `applicationKey`, `endpoint` (e.g.
+     `s3.us-west-002.backblazeb2.com`). The keyID is shown once
+     — store immediately in the operator's password manager.
+4. Lifecycle rules: Bucket settings → Lifecycle Settings → "Keep
+   only the last version for X days" → 30 days. This automates
+   the retention pruning.
+
+### 11.2 rclone setup on the host
 
 ```bash
 sudo apt-get install -y rclone
 rclone config
-# Type: s3, Provider: Cloudflare, Access key + Secret from above,
-# Endpoint: https://<account-id>.r2.cloudflarestorage.com
-# Remote name: r2
 ```
 
-Daily Postgres backup script `/opt/ai-gateway/ops/scripts/backup-pg.sh`:
+Interactive answers:
+- New remote name: `b2`
+- Storage type: `5` (Backblaze B2)
+- account: `<keyID from §11.1>`
+- key: `<applicationKey from §11.1>`
+- hard_delete: `false` (default — lets lifecycle handle expiry)
+
+Verify:
+
+```bash
+rclone lsd b2:
+# expect: -1 ... ai-gateway-backups
+```
+
+### 11.3 Daily Postgres backup
+
+`/opt/ai-gateway/ops/scripts/backup-pg.sh`:
 
 ```bash
 #!/usr/bin/env bash
@@ -416,18 +501,34 @@ docker exec ai-gateway-postgres pg_dump -U gateway gateway \
   | gzip -c \
   > "$TMP"
 
-rclone copy "$TMP" "r2:ai-gateway-backups/postgres/" --progress
+rclone copy "$TMP" "b2:ai-gateway-backups/postgres/" --progress
 rm "$TMP"
 
-# Retention: 30 days. Lifecycle on R2 bucket handles the rest if
-# configured. Until then, prune manually:
-rclone delete --min-age 30d "r2:ai-gateway-backups/postgres/"
+# B2 lifecycle rule (§11.1) handles 30-day retention automatically.
+# If lifecycle is unset, uncomment:
+# rclone delete --min-age 30d "b2:ai-gateway-backups/postgres/"
 ```
 
-Weekly ClickHouse backup similar shape (uses CH's `BACKUP TO Disk('s3',...)`
-once we configure an S3 disk in CH config — TBD section, see CH docs).
+Make executable: `chmod +x /opt/ai-gateway/ops/scripts/backup-pg.sh`.
 
-Wire into cron:
+### 11.4 Weekly ClickHouse backup
+
+Similar shape, using ClickHouse's `BACKUP` command pointed at an
+S3-typed disk. Detailed config is out of scope for this playbook
+(see ClickHouse `BACKUP` docs); MVP path is `clickhouse-backup`
+CLI tool for simplicity:
+
+```bash
+# Inside the ClickHouse container, or via a sidecar.
+docker exec ai-gateway-clickhouse \
+  clickhouse-client --query "BACKUP DATABASE gateway TO Disk('backups', 'gateway-$(date +%Y%m%d).zip')"
+rclone copy /var/lib/clickhouse/backups/ b2:ai-gateway-backups/clickhouse/
+```
+
+(Wire the s3-typed disk in CH config first — see TODO #46 for the
+detailed compose-overlay change.)
+
+### 11.5 Cron wiring
 
 ```bash
 crontab -e
@@ -441,19 +542,49 @@ crontab -e
 0 4 * * 0 /opt/ai-gateway/ops/scripts/backup-ch.sh >> /var/log/ai-gateway-backup.log 2>&1
 ```
 
-**Backup verification (monthly, by hand initially):**
+### 11.6 Monthly restore drill
 
 ```bash
 # Pull yesterday's backup back down.
-rclone copy "r2:ai-gateway-backups/postgres/pg-YYYYMMDDTHHMMSSZ.sql.gz" /tmp/
+rclone copy "b2:ai-gateway-backups/postgres/pg-YYYYMMDDTHHMMSSZ.sql.gz" /tmp/
 
 # Restore into a scratch container.
-gunzip -c /tmp/pg-*.sql.gz | docker exec -i <scratch-pg> psql -U gateway -d gateway
+docker run -d --name scratch-pg -e POSTGRES_PASSWORD=scratch postgres:16-alpine
+sleep 5
+gunzip -c /tmp/pg-*.sql.gz | docker exec -i scratch-pg psql -U postgres
 
-# Run a sanity query.
-docker exec <scratch-pg> psql -U gateway gateway -c \
-  "SELECT count(*) FROM projects;"
+# Sanity query.
+docker exec scratch-pg psql -U postgres -c "SELECT count(*) FROM projects;"
+
+# Cleanup.
+docker rm -f scratch-pg
+rm /tmp/pg-*.sql.gz
 ```
+
+A backup that hasn't been restored is wishful thinking — run this
+drill on the 1st of every month and log the result.
+
+### 11.7 Alternate backup targets
+
+Pick a different target if B2 doesn't fit (e.g. compliance,
+preferred vendor, existing infra). The rclone setup is identical
+shape with a different remote type:
+
+- **Cloudflare R2** — $0.015/GB storage, **zero egress**. Better if
+  restore-drills happen frequently. `rclone config`: storage type
+  `s3`, provider `Cloudflare`, endpoint
+  `https://<account-id>.r2.cloudflarestorage.com`.
+- **Hetzner Storage Box** — €3/mo per 1 TB (cheapest if using
+  Hetzner already). **Note:** same-region risk — both VPS and
+  backup are in Hetzner datacenter, regional outage takes both
+  down. Use only if combined with a second off-Hetzner copy.
+- **AWS S3 / Wasabi / DigitalOcean Spaces** — all S3-API
+  compatible. Use the same rclone shape, swap provider + endpoint.
+
+Whichever target is picked, the in-script reference is the rclone
+remote name (`b2:`, `r2:`, etc.) — changing target means updating
+the remote setup in §11.2 and the `rclone copy` line in §11.3 +
+§11.4. Nothing else.
 
 ---
 
@@ -702,9 +833,11 @@ ssh -L 9090:localhost:9090 -L 9093:localhost:9093 deploy@<server-ip>
 Search and replace the following before this doc goes to a real operator:
 
 - `<TBD>.tld` → real domain (§14 open question)
-- `<server-ip>` / `<server-ipv4>` / `<server-ipv6>` → Hetzner public IPs
+- `<server-ip>` / `<server-ipv4>` / `<server-ipv6>` → VPS public IPs
 - `<org>` → GitHub org owning the repo
-- `<account-id>` → Cloudflare R2 account id
+- `<keyID>` / `<applicationKey>` → from §11.1 (Backblaze B2 app key)
+- `<account-id>` → Cloudflare R2 account id (only if using R2
+  alternate per §11.7)
 - `<PROD_DB_PASSWORD>` / `<PROD_CH_PASSWORD>` → fresh `openssl rand`
 - `<real-key>` / `<real-url>` (PagerDuty + Slack webhooks) → from §13
 
