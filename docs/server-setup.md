@@ -7,9 +7,10 @@ This is the *exact-commands* layer. Architecture decisions and rationale live
 in `ARCHITECTURE.md §13`; if anything below contradicts the architecture doc,
 the architecture doc wins and this playbook is wrong.
 
-> **Status:** Stage 12 D1 placeholder draft. Sections marked **TBD** are
-> open decisions; fill them in before first prod deploy. The remaining
-> sections are committed and stable.
+> **Status:** Stage 12 D1 baseline. Deploy mechanics + CI/CD trigger
+> closed in this revision (simple recreate + push-to-main auto-deploy).
+> Only the production **domain** remains TBD (operator decision before
+> first deploy — see §14 in `ARCHITECTURE.md` open questions list).
 
 ---
 
@@ -28,8 +29,8 @@ the architecture doc wins and this playbook is wrong.
 | Backups | Cloudflare R2 (S3-compatible, zero egress) | Stage 12 D1 |
 | Sentry | Single project, environment tag splits prod/staging | Stage 12 D1 |
 | PagerDuty | placeholder until first incident drill | Stage 12 D1 |
-| Deploy mechanics | **TBD** (Caddy rolling restart vs. blue-green vs. simple recreate) | Stage 12 D1 |
-| CI/CD trigger | **TBD** (push-to-main auto vs. tag-gated vs. manual) | Stage 12 D1 |
+| Deploy mechanics | Simple recreate (5-10s downtime); migrate to rolling later (TODO #45) | Stage 12 D1 |
+| CI/CD trigger | PR checks required + push to main → auto-deploy | Stage 12 D1 |
 
 ---
 
@@ -524,37 +525,106 @@ Expect a real page within 30s. Resolve via PagerDuty UI.
 
 ---
 
-## 14. Deploy mechanics — **TBD**
+## 14. Deploy mechanics — simple recreate (pilot)
 
-Decision pending: see Stage 12 D1.
+Stage 12 ships **simple recreate**. CI/CD runs:
 
-Three candidates documented in ARCHITECTURE.md §13.3 follow-up:
+```bash
+cd /opt/ai-gateway
+git fetch origin main && git reset --hard origin/main
+docker compose -f docker-compose.yml -f docker-compose.prod.yml \
+  --profile observability pull
+# Migrations first — must succeed before app containers restart.
+docker compose -f docker-compose.yml -f docker-compose.prod.yml \
+  run --rm gateway pnpm migrate:all
+docker compose -f docker-compose.yml -f docker-compose.prod.yml \
+  --profile observability up -d
+```
 
-- **Caddy rolling restart** (recommended): operator script stops 1
-  replica, waits for `/health`, starts new version, repeats. Caddy
-  drains the unhealthy replica via passive health checks.
-- **Blue-green compose files**: separate `compose.blue.yml` +
-  `compose.green.yml`. Switch Caddy upstream when new color is ready.
-- **Simple recreate**: `docker compose up -d` with health-gated stop.
-  ~5-10s downtime. Acceptable for pilot.
+**This produces 5-10 seconds of 5xx during the gateway container
+recreate.** Pilot tolerates it for the same reasons documented in
+TODO #45: traffic is dominated by mobile submit/poll which retries
+transparently, and worker singleton constraint already implies
+short scheduler-tick gaps during deploy.
 
-Operator script lives at `/opt/ai-gateway/ops/scripts/deploy.sh` once
-chosen.
+**Cost-of-fix accepted as deferred.** The `gateway: replicas: 2`
+override in `docker-compose.prod.yml` (§10) is a no-op as long as
+deploy is simple-recreate; both replicas restart at once. When we
+graduate to TODO #45 the docker-compose.prod.yml change is
+unnecessary (already in place) and only the deploy script needs to
+change.
+
+**Trigger to migrate** (see TODO #45 for full criteria): RPS > 5
+sustained, customer-visible 502 spikes correlated with deploys, OR
+Stage 13 graduates to multi-customer SLA.
+
+Operator script today lives at
+`/opt/ai-gateway/ops/scripts/deploy.sh`:
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd /opt/ai-gateway
+
+echo "[deploy] fetching main"
+git fetch origin main
+git reset --hard origin/main
+
+echo "[deploy] pulling images"
+docker compose -f docker-compose.yml -f docker-compose.prod.yml \
+  --profile observability pull
+
+echo "[deploy] running migrations"
+docker compose -f docker-compose.yml -f docker-compose.prod.yml \
+  run --rm gateway pnpm migrate:all
+
+echo "[deploy] restarting services (recreate)"
+docker compose -f docker-compose.yml -f docker-compose.prod.yml \
+  --profile observability up -d
+
+echo "[deploy] post-deploy health check"
+sleep 5
+curl -fsSL "https://api.${API_HOST}/health" > /dev/null || {
+  echo "[deploy] HEALTH CHECK FAILED — investigate immediately"
+  exit 1
+}
+echo "[deploy] OK"
+```
 
 ---
 
-## 15. CI/CD trigger — **TBD**
+## 15. CI/CD trigger — PR checks + push-to-main auto-deploy
 
-Decision pending: see Stage 12 D1.
+Stage 12 ships **trunk-based CI/CD**:
 
-Three candidates:
+- **PR workflow** (`.github/workflows/ci.yml`): on PR open / sync, run
+  `pnpm install --frozen-lockfile` → `pnpm lint && pnpm tsc --noEmit && pnpm test`
+  against an ephemeral Postgres + Redis + ClickHouse via the same
+  `docker-compose.yml` as local dev. Required check on `main`. PR
+  can't merge unless the suite passes.
+- **Deploy workflow** (`.github/workflows/deploy.yml`): on push to
+  `main`, build the docker image, push to `ghcr.io/<org>/ai-gateway`
+  tagged with both `main` and the commit SHA, then ssh to the prod
+  host and run `/opt/ai-gateway/ops/scripts/deploy.sh` (§14 above).
+- **Secrets needed in GitHub Actions** (Settings → Secrets and variables → Actions):
+  - `PROD_HOST` — `deploy@<server-ip>`.
+  - `PROD_SSH_KEY` — private key of the deploy account
+    (`~/.ssh/id_ed25519` of a CI-only user; not the operator's key).
+  - `GHCR_TOKEN` — GitHub PAT with `write:packages` for image push.
+- **Rollback** until §14 graduates to rolling-restart: revert the
+  bad commit on `main`. The next push-to-main triggers a deploy of
+  the reverted version. Window is ~3-5 minutes from "I noticed it"
+  to "old version live again" — acceptable for pilot.
 
-- **PR checks + push-to-main auto-deploy** (recommended): trunk-based,
-  fastest feedback loop.
-- **PR checks + tag-gated deploy**: explicit release control.
-- **Manual deploy, CI is tests-only**: maximum control, slowest cadence.
+**Why not tag-gated?** Pilot is single-operator + single-customer.
+Manual tag → deploy adds latency without adding safety (the
+operator IS the gatekeeper either way). Revisit when team grows.
 
-GitHub Actions workflow lives at `.github/workflows/` once shape decided.
+**Why not manual-only?** Forgetting to deploy after merging a fix is
+the failure mode auto-deploy specifically prevents. The deploy script
+itself is the same script either way — auto vs manual only differs
+in who triggers it.
 
 ---
 

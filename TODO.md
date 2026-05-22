@@ -1035,3 +1035,55 @@ should bring it back into scope.
 - **Current impact**: nil at MVP — the recovered incident was
   caught at review (Lesson 10), not in production. Risk grows
   as the team / open-source surface expands.
+
+## #45 Zero-downtime rolling deploy — migrate from simple recreate
+
+- **Now**: Stage 12 ships `simple recreate` deploy mechanics — the
+  CI/CD ssh-runs `docker compose pull && docker compose up -d`
+  which recreates the gateway container in place. Window of 5-10
+  seconds where the old process is down and the new one isn't
+  listening yet → in-flight requests during that window see
+  `connection refused` / 502 from Caddy. Pilot scale (Cleaner Pro
+  + a couple of mobile apps, mostly background submit/poll, low
+  RPS) tolerates this; the mobile clients retry the queue calls
+  transparently, and a stale poll just lands on the next tick.
+  Worker is `replicas: 1` by design (singleton scheduler) so its
+  short downtime during deploy is unavoidable AND acceptable
+  (back-pressure-tolerant — next scheduler tick picks up where
+  the previous one left off).
+- **Trigger**: any of the following crosses the threshold:
+  - Synchronous /v1/queue/submit traffic exceeds ~5 RPS sustained
+    (a deploy window then drops ~50+ requests, customer-visible).
+  - First operator-driven mid-day deploy that lands during pilot
+    traffic. The pilot's "deploy on Sunday morning" cadence
+    masks the cost today.
+  - First customer complaint about 502 spikes correlated with
+    git push timestamps.
+  - Stage 13 pilot graduates to >1 paying customer where SLA
+    matters more than convenience.
+- **Plan**: migrate to Caddy load-balanced rolling restart.
+  Mechanics already drafted in `docs/server-setup.md` §5 and
+  §14:
+  - Production compose overlay sets `gateway` to `replicas: 2`
+    (one extra ~250 MB RAM on a CPX31 8 GB box — noise).
+  - Caddy `reverse_proxy gateway1:3000 gateway2:3000` with
+    `health_uri /health` + `health_interval 5s` already in the
+    drafted `Caddyfile`. Passive health checks pull the unhealthy
+    replica out of rotation within seconds.
+  - New deploy script `ops/scripts/rolling-deploy.sh` (estimated
+    50 lines bash): pull image → `docker compose stop gateway1`
+    → poll Caddy `/config/` or curl-loop `/health` until gateway2
+    is sole-serving + healthy → `docker compose up -d gateway1`
+    → poll gateway1 /health → repeat for gateway2. Worker still
+    recreates in place (its singleton constraint doesn't change).
+  - CI/CD step changes from `docker compose up -d` to
+    `ops/scripts/rolling-deploy.sh`. Database migrations still
+    run in a separate pre-deploy step (already true today).
+  - Smoke test: deploy a known-bad-version (e.g. one that prints
+    a startup error before binding the port) and assert that
+    Caddy stays on the healthy replica. Catches the "rolling
+    restart accidentally takes both down" bug class.
+- **Current impact**: 5-10s of 5xx burst per deploy. At
+  Stage 12 pilot cadence (one deploy / few days, off-hours)
+  this is operationally invisible — the cost-of-fix > cost-of-
+  current-state until traffic grows or SLA tightens.
