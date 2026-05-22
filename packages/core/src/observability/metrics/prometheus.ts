@@ -189,6 +189,31 @@ export const METRIC_SCHEMA: Readonly<Record<string, MetricSpec>> = {
     help: 'StatsBuffer.emit() failures. reason ∈ {redis_timeout, redis_error, buffer_overflow, serialization_error}.',
     labelNames: ['reason'],
   },
+  // ---- Stage 11 C6 — Redis op timeout counters ----
+  // Per-service so operators can alert independently ("jwt cache
+  // timeout > 5% → degraded auth" vs "general timeout"). Bounded
+  // op label: {get, set, del, eval} — 4 × 4 = 16 series across all
+  // four metrics, well within §11.7 budget.
+  jwt_cache_timeout_total: {
+    type: 'counter',
+    help: 'JwtService Redis ops that exceeded their wall-clock budget. op ∈ {get, set}.',
+    labelNames: ['op'],
+  },
+  api_key_cache_timeout_total: {
+    type: 'counter',
+    help: 'ApiKeyService Redis ops that exceeded their wall-clock budget. op ∈ {get, set}.',
+    labelNames: ['op'],
+  },
+  pricing_cache_timeout_total: {
+    type: 'counter',
+    help: 'PricingService Redis ops that exceeded their wall-clock budget. op ∈ {get, set, del}.',
+    labelNames: ['op'],
+  },
+  rate_limit_cache_timeout_total: {
+    type: 'counter',
+    help: 'RateLimitService Redis Lua script ops that exceeded their wall-clock budget. op ∈ {eval}.',
+    labelNames: ['op'],
+  },
   stats_shutdown_flush_failed_total: {
     type: 'counter',
     help: 'Shutdown-time stats flush failures. reason ∈ {timeout}. Critical — confirmed data loss.',

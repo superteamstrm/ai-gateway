@@ -1,8 +1,11 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { type ApiKeyId, AuthError, toApiKeyId, toProjectId } from '@ai-gateway/shared';
 import type { RedisClient } from '../cache/client.js';
+import { CacheTimeoutError, withTimeout, withTimeoutOrNull } from '../cache/with-timeout.js';
 import type { ApiKey } from '../db/schema/api-keys.js';
 import type { Project } from '../db/schema/projects.js';
+import type { Logger } from '../observability/logger.js';
+import type { MetricsRecorder } from '../observability/metrics/recorder.js';
 import type { ApiKeysRepo } from '../repositories/api-keys-repo.js';
 import type { AuthenticatedContext, ProjectSummary } from './types.js';
 
@@ -18,7 +21,21 @@ export interface ApiKeyServiceOptions {
   readonly apiKeysRepo: ApiKeysRepo;
   readonly redis: RedisClient;
   readonly cacheTtlSec?: number;
+  /**
+   * Stage 11 C6 — optional metrics for Redis op timeouts. When
+   * provided, emits `api_key_cache_timeout_total{op}` on per-call
+   * timeout. Same fail-open semantics as JwtService.
+   */
+  readonly metrics?: MetricsRecorder;
+  readonly logger?: Logger;
+  /** Default 50 ms — TODO #7 read budget. */
+  readonly cacheReadTimeoutMs?: number;
+  /** Default 200 ms — TODO #7 write budget. */
+  readonly cacheWriteTimeoutMs?: number;
 }
+
+const DEFAULT_CACHE_READ_MS = 50;
+const DEFAULT_CACHE_WRITE_MS = 200;
 
 const KEY_BODY_LENGTH = 32;
 const PREFIX_VISIBLE_LENGTH = 14; // "agw_live_abc12" — 9 chars prefix + 5 body chars
@@ -35,11 +52,19 @@ export class ApiKeyService {
   private readonly apiKeysRepo: ApiKeysRepo;
   private readonly redis: RedisClient;
   private readonly cacheTtlSec: number;
+  private readonly metrics: MetricsRecorder | undefined;
+  private readonly logger: Logger | undefined;
+  private readonly cacheReadMs: number;
+  private readonly cacheWriteMs: number;
 
   constructor(options: ApiKeyServiceOptions) {
     this.apiKeysRepo = options.apiKeysRepo;
     this.redis = options.redis;
     this.cacheTtlSec = options.cacheTtlSec ?? 60;
+    this.metrics = options.metrics;
+    this.logger = options.logger;
+    this.cacheReadMs = options.cacheReadTimeoutMs ?? DEFAULT_CACHE_READ_MS;
+    this.cacheWriteMs = options.cacheWriteTimeoutMs ?? DEFAULT_CACHE_WRITE_MS;
   }
 
   /**
@@ -79,7 +104,15 @@ export class ApiKeyService {
   async verify(token: string): Promise<AuthenticatedContext> {
     const hash = hashKey(token);
     const cacheKey = `apikey:${hash}`;
-    const cached = await this.redis.get(cacheKey);
+
+    // Read with timeout (fall-through to DB on timeout / null).
+    const cached = await withTimeoutOrNull(this.redis.get(cacheKey), {
+      ms: this.cacheReadMs,
+      service: 'api_key',
+      op: 'get',
+      metrics: this.metrics,
+      logger: this.logger,
+    });
     if (cached) {
       return JSON.parse(cached) as AuthenticatedContext;
     }
@@ -94,7 +127,18 @@ export class ApiKeyService {
       source: 'api_key',
       apiKeyId: toApiKeyId(found.key.id),
     };
-    await this.redis.set(cacheKey, JSON.stringify(context), 'EX', this.cacheTtlSec);
+    // Write best-effort — same shape as JwtService.
+    try {
+      await withTimeout(this.redis.set(cacheKey, JSON.stringify(context), 'EX', this.cacheTtlSec), {
+        ms: this.cacheWriteMs,
+        service: 'api_key',
+        op: 'set',
+        metrics: this.metrics,
+        logger: this.logger,
+      });
+    } catch (err) {
+      if (!(err instanceof CacheTimeoutError)) throw err;
+    }
     return context;
   }
 

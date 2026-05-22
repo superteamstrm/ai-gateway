@@ -2,7 +2,10 @@ import { createHash } from 'node:crypto';
 import { AuthError, ForbiddenError, toProjectId } from '@ai-gateway/shared';
 import { type JWTPayload, type JWTVerifyGetKey, createRemoteJWKSet, jwtVerify } from 'jose';
 import type { RedisClient } from '../cache/client.js';
+import { CacheTimeoutError, withTimeout, withTimeoutOrNull } from '../cache/with-timeout.js';
 import type { Project } from '../db/schema/projects.js';
+import type { Logger } from '../observability/logger.js';
+import type { MetricsRecorder } from '../observability/metrics/recorder.js';
 import type { ProjectsRepo } from '../repositories/projects-repo.js';
 import type { AuthenticatedContext, ProjectSummary } from './types.js';
 
@@ -42,7 +45,30 @@ export interface JwtServiceOptions {
   readonly jwksKey?: JWTVerifyGetKey;
   /** Override for tests so TTL math is deterministic. */
   readonly nowMs?: () => number;
+  /**
+   * Optional metrics recorder. When provided, Redis op timeouts
+   * (Stage 11 C6) emit `jwt_cache_timeout_total{op}`. The service
+   * never throws on timeout — read paths fall through to JWT
+   * verify, write paths log + continue.
+   */
+  readonly metrics?: MetricsRecorder;
+  readonly logger?: Logger;
+  /**
+   * Per-call wall-clock timeout for Redis reads. Default 50 ms
+   * (TODO #7 budget — fast enough to keep the auth latency under
+   * the §6 SLO even when Redis is slow). Stage 12 may tune via env.
+   */
+  readonly cacheReadTimeoutMs?: number;
+  /**
+   * Per-call wall-clock timeout for Redis writes. Default 200 ms
+   * (TODO #7 budget — Redis SET is more variable under burst, but
+   * still under the user-facing latency budget).
+   */
+  readonly cacheWriteTimeoutMs?: number;
 }
+
+const DEFAULT_CACHE_READ_MS = 50;
+const DEFAULT_CACHE_WRITE_MS = 200;
 
 /**
  * Verifies Firebase-issued JWTs and caches the resulting AuthenticatedContext
@@ -53,24 +79,59 @@ export class JwtService {
   private readonly projectsRepo: ProjectsRepo;
   private readonly jwksKey: JWTVerifyGetKey;
   private readonly now: () => number;
+  private readonly metrics: MetricsRecorder | undefined;
+  private readonly logger: Logger | undefined;
+  private readonly cacheReadMs: number;
+  private readonly cacheWriteMs: number;
 
   constructor(options: JwtServiceOptions) {
     this.redis = options.redis;
     this.projectsRepo = options.projectsRepo;
     this.jwksKey = options.jwksKey ?? createRemoteJWKSet(GOOGLE_JWKS_URL);
     this.now = options.nowMs ?? (() => Date.now());
+    this.metrics = options.metrics;
+    this.logger = options.logger;
+    this.cacheReadMs = options.cacheReadTimeoutMs ?? DEFAULT_CACHE_READ_MS;
+    this.cacheWriteMs = options.cacheWriteTimeoutMs ?? DEFAULT_CACHE_WRITE_MS;
   }
 
   async verify(token: string): Promise<AuthenticatedContext> {
     const cacheKey = `jwt:${this.hashToken(token)}`;
-    const cached = await this.redis.get(cacheKey);
+
+    // Cache read with timeout. Timeout / Redis error → null (cache
+    // miss path runs); withTimeoutOrNull collapses timeout into
+    // null, generic Redis errors still propagate.
+    const cached = await withTimeoutOrNull(this.redis.get(cacheKey), {
+      ms: this.cacheReadMs,
+      service: 'jwt',
+      op: 'get',
+      metrics: this.metrics,
+      logger: this.logger,
+    });
     if (cached) {
       return JSON.parse(cached) as AuthenticatedContext;
     }
 
     const { context, expSec } = await this.verifyFresh(token);
     const ttlSec = Math.max(1, expSec - Math.floor(this.now() / 1000));
-    await this.redis.set(cacheKey, JSON.stringify(context), 'EX', ttlSec);
+
+    // Cache write best-effort: a slow Redis must NOT block the auth
+    // path now that we have the verified context. Wrap, swallow
+    // CacheTimeoutError, propagate everything else (a real Redis
+    // outage still surfaces as 5xx via the auth plugin).
+    try {
+      await withTimeout(this.redis.set(cacheKey, JSON.stringify(context), 'EX', ttlSec), {
+        ms: this.cacheWriteMs,
+        service: 'jwt',
+        op: 'set',
+        metrics: this.metrics,
+        logger: this.logger,
+      });
+    } catch (err) {
+      if (!(err instanceof CacheTimeoutError)) throw err;
+      // Timeout already logged + counted by withTimeout. Continue
+      // with the freshly-verified context.
+    }
     return context;
   }
 

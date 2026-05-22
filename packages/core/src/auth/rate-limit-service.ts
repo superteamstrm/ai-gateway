@@ -1,7 +1,9 @@
 import { randomBytes } from 'node:crypto';
 import { type Clock, type ProjectId, ValidationError, systemClock } from '@ai-gateway/shared';
 import type { RedisClient } from '../cache/client.js';
+import { withTimeout } from '../cache/with-timeout.js';
 import type { Logger } from '../observability/logger.js';
+import type { MetricsRecorder } from '../observability/metrics/recorder.js';
 import type { AuthSource } from './types.js';
 
 /**
@@ -183,7 +185,29 @@ export interface RateLimitServiceOptions {
   /** Injectable for tests. Defaults to `systemClock`. */
   readonly clock?: Clock;
   readonly logger?: Logger;
+  /**
+   * Stage 11 C6 — optional metrics for Lua script wall-clock
+   * timeouts. Emits `rate_limit_cache_timeout_total{op}` on
+   * timeout (op='eval' for both rateLimitCheck and rateLimitCount).
+   */
+  readonly metrics?: MetricsRecorder;
+  /**
+   * Wall-clock budget for the consume Lua script (default 50 ms —
+   * TODO #7). On timeout, `consume` THROWS — the rate-limit plugin
+   * fails-closed per ARCHITECTURE.md §7.4 (Redis error → 5xx,
+   * never a free pass).
+   */
+  readonly consumeTimeoutMs?: number;
+  /**
+   * Wall-clock budget for the readOnlyCheck Lua script (default
+   * 50 ms). On timeout, `readOnlyCheck` THROWS — the stats endpoint
+   * surfaces this to the operator rather than silently lying about
+   * usage.
+   */
+  readonly readOnlyCheckTimeoutMs?: number;
 }
+
+const DEFAULT_LUA_TIMEOUT_MS = 50;
 
 /**
  * Sliding-window rate limiter, scoped per project.
@@ -205,6 +229,9 @@ export class RateLimitService {
   protected readonly defaultRpm: number;
   protected readonly clock: Clock;
   protected readonly logger: Logger | undefined;
+  protected readonly metrics: MetricsRecorder | undefined;
+  protected readonly consumeTimeoutMs: number;
+  protected readonly readOnlyCheckTimeoutMs: number;
 
   constructor(options: RateLimitServiceOptions) {
     this.defaultRpm = options.defaultRpm ?? DEFAULT_RPM;
@@ -215,6 +242,9 @@ export class RateLimitService {
     }
     this.clock = options.clock ?? systemClock;
     this.logger = options.logger;
+    this.metrics = options.metrics;
+    this.consumeTimeoutMs = options.consumeTimeoutMs ?? DEFAULT_LUA_TIMEOUT_MS;
+    this.readOnlyCheckTimeoutMs = options.readOnlyCheckTimeoutMs ?? DEFAULT_LUA_TIMEOUT_MS;
 
     // Register both Lua scripts as custom commands. ioredis caches
     // the SHA internally and auto-reloads via EVAL on NOSCRIPT
@@ -266,12 +296,18 @@ export class RateLimitService {
     // improbable for our 60-RPM window; pick something cheap.
     const suffix = randomBytes(4).toString('hex');
 
-    const [allowedFlag, retryMs] = await this.redis.rateLimitCheck(
-      key,
-      now,
-      WINDOW_MS,
-      limit,
-      suffix,
+    // Stage 11 C6 — Lua wall-clock timeout. On timeout the rate-
+    // limit plugin treats this as a Redis error and fails CLOSED
+    // (5xx) per the §7.4 contract; we throw to propagate.
+    const [allowedFlag, retryMs] = await withTimeout(
+      this.redis.rateLimitCheck(key, now, WINDOW_MS, limit, suffix),
+      {
+        ms: this.consumeTimeoutMs,
+        service: 'rate_limit',
+        op: 'eval',
+        metrics: this.metrics,
+        logger: this.logger,
+      },
     );
 
     if (allowedFlag === 1) {
@@ -351,7 +387,16 @@ export class RateLimitService {
     const now = this.clock.now().getTime();
     const key = `${KEY_PREFIX}${input.projectId}`;
 
-    const currentRpm = await this.redis.rateLimitCount(key, now, WINDOW_MS);
+    // Same wall-clock contract as consume(). Timeout throws —
+    // caller (StatsService) lets it bubble through; the route
+    // surfaces a 5xx instead of a silent zero.
+    const currentRpm = await withTimeout(this.redis.rateLimitCount(key, now, WINDOW_MS), {
+      ms: this.readOnlyCheckTimeoutMs,
+      service: 'rate_limit',
+      op: 'eval',
+      metrics: this.metrics,
+      logger: this.logger,
+    });
 
     return { currentRpm, limitRpm: limit };
   }

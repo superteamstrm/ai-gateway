@@ -1,5 +1,7 @@
 import { Decimal } from 'decimal.js';
 import type { RedisClient } from '../cache/client.js';
+import { CacheTimeoutError, withTimeout, withTimeoutOrNull } from '../cache/with-timeout.js';
+import type { Logger } from '../observability/logger.js';
 import type { MetricsRecorder } from '../observability/metrics/recorder.js';
 import type { PricingRepo } from '../repositories/pricing-repo.js';
 import {
@@ -18,7 +20,20 @@ export interface PricingServiceOptions {
   readonly cacheTtlSec?: number;
   /** Negative-cache TTL in seconds (default 60). */
   readonly negativeCacheTtlSec?: number;
+  /**
+   * Stage 11 C6 — optional logger for cache-timeout warns. The
+   * `metrics` field (already mandatory) routes the
+   * `pricing_cache_timeout_total{op}` counter regardless.
+   */
+  readonly logger?: Logger;
+  /** Default 50 ms — TODO #7 read budget. */
+  readonly cacheReadTimeoutMs?: number;
+  /** Default 200 ms — TODO #7 write budget. */
+  readonly cacheWriteTimeoutMs?: number;
 }
+
+const DEFAULT_CACHE_READ_MS = 50;
+const DEFAULT_CACHE_WRITE_MS = 200;
 
 const NEGATIVE_SENTINEL = 'null';
 
@@ -61,6 +76,9 @@ export class PricingService {
   private readonly metrics: MetricsRecorder;
   private readonly cacheTtlSec: number;
   private readonly negativeCacheTtlSec: number;
+  private readonly logger: Logger | undefined;
+  private readonly cacheReadMs: number;
+  private readonly cacheWriteMs: number;
 
   constructor(options: PricingServiceOptions) {
     this.pricingRepo = options.pricingRepo;
@@ -68,13 +86,58 @@ export class PricingService {
     this.metrics = options.metrics;
     this.cacheTtlSec = options.cacheTtlSec ?? 300;
     this.negativeCacheTtlSec = options.negativeCacheTtlSec ?? 60;
+    this.logger = options.logger;
+    this.cacheReadMs = options.cacheReadTimeoutMs ?? DEFAULT_CACHE_READ_MS;
+    this.cacheWriteMs = options.cacheWriteTimeoutMs ?? DEFAULT_CACHE_WRITE_MS;
+  }
+
+  /** Bounded helpers for the common Redis ops — wrap once per method. */
+  private cacheGet(key: string): Promise<string | null> {
+    return withTimeoutOrNull(this.redis.get(key), {
+      ms: this.cacheReadMs,
+      service: 'pricing',
+      op: 'get',
+      metrics: this.metrics,
+      logger: this.logger,
+    });
+  }
+  private async cacheDel(key: string): Promise<void> {
+    try {
+      await withTimeout(this.redis.del(key), {
+        ms: this.cacheReadMs,
+        service: 'pricing',
+        op: 'del',
+        metrics: this.metrics,
+        logger: this.logger,
+      });
+    } catch (err) {
+      if (!(err instanceof CacheTimeoutError)) throw err;
+      // DEL timeout: log already emitted by withTimeout; TTL will
+      // clean up eventually. Suppressing here keeps the corruption-
+      // recovery / defensive-DEL paths from blocking the read.
+    }
+  }
+  private async cacheSet(key: string, value: string, ttlSec: number): Promise<void> {
+    try {
+      await withTimeout(this.redis.set(key, value, 'EX', ttlSec), {
+        ms: this.cacheWriteMs,
+        service: 'pricing',
+        op: 'set',
+        metrics: this.metrics,
+        logger: this.logger,
+      });
+    } catch (err) {
+      if (!(err instanceof CacheTimeoutError)) throw err;
+      // SET timeout: warm cache is a latency optimization, not
+      // correctness. Caller already has the value.
+    }
   }
 
   async getPrice(provider: string, model: string): Promise<PriceEntry | null> {
     const positiveKey = `pricing:${provider}:${model}`;
     const negativeKey = `pricing:unpriced:${provider}:${model}`;
 
-    const cached = await this.redis.get(positiveKey);
+    const cached = await this.cacheGet(positiveKey);
     if (cached !== null) {
       const parsed = parseCachedPriceEntry(cached);
       if (parsed !== null) {
@@ -82,23 +145,23 @@ export class PricingService {
       }
       // Corrupted positive cache: invalid JSON or shape mismatch. Clean it
       // up and fall through to DB so clients never see garbage.
-      await this.redis.del(positiveKey);
+      await this.cacheDel(positiveKey);
       this.metrics.inc('pricing_cache_corruption_total', { provider });
     }
 
-    const negative = await this.redis.get(negativeKey);
+    const negative = await this.cacheGet(negativeKey);
     if (negative !== null) {
       if (negative === NEGATIVE_SENTINEL) {
         return null;
       }
       // Corrupted negative cache: anything other than the literal sentinel.
-      await this.redis.del(negativeKey);
+      await this.cacheDel(negativeKey);
       this.metrics.inc('pricing_cache_corruption_total', { provider });
     }
 
     const row = await this.pricingRepo.findActive(provider, model);
     if (!row) {
-      await this.redis.set(negativeKey, NEGATIVE_SENTINEL, 'EX', this.negativeCacheTtlSec);
+      await this.cacheSet(negativeKey, NEGATIVE_SENTINEL, this.negativeCacheTtlSec);
       // provider is bounded (today: 'fal'); never put `model` here — unbounded
       // model strings would explode Prometheus cardinality.
       this.metrics.inc('pricing_unpriced_total', { provider });
@@ -113,8 +176,8 @@ export class PricingService {
     };
     // Defensive DEL: idempotent if no negative key exists. Guards against a
     // stale negative entry surviving e.g. a cross-instance race.
-    await this.redis.del(negativeKey);
-    await this.redis.set(positiveKey, JSON.stringify(entry), 'EX', this.cacheTtlSec);
+    await this.cacheDel(negativeKey);
+    await this.cacheSet(positiveKey, JSON.stringify(entry), this.cacheTtlSec);
     return entry;
   }
 
