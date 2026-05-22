@@ -385,6 +385,129 @@ histogram_quantile(0.95,
 
 SLO target per §6.6: < 500 ms p99 once dashboards are wired up.
 
+### Billing pricing (Stage 9 — CSV import + manual reconciliation)
+
+Operator-facing financial-ops board. Recipes split into three
+families: CSV import outcomes (one-shot CLI events), pricing
+lookups (request hot-path), and reconciliation drift (monthly
+operator cadence).
+
+Available counters:
+
+```
+worker_pricing_sync_outcomes_total{outcome}   # CSV row outcomes
+worker_reconcile_drift_total{level}           # drift level per row
+pricing_unpriced_total{provider}              # lookup misses
+pricing_cache_corruption_total{provider}      # cache health
+```
+
+#### CSV import outcomes per row
+
+```promql
+sum by (outcome) (rate(worker_pricing_sync_outcomes_total[1h]))
+```
+
+Steady state: 0 — the CLI is operator-triggered, not periodic.
+Whenever the operator runs `pnpm sync:pricing-from-csv`, this
+spikes briefly then returns to baseline. Use as the "did the
+import actually do something" signal in the deploy dashboard
+annotation row.
+
+Per-outcome breakdowns for the last CLI run:
+
+```promql
+# Inserted (new model added).
+increase(worker_pricing_sync_outcomes_total{outcome="inserted"}[24h])
+
+# Updated (existing price overridden — investigate operator
+# annotation before approving).
+increase(worker_pricing_sync_outcomes_total{outcome="updated"}[24h])
+
+# Unchanged (no-op rows — CSV had the same price as DB).
+increase(worker_pricing_sync_outcomes_total{outcome="unchanged"}[24h])
+
+# Rejected (operator typo / malformed row). Alert candidate.
+increase(worker_pricing_sync_outcomes_total{outcome="row_rejected"}[24h])
+```
+
+#### Drift trend per level (30-day window)
+
+```promql
+sum by (level) (increase(worker_reconcile_drift_total[30d]))
+```
+
+`level ∈ {silent, moderate, significant}`. Interpretation:
+
+  - **silent**: drift within tolerance (<2%). Background hum;
+    high count means our cost estimate tracks fal's invoice
+    closely.
+  - **moderate**: 2–5% drift. Investigate per-row before next
+    reconciliation cycle.
+  - **significant**: >5% drift. Operator MUST investigate
+    before approving the next monthly close. Alert wired in
+    `gateway.yaml` Stage 11 C14 rules.
+
+Daily aggregation (one row per day):
+
+```promql
+sum by (level) (rate(worker_reconcile_drift_total[1d]))
+```
+
+Whenever the operator re-runs `reconcile-from-manual-entry` for
+a corrected fal invoice, the corresponding row's `level` may
+move (e.g. `significant` → `moderate`). The counter doesn't
+DECREASE — operators see the SHIFT via the annotation row, not
+this metric. See operator-runbook.md §"Billing reconciliation"
+for the audit-history pattern.
+
+#### Operator re-run annotations (Grafana annotation query)
+
+Grafana annotation source: Prometheus
+`worker_pricing_sync_outcomes_total OR worker_reconcile_drift_total`
+with **increase > 0** condition over the panel time range. This
+puts vertical lines on every dashboard panel whenever the
+operator ran a CLI job, giving immediate visual context for
+"why did this metric jump on 2026-02-15".
+
+Setup steps in Grafana:
+
+  1. Dashboard settings → Annotations → New.
+  2. Data source: Prometheus.
+  3. Query: `increase(worker_pricing_sync_outcomes_total[$__interval]) > 0`.
+  4. Title: `outcome` label.
+  5. Repeat with `worker_reconcile_drift_total` and title `level`.
+
+Annotations stay scoped to the panel time window — no `for: 30d`
+overhead.
+
+#### Pricing lookup health (request hot-path)
+
+```promql
+# Unpriced rate per provider — should be ~0 in steady state.
+sum by (provider) (rate(pricing_unpriced_total[5m]))
+
+# Cache corruption — should also be ~0; spikes after a deploy
+# usually mean PriceEntry schema changed without bumping the
+# cache key.
+sum by (provider) (rate(pricing_cache_corruption_total[5m]))
+```
+
+#### Suggested alerts (cross-reference C14)
+
+- `increase(pricing_unpriced_total[1h]) > 0` for 1h → Slack
+  warning (model missing from CSV).
+- `increase(worker_reconcile_drift_total{level="significant"}[1d]) > 0`
+  for 1d → Slack + email to operator (drift demands attention).
+- `increase(worker_pricing_sync_outcomes_total{outcome="row_rejected"}[1h]) > 0`
+  → Slack (operator typo in the latest CSV upload).
+- `rate(pricing_cache_corruption_total[5m]) > 0` for 5m
+  post-deploy → Slack (likely schema drift between code and
+  cached payloads).
+
+Full alert expressions live in `ops/prometheus/rules/*.yaml`
+(C14). PromQL recipes here stay copy-pasteable for ad-hoc
+exploration in the Prometheus UI.
+
 ### Stage 8 — Worker
 
 To be added with the first jobs (`flush-stats`, `poll-stale-jobs`,
