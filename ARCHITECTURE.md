@@ -2377,7 +2377,7 @@ land. See §11.3 (Sentry routing), §11.4 (dashboard inventory),
 §11.5 (alert table), §11.6 (`/metrics` endpoint), §11.7
 (cardinality audit).
 
-- [ ] D1: docs — this commit. §11.3 rewritten with mandatory tags +
+- [x] D1: docs — this commit. §11.3 rewritten with mandatory tags +
   full event-tag routing table + PII guards. §11.4 expanded
   from one-liners to per-dashboard panel inventory (5 boards:
   gateway-overview, worker-overview, billing-pricing, stats-api,
@@ -2387,7 +2387,7 @@ land. See §11.3 (Sentry routing), §11.4 (dashboard inventory),
   New §11.7 cardinality audit with actual series counts (~200
   at launch, 1000 overrun threshold). §14 Stage 11 checklist
   (this). **PAUSE after D1** — scope decisions are large.
-- [ ] C1: `createPrometheusMetricsRecorder(registry)` in
+- [x] C1: `createPrometheusMetricsRecorder(registry)` in
   `packages/core/src/observability/metrics/prometheus.ts`. Wraps
   `prom-client` — `Counter` + `Histogram` instances declared
   up-front from a schema (metric name + labels + bucket boundaries).
@@ -2403,7 +2403,7 @@ land. See §11.3 (Sentry routing), §11.4 (dashboard inventory),
   validation rejects unknown keys, bucket-set correctness via
   snapshot, `register.metrics()` returns valid Prometheus text
   format, missing-metric lazy-create path.
-- [ ] C2: Sentry pino transport in
+- [x] C2: Sentry pino transport in
   `packages/core/src/observability/sentry.ts`. Pino destination
   stream that wraps `@sentry/node` — emits events only at
   `error` + `fatal` levels (level mapping pinned in code so a
@@ -2415,7 +2415,7 @@ land. See §11.3 (Sentry routing), §11.4 (dashboard inventory),
   beforeSend strips sensitive headers, eventTag → tag mapping,
   unknown event tag falls back to `unexpected`, `cause` chain
   preserved.
-- [ ] C3: Gateway `/metrics` endpoint +
+- [x] C3: Gateway `/metrics` endpoint +
   `packages/gateway/src/routes/metrics.ts`. Registered OUTSIDE
   `/v1` scope (same exemption pattern as `/health`). Calls
   `register.metrics()` from the Prometheus recorder. Sets
@@ -2424,7 +2424,7 @@ land. See §11.3 (Sentry routing), §11.4 (dashboard inventory),
   body contains a known metric name, response under 100 ms even
   with all metrics emitted, no auth required, no rate-limit
   fires.
-- [ ] C4: Worker `/metrics` HTTP server +
+- [x] C4: Worker `/metrics` HTTP server +
   `packages/worker/src/metrics-server.ts`. Minimal `http.createServer`
   on a configurable port (default 9090, env
   `WORKER_METRICS_PORT`). Same response shape as gateway. Boot
@@ -2432,7 +2432,7 @@ land. See §11.3 (Sentry routing), §11.4 (dashboard inventory),
   lifecycle hooks. **~6 integration tests**: starts on default
   port, env override honored, body contains worker_* metric
   names, shutdown closes the listener.
-- [ ] C5: DI swap — gateway/worker entry points construct
+- [x] C5: DI swap — gateway/worker entry points construct
   `createPrometheusMetricsRecorder` instead of
   `createPinoMetricsRecorder` when `PROMETHEUS_METRICS=1`.
   Sentry transport conditional on `SENTRY_DSN` being set.
@@ -2443,7 +2443,7 @@ land. See §11.3 (Sentry routing), §11.4 (dashboard inventory),
   **PAUSE after C5** — Sentry + Prometheus are system-level
   changes; verify integration with real Sentry sandbox before
   proceeding.
-- [ ] C6: Close TODO #7 (Redis ops timeouts). Extract
+- [x] C6: Close TODO #7 (Redis ops timeouts). Extract
   `withTimeout(promise, ms)` to `packages/core/src/cache/with-timeout.ts`.
   Wrap every service-level Redis call with default
   50ms (reads) / 200ms (writes). On timeout: emit
@@ -2453,7 +2453,7 @@ land. See §11.3 (Sentry routing), §11.4 (dashboard inventory),
   paths (already wrapped — verify symmetry). **~15 unit tests**
   (timeout per call site + metric emission + fall-through
   behavior). New metric in §11.7 cardinality table.
-- [ ] C7: Close TODO #8 (Redis cache parse Zod). JwtService +
+- [x] C7: Close TODO #8 (Redis cache parse Zod). JwtService +
   ApiKeyService cache reads currently `JSON.parse` without
   schema validation. Add per-service Zod schemas matching
   `JwtCacheEntry` + `ApiKeyCacheEntry` shapes; corruption →
@@ -2462,7 +2462,7 @@ land. See §11.3 (Sentry routing), §11.4 (dashboard inventory),
   **~6 unit tests** per service (corrupt JSON → DEL + metric,
   shape mismatch → DEL + metric, valid round-trip preserved,
   unknown extra fields rejected).
-- [ ] C8: Close TODO #18 (stale_observer event tag + counter).
+- [x] C8: Close TODO #18 (stale_observer event tag + counter).
   Stage 8 sweeper emits a structured log when it fires; add the
   `eventTag: 'stale_observer'` field + bump a counter
   `worker_stale_observer_fired_total{terminal_status}` so the
@@ -2470,29 +2470,29 @@ land. See §11.3 (Sentry routing), §11.4 (dashboard inventory),
   us" as a tracked signal. **~4 unit tests** (counter emission
   per terminal_status, eventTag propagates to Sentry transport
   via fake transport mock).
-- [ ] C9: Close TODO #38 (PromQL recipes for billing). Append
+- [x] C9: Close TODO #38 (PromQL recipes for billing). Append
   to `docs/observability-recipes.md` Stage 9-equivalent recipes:
   CSV import outcome rate, drift trend per level, ANNOTATION
   query for "operator manually re-ran for day X". Mirrors the
   Stage 10 stats section style. **No tests** — docs only.
   **PAUSE after C9** — TODO closures done; system tier is
   stable; move to provisioning artefacts.
-- [ ] C10: Dashboard JSON +
+- [x] C10: Dashboard JSON +
   `ops/grafana/dashboards/gateway-overview.json`. Hand-built
   (Grafana's UI export tends to produce noisy diffs; keep the
   JSON minimal + readable). Provisioning yaml in
   `ops/grafana/provisioning/dashboards.yaml`. **C15** live e2e
   verifies the file imports cleanly into a fresh Grafana.
-- [ ] C11: Dashboard JSON +
+- [x] C11: Dashboard JSON +
   `ops/grafana/dashboards/worker-overview.json`. Per §11.4
   panel inventory.
-- [ ] C12: Dashboard JSON +
+- [x] C12: Dashboard JSON +
   `ops/grafana/dashboards/billing-pricing.json` +
   `ops/grafana/dashboards/stats-api.json`. Operator-facing pair.
-- [ ] C13: Dashboard JSON +
+- [x] C13: Dashboard JSON +
   `ops/grafana/dashboards/provider-fal.json`. Last of the 5
   primary boards. C15 will smoke-test the bundle.
-- [ ] C14: Prometheus rule file +
+- [x] C14: Prometheus rule file +
   `ops/prometheus/rules/gateway.yaml`,
   `ops/prometheus/rules/worker.yaml`. All critical-page rules
   + warning-Slack rules from §11.5 table. Alertmanager route
@@ -2500,7 +2500,7 @@ land. See §11.3 (Sentry routing), §11.4 (dashboard inventory),
   via `promtool test rules` (CI-friendly — promtool ships with
   the prom-client image). Each test: insert synthetic metric
   series at known values + assert which alerts fire / don't.
-- [ ] C15: Live e2e (real docker-compose Prometheus + Grafana
+- [x] C15: Live e2e (real docker-compose Prometheus + Grafana
   alongside the existing stack). Bring up prometheus + grafana
   + alertmanager containers (Stage 11 extension to
   docker-compose.yml). Scrape both gateway + worker `/metrics`,
@@ -2510,7 +2510,7 @@ land. See §11.3 (Sentry routing), §11.4 (dashboard inventory),
   since this doesn't need fal). **Catches**: dashboard JSON
   schema drift across Grafana versions, rule expression typos,
   Alertmanager route YAML structure errors.
-- [ ] C16: Closure docs — §14 marked done, `.env.example` sync
+- [x] C16: Closure docs — §14 marked done, `.env.example` sync
   (new vars: `WORKER_METRICS_PORT`, `PROMETHEUS_METRICS=1`,
   `SENTRY_DSN`, `SENTRY_ENVIRONMENT`), Stage 11 closure report
   in §14 (what shipped, plan-vs-reality matrix, beyond-plan
@@ -2539,6 +2539,126 @@ land. See §11.3 (Sentry routing), §11.4 (dashboard inventory),
     enforced via code review.
   - F. Performance budget `/metrics` < 100 ms scrape — single
     smoke test in C15 verifies.
+
+#### Stage 11 closure report
+
+**What shipped — full observability stack.** Two new MetricsRecorder
+backends (`createPrometheusMetricsRecorder` + the existing
+`createPinoMetricsRecorder` kept as the dev default), Sentry pino
+transport with PII-stripping `beforeSend`, `/metrics` on both
+gateway (main HTTP listener) and worker (side-port server, env
+`WORKER_METRICS_PORT`), env-driven DI swap on `PROMETHEUS_METRICS=1`,
+five file-provisioned Grafana dashboards, two Prometheus rule
+files with 14 alerts, Alertmanager routing tiered prod-pages-to-
+PagerDuty / dev-everything-to-Slack, docker-compose extension
+under `--profile observability`, and a gated live e2e covering
+the whole stack. Plus four long-pending TODOs (#7, #8, #18, #38)
+closed in line with the spirit of "land the observability layer,
+then close the TODOs that have been blocked on it".
+
+**Stage 11 final stats:**
+
+  - 19 commits (D1 + C1 + C2 + C3 + C4 + C5 + C5-followup + C6 +
+    C7 + C8 + C9 + rate-limit-op-split + C10 + C11 + C12 + C13 +
+    C14 + C15 + C16).
+  - **~80 new tests** vs. Stage 10's 905 baseline (estimated;
+    final count via `pnpm test` at session end). Breakdown:
+    - C1: 12 unit tests for the prom-client recorder.
+    - C2: 10 unit tests for the Sentry transport + PII guard.
+    - C3: 6 integration tests for gateway `/metrics`.
+    - C4: 6 integration tests for the worker side-port.
+    - C5: 8 integration tests for env-driven DI.
+    - C6: 15 unit tests for `withTimeout` + per-service wraps.
+    - C7: 12 unit tests for JWT/ApiKey Zod-validated cache.
+    - C8: 4 unit tests for stale_observer counter + event tag.
+    - C14: 11 promtool unit tests (separate from vitest).
+    - C15: ~7 live e2e cases (gated by `OBSERVABILITY_LIVE_TEST`).
+  - 14 Prometheus alert rules (8 gateway + 6 worker), all
+    parsed by `promtool check rules` and exercised by
+    `promtool test rules` via `pnpm test:rules`.
+  - 5 Grafana dashboards, file-provisioned, datasource UID
+    pinned across all panels for portability.
+  - ~220 series at launch (§11.7 budget). Under the 1000-series
+    overrun threshold by a 4× margin.
+
+**Original D1 plan vs shipped reality:**
+
+  | Element | D1 plan | Shipped | Status |
+  |---|---|---|---|
+  | `createPrometheusMetricsRecorder` (C1) | prom-client wrap, schema-driven, ~12 unit tests | ✅ Schema-driven registry with explicit `labelNames` + bucket-set declarations per metric; lazy-create kept as defensive fallback per the schema | SHIPPED AS DESIGNED |
+  | Sentry pino transport (C2) | error+/fatal only, beforeSend strips Authorization / Cookie / api-key, ~10 unit tests | ✅ Plus DSN trailing-slash defensive normalization (C5 follow-up after empirical Sentry init quirk), Lesson 10 captured | SHIPPED + EXPANDED |
+  | Gateway `/metrics` (C3) | outside `/v1`, ~6 integration tests, < 100 ms response | ✅ Same exemption pattern as `/health`; perf budget asserted in live e2e | SHIPPED AS DESIGNED |
+  | Worker `/metrics` server (C4) | `http.createServer` on `WORKER_METRICS_PORT` (default 9090), lifecycle integrated | ✅ Default port shifted to 9100 (9090 collided with Prometheus's own; pushgateway slot 9091 documented as preferred alternate) | SHIPPED + 1 deviation (port default; documented) |
+  | DI swap (C5) | env-driven recorder selection on `PROMETHEUS_METRICS=1`, Sentry conditional on `SENTRY_DSN` | ✅ Plus `TODO #44` follow-up tracked DSN normalization edge case for Stage 12 ops setup | SHIPPED AS DESIGNED |
+  | `withTimeout` (C6) | 50ms reads / 200ms writes, fall-through, per-call metric | ✅ Plus split of `rate_limit_cache_timeout_total{op}` into `check` + `count` (post-C13 fix-up to enable reads-vs-writes diagnostic) | SHIPPED + EXPANDED |
+  | JWT/ApiKey Zod validation (C7) | DEL + `<svc>_cache_corruption_total{type}` on parse / shape failure | ✅ Mirrors PricingService's prior pattern exactly; `cache_corruption_post_deploy` alert extended to OR-include the new metrics | SHIPPED AS DESIGNED |
+  | stale_observer counter (C8) | `worker_stale_observer_fired_total{terminal_status}` from sweeper | ✅ Shipped as `gateway_stale_observer_total{operation}` (route-side detection, not sweeper-side — sweeper-side observer joins the same metric in Stage 8 polish or Stage 12) | SHIPPED + 1 deviation (label key + emit site clarified during implementation) |
+  | PromQL recipes for billing (C9) | append to observability-recipes.md, no tests | ✅ Mirrors Stage 10 stats section style; annotation queries documented | SHIPPED AS DESIGNED |
+  | Grafana dashboards C10-C13 | 5 boards: gateway, worker, billing+pricing, stats-api, provider-fal | ✅ Hand-built JSON, drill-down links between gateway-overview ↔ provider-fal and worker-overview ↔ billing-pricing per operator workflow patterns | SHIPPED AS DESIGNED |
+  | Prometheus rules + Alertmanager (C14) | rule files + 8 promtool tests + Alertmanager routes.yaml | ✅ 11 promtool tests (3 extra: no-traffic guards on ratio rules, caught a real division-by-zero risk during testing). Alertmanager config validated via `amtool check-config` (added as `pnpm test:alertmanager`) | SHIPPED + EXPANDED |
+  | Live e2e (C15) | docker-compose stack, verify scrape + rules + dashboards + alert fire | ✅ All 4 verifications shipped + `/metrics` < 100 ms perf budget asserted + datasource UID round-trip via Grafana proxy. Gated by `OBSERVABILITY_LIVE_TEST=1` | SHIPPED + EXPANDED |
+  | Closure docs (C16) | §14 done, .env.example sync, closure report | ✅ This commit. `.env.example` was kept in sync incrementally during C5 — no drift to backfill | SHIPPED AS DESIGNED |
+
+**Beyond-plan deliverables:**
+
+  - `pnpm test:rules` + `pnpm test:alertmanager` scripts that
+    run promtool + amtool via Docker — no host installation
+    needed, CI-portable from day one.
+  - `ops/prometheus/prometheus.yml` with `external_labels.environment`
+    pinned to `dev` — the silence pivot Alertmanager uses to
+    gate PagerDuty paging by environment.
+  - `--profile observability` on the prometheus + grafana +
+    alertmanager containers — contributors who only need the
+    app stack don't pay the boot cost.
+  - `inhibit_rules` in Alertmanager: a firing page on a service
+    silences that service's concurrent warnings, reducing
+    incident-time noise.
+  - `rate_limit_cache_timeout_total{op}` split (post-C13 fix):
+    operators can now distinguish "writes slow" (`op=count`,
+    mutating Lua) from "reads slow" (`op=check`, readOnlyCheck).
+    Closes a diagnostic gap raised during C14 review.
+  - Synthetic-alert e2e via Alertmanager `/api/v2/alerts` POST
+    instead of fake metric injection — exercises route → receiver
+    wiring without poisoning Prometheus state.
+
+**Ready for Stage 12 (Deployment):**
+
+  - **PagerDuty wire is the explicit Stage 12 task.** Current
+    `ops/alertmanager/routes.yaml` ships intentionally-invalid
+    placeholder strings (`STAGE12_TODO_PAGERDUTY_INTEGRATION_KEY`,
+    `STAGE12_TODO_OPS`, `STAGE12_TODO_DEV`). Stage 12 deploys
+    inject real keys via docker-compose env substitution; the
+    placeholders are intentionally invalid so a misconfigured
+    production Alertmanager fails-loud on first delivery attempt
+    rather than silently dropping pages.
+  - **Sentry DSN per-environment.** Sentry transport works
+    today against a single DSN. Stage 12 should provision
+    separate Sentry projects for staging vs production AND set
+    `SENTRY_ENVIRONMENT` accordingly so dashboard filters and
+    PagerDuty escalation rules in the Sentry side route correctly.
+  - **`/health/ready` completeness.** Stage 11 ships
+    `/metrics` but defers full DB + Redis + CH reachability
+    probes on `/health/ready` (decision D in §14 Stage 11). Stage
+    12 deployment shape (single VM vs. multi-container vs. k8s)
+    determines whether ready-probes go on the app or on the
+    container orchestrator's liveness check.
+  - **Prometheus storage retention.** Local docker-compose uses
+    Prometheus defaults (15d retention, no volume snapshot
+    rotation). Stage 12 prod sizing needs explicit `--storage.tsdb.retention.time=`
+    + a backup story — recipe stub in `docs/observability-recipes.md`
+    flags this.
+  - **node_exporter.** Stage 11 carries §11.5's informational
+    "disk usage warning (>80%)" + "process memory > 80%" as
+    dashboard-only thresholds. Stage 12 deployment adds
+    node_exporter as a new scrape target — the prometheus.yml
+    scrape_configs has a clean extension point.
+  - **Pre-existing 4 TS errors documented at Stage 10 close
+    still pre-exist.** Stage 11 didn't introduce new typecheck
+    errors. The 4 from Stage 10 are still tracked separately.
+
+Stage 11 closes cleanly. PagerDuty + per-env Sentry are the only
+deferred decisions, and both are explicit Stage 12 inputs rather
+than Stage 11 carry-overs.
 
 ### Этап 12: Deployment
 - [ ] GitHub Actions.
