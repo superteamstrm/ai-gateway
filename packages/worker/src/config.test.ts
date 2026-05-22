@@ -86,6 +86,28 @@ describe('loadWorkerConfig — defaults', () => {
     );
   });
 
+  describe('Stage 11 observability env', () => {
+    it('PROMETHEUS_METRICS defaults to false', () => {
+      const config = loadWorkerConfig(REQUIRED_ENV);
+      expect(config.PROMETHEUS_METRICS).toBe(false);
+    });
+
+    it('PROMETHEUS_METRICS=1 coerces to true', () => {
+      const config = loadWorkerConfig({ ...REQUIRED_ENV, PROMETHEUS_METRICS: '1' });
+      expect(config.PROMETHEUS_METRICS).toBe(true);
+    });
+
+    it('SENTRY_DSN optional', () => {
+      const config = loadWorkerConfig(REQUIRED_ENV);
+      expect(config.SENTRY_DSN).toBeUndefined();
+    });
+
+    it('SENTRY_ENVIRONMENT accepted from the bounded enum', () => {
+      const config = loadWorkerConfig({ ...REQUIRED_ENV, SENTRY_ENVIRONMENT: 'staging' });
+      expect(config.SENTRY_ENVIRONMENT).toBe('staging');
+    });
+  });
+
   it('NODE_ENV defaults to development; LOG_LEVEL defaults to info', () => {
     const config = loadWorkerConfig(REQUIRED_ENV);
     expect(config.NODE_ENV).toBe('development');

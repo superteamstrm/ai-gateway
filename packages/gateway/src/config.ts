@@ -44,6 +44,28 @@ const ConfigSchema = z.object({
    * caches (jwt, api_key) and Stage 3+ stats buffer.
    */
   REDIS_URL: z.string().url('REDIS_URL must be a valid URL'),
+
+  /**
+   * Stage 11 observability switches.
+   *
+   * `PROMETHEUS_METRICS=1` swaps `createPinoMetricsRecorder` for
+   * `createPrometheusMetricsRecorder` AND exposes the `/metrics`
+   * scrape endpoint. Default off so unit tests and local-dev
+   * stay dependency-free.
+   *
+   * `SENTRY_DSN` empty → no Sentry init, no transport. Non-empty
+   * → fail-fast `ValidationError` on malformed URL (§11.3
+   * decision 2). Optional `SENTRY_ENVIRONMENT` overrides the
+   * default `NODE_ENV` mapping. Optional `GIT_SHA` is propagated
+   * to Sentry's `release` field for deploy-correlation.
+   */
+  PROMETHEUS_METRICS: z
+    .enum(['0', '1', 'true', 'false'])
+    .default('0')
+    .transform((v) => v === '1' || v === 'true'),
+  SENTRY_DSN: z.string().optional(),
+  SENTRY_ENVIRONMENT: z.enum(['development', 'staging', 'production', 'test']).optional(),
+  GIT_SHA: z.string().min(1).optional(),
 });
 
 export type Config = z.infer<typeof ConfigSchema>;

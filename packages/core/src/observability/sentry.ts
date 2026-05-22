@@ -235,7 +235,6 @@ export function initSentry(opts: InitSentryOptions): SentryHandle {
  *   - 60 fatal
  */
 const PINO_LEVEL_ERROR = 50;
-const PINO_LEVEL_FATAL = 60;
 
 const PINO_LEVEL_TO_SENTRY_LEVEL: Record<number, Sentry.SeverityLevel> = {
   50: 'error',

@@ -2,6 +2,7 @@ import { drainStatsBufferWithTimeout, installSignalHandlers } from '@ai-gateway/
 import { loadWorkerConfig } from './config.js';
 import { type WorkerDeps, buildWorkerDeps } from './di.js';
 import { pingInfrastructure } from './health-check.js';
+import { type MetricsServer, startMetricsServer } from './metrics-server.js';
 
 /**
  * Worker process entry point. Boot sequence:
@@ -57,6 +58,7 @@ async function main(): Promise<void> {
   // `maybeDeps` stays undefined if we fail before buildWorkerDeps
   // returns; `attemptCleanup` handles either shape.
   let maybeDeps: WorkerDeps | undefined;
+  let maybeMetricsServer: MetricsServer | undefined;
   try {
     const config = loadWorkerConfig();
     maybeDeps = buildWorkerDeps(config);
@@ -66,6 +68,8 @@ async function main(): Promise<void> {
       {
         jobs: deps.scheduledJobs.map((e) => ({ name: e.job.name, intervalMs: e.intervalMs })),
         shutdownTimeoutMs: config.WORKER_SHUTDOWN_TIMEOUT_MS,
+        prometheusEnabled: deps.metricsRegistry !== undefined,
+        sentryEnabled: deps.sentry.enabled,
       },
       'Worker starting',
     );
@@ -73,10 +77,22 @@ async function main(): Promise<void> {
     await pingInfrastructure(deps);
     deps.logger.info('Worker infrastructure ping ok (db, redis, clickhouse)');
 
+    // Stage 11: bring up the Prometheus scrape target BEFORE ticking
+    // jobs. The first scrape after deploy then sees the zero-baseline
+    // metric inventory before any work has happened (Grafana panels
+    // render correctly from t0). Skipped when PROMETHEUS_METRICS=0.
+    if (deps.metricsRegistry !== undefined) {
+      maybeMetricsServer = await startMetricsServer({
+        registry: deps.metricsRegistry,
+        port: config.WORKER_METRICS_PORT,
+        logger: deps.logger,
+      });
+    }
+
     installSignalHandlers({
       onShutdown: async (signal) => {
         deps.logger.info({ signal }, 'Worker shutdown sequence starting');
-        await gracefulShutdown(deps, config.WORKER_SHUTDOWN_DRAIN_TIMEOUT_MS);
+        await gracefulShutdown(deps, maybeMetricsServer, config.WORKER_SHUTDOWN_DRAIN_TIMEOUT_MS);
       },
       timeoutMs: config.WORKER_SHUTDOWN_TIMEOUT_MS,
       logger: deps.logger,
@@ -93,10 +109,12 @@ async function main(): Promise<void> {
       'Worker ready — scheduler running',
     );
 
-    // Worker has no HTTP listener — block forever until SIGTERM. The
-    // running interval timers (created by Scheduler.schedule via
-    // setInterval) are .unref()'d, so we explicitly keep the event
-    // loop alive with this never-resolving promise.
+    // Worker has no HTTP listener for business routes — the metrics
+    // listener (when enabled) keeps the event loop alive on its own.
+    // When metrics is disabled, the running interval timers
+    // (created by Scheduler.schedule via setInterval) are .unref()'d,
+    // so we explicitly keep the event loop alive with this
+    // never-resolving promise.
     await new Promise<void>(() => {
       // Intentionally never resolves. installSignalHandlers handles exit.
     });
@@ -112,7 +130,7 @@ async function main(): Promise<void> {
     } else {
       console.error('[worker] startup failed before logger ready:', err);
     }
-    await attemptCleanup(maybeDeps);
+    await attemptCleanup(maybeDeps, maybeMetricsServer);
     process.exit(1);
   }
 }
@@ -122,7 +140,10 @@ async function main(): Promise<void> {
  * any subset of clients that were constructed, swallowing per-step
  * errors so we always reach `process.exit(1)`.
  */
-async function attemptCleanup(deps: WorkerDeps | undefined): Promise<void> {
+async function attemptCleanup(
+  deps: WorkerDeps | undefined,
+  metricsServer: MetricsServer | undefined,
+): Promise<void> {
   if (!deps) return;
   // Scheduler may have ticks running if we crashed between
   // schedule() and the steady state; stop them first so a stray
@@ -131,6 +152,20 @@ async function attemptCleanup(deps: WorkerDeps | undefined): Promise<void> {
     await deps.scheduler.stop();
   } catch {
     // intentional: cleanup path, can't surface usefully
+  }
+  // Flush Sentry events before tearing down the network — same
+  // ordering as gracefulShutdown.
+  try {
+    await deps.sentry.close(1000);
+  } catch {
+    // intentional
+  }
+  if (metricsServer) {
+    try {
+      await metricsServer.close();
+    } catch {
+      // intentional
+    }
   }
   try {
     await deps.clickhouse.close();
@@ -153,7 +188,11 @@ async function attemptCleanup(deps: WorkerDeps | undefined): Promise<void> {
   }
 }
 
-async function gracefulShutdown(deps: WorkerDeps, drainTimeoutMs: number): Promise<void> {
+async function gracefulShutdown(
+  deps: WorkerDeps,
+  metricsServer: MetricsServer | undefined,
+  drainTimeoutMs: number,
+): Promise<void> {
   // 1. Stop new ticks AND await any in-flight tick.
   try {
     await deps.scheduler.stop();
@@ -177,14 +216,35 @@ async function gracefulShutdown(deps: WorkerDeps, drainTimeoutMs: number): Promi
     }
   }
 
-  // 3. Close ClickHouse (orthogonal to redis/db — independent client).
+  // 3. Flush pending Sentry events BEFORE the metrics server stops
+  //    accepting scrapes — gives Sentry's HTTP requests time to
+  //    drain over the same network we're about to tear down.
+  try {
+    await deps.sentry.close(2000);
+  } catch (err) {
+    deps.logger.error({ err, source: 'shutdown.sentry' }, 'sentry.close() failed');
+  }
+
+  // 4. Stop /metrics listener. After this, Prometheus scrapes will
+  //    error — operator's deploy dashboard surfaces this via
+  //    `up{job=worker} == 0` which is exactly what we want
+  //    (shutdown is observable).
+  if (metricsServer) {
+    try {
+      await metricsServer.close();
+    } catch (err) {
+      deps.logger.error({ err, source: 'shutdown.metrics-server' }, 'metricsServer.close() failed');
+    }
+  }
+
+  // 5. Close ClickHouse (orthogonal to redis/db — independent client).
   try {
     await deps.clickhouse.close();
   } catch (err) {
     deps.logger.error({ err, source: 'shutdown.clickhouse' }, 'clickhouse.close() failed');
   }
 
-  // 4. Redis after the drain phase that needed it.
+  // 6. Redis after the drain phase that needed it.
   if (deps.shutdown.redis) {
     try {
       await deps.shutdown.redis.quit();
@@ -193,7 +253,7 @@ async function gracefulShutdown(deps: WorkerDeps, drainTimeoutMs: number): Promi
     }
   }
 
-  // 5. Postgres pool last.
+  // 7. Postgres pool last.
   if (deps.shutdown.db) {
     try {
       await deps.shutdown.db.close();

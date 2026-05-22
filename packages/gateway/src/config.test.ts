@@ -101,4 +101,57 @@ describe('loadConfig', () => {
       expect(() => loadConfig({ ...VALID, PORT: bad })).toThrow(ValidationError);
     });
   });
+
+  describe('Stage 11 observability env (PROMETHEUS_METRICS / SENTRY_DSN)', () => {
+    it('PROMETHEUS_METRICS defaults to false (off)', () => {
+      const config = loadConfig(VALID);
+      expect(config.PROMETHEUS_METRICS).toBe(false);
+    });
+
+    it.each([
+      ['1', true],
+      ['true', true],
+      ['0', false],
+      ['false', false],
+    ] as const)('PROMETHEUS_METRICS=%s → %s', (raw, expected) => {
+      const config = loadConfig({ ...VALID, PROMETHEUS_METRICS: raw });
+      expect(config.PROMETHEUS_METRICS).toBe(expected);
+    });
+
+    it('rejects PROMETHEUS_METRICS outside enum', () => {
+      expect(() => loadConfig({ ...VALID, PROMETHEUS_METRICS: 'yes' })).toThrow(ValidationError);
+      expect(() => loadConfig({ ...VALID, PROMETHEUS_METRICS: '2' })).toThrow(ValidationError);
+    });
+
+    it('SENTRY_DSN omitted is allowed (sentry disabled path)', () => {
+      const config = loadConfig(VALID);
+      expect(config.SENTRY_DSN).toBeUndefined();
+    });
+
+    it('SENTRY_DSN accepts any non-empty string (URL shape checked at init, not config)', () => {
+      // We intentionally do NOT validate the DSN URL shape at the
+      // config layer — the Sentry init helper performs the structural
+      // check + raises ValidationError there. Keeps config schema
+      // free of Sentry-specific URL semantics.
+      const config = loadConfig({ ...VALID, SENTRY_DSN: 'https://key@host/123' });
+      expect(config.SENTRY_DSN).toBe('https://key@host/123');
+    });
+
+    it.each(['development', 'staging', 'production', 'test'] as const)(
+      'SENTRY_ENVIRONMENT=%s accepted',
+      (env) => {
+        const config = loadConfig({ ...VALID, SENTRY_ENVIRONMENT: env });
+        expect(config.SENTRY_ENVIRONMENT).toBe(env);
+      },
+    );
+
+    it('rejects unknown SENTRY_ENVIRONMENT value', () => {
+      expect(() => loadConfig({ ...VALID, SENTRY_ENVIRONMENT: 'prod' })).toThrow(ValidationError);
+    });
+
+    it('GIT_SHA optional, accepted when non-empty', () => {
+      const config = loadConfig({ ...VALID, GIT_SHA: 'abc1234' });
+      expect(config.GIT_SHA).toBe('abc1234');
+    });
+  });
 });

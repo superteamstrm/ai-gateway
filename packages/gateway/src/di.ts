@@ -3,18 +3,28 @@ import {
   FalQueueProvider,
   FalStorageProvider,
   JwtService,
+  type Logger,
+  type MetricsRecorder,
+  type MetricsRegistry,
   QueueService,
   RateLimitService,
+  type SentryHandle,
   createApiKeysRepo,
   createDbClient,
+  createPinoMetricsRecorder,
   createProjectsRepo,
+  createPrometheusMetricsRecorder,
   createRedisClient,
   createRedisStorageTokenCache,
   createRequestsRepo,
+  createSentryPinoStream,
+  initSentry,
   schema,
 } from '@ai-gateway/core';
 import { systemClock } from '@ai-gateway/shared';
+import { multistream, pino } from 'pino';
 import type { AppOptions } from './app.js';
+import { defaultLogSerializers } from './app.js';
 import type { Config } from './config.js';
 
 /**
@@ -28,13 +38,30 @@ import type { Config } from './config.js';
  * wiring for the test setup. The two paths share `buildApp` and never
  * race for the same options.
  *
- * Scope today (Stage 5 S6): auth + queue. Stage 8's worker entry
- * point will assemble its own services from the same primitives;
- * Stage 11's metrics/Prom exporter slots into `metrics` here when
- * it lands.
+ * ## Stage 11 observability wiring
+ *
+ * Two env-driven switches:
+ *
+ *   - `PROMETHEUS_METRICS=1` → swap pino-based recorder for
+ *     `createPrometheusMetricsRecorder` + expose the `/metrics`
+ *     route (registry passed via `AppOptions.metricsRegistry`).
+ *   - `SENTRY_DSN` non-empty → `initSentry` validates the DSN,
+ *     attaches `createSentryPinoStream` to the pino logger via
+ *     `multistream` so error+/fatal log records are forwarded to
+ *     Sentry without changes to business code.
+ *
+ * Both are independently togglable — running the gateway with
+ * Prometheus but without Sentry (or vice versa) is the dev / CI
+ * default path. Wiring stays uniform; the env decides activation.
  */
 export interface BuiltApp {
   readonly appOptions: AppOptions;
+  /**
+   * Sentry handle for graceful shutdown. `main()` awaits
+   * `built.sentry.close()` (no-op when DSN was empty) to flush
+   * pending events before exit.
+   */
+  readonly sentry: SentryHandle;
   /**
    * Single teardown call for everything di.ts created. `main()` runs
    * this on process exit — independent from Fastify's onClose hooks,
@@ -45,6 +72,38 @@ export interface BuiltApp {
 }
 
 export function buildAppFromConfig(config: Config): BuiltApp {
+  // ---- 1) Sentry first -----------------------------------------------
+  // Validating SENTRY_DSN before anything else means a malformed env
+  // surfaces at boot, not the first error-level log line. initSentry
+  // returns a noop handle when DSN is empty — wiring below stays
+  // unconditional.
+  const sentry = initSentry({
+    dsn: config.SENTRY_DSN,
+    environment: config.SENTRY_ENVIRONMENT ?? mapNodeEnv(config.NODE_ENV),
+    service: 'gateway',
+    release: config.GIT_SHA,
+  });
+
+  // ---- 2) Pino logger with optional Sentry multistream --------------
+  const logger = buildGatewayLogger({
+    level: config.LOG_LEVEL,
+    sentryEnabled: sentry.enabled,
+  });
+
+  // ---- 3) Metrics recorder ------------------------------------------
+  // PROMETHEUS_METRICS=1 → Prometheus bundle. Otherwise the existing
+  // pino-debug recorder (Stage 3 default). Same MetricsRecorder
+  // interface either way; services see one shape.
+  let metricsRegistry: MetricsRegistry | undefined;
+  const metrics: MetricsRecorder = config.PROMETHEUS_METRICS
+    ? (() => {
+        const bundle = createPrometheusMetricsRecorder({ logger });
+        metricsRegistry = bundle.registry;
+        return bundle.recorder;
+      })()
+    : createPinoMetricsRecorder(logger);
+
+  // ---- 4) Infrastructure clients ------------------------------------
   const db = createDbClient({ connectionString: config.POSTGRES_URL, schema });
   const redis = createRedisClient({ url: config.REDIS_URL });
 
@@ -55,44 +114,89 @@ export function buildAppFromConfig(config: Config): BuiltApp {
   const jwtService = new JwtService({ redis, projectsRepo });
   const apiKeyService = new ApiKeyService({ apiKeysRepo, redis });
 
-  // FalQueueProvider is per-process; per-call apiKey is resolved in
-  // QueueService (`project.falApiKey ?? config.FAL_API_KEY`).
-  const provider = new FalQueueProvider();
+  // Provider gets metrics so `provider_retry_*` lands in Prometheus.
+  const provider = new FalQueueProvider({ logger, metrics });
 
   const queueService = new QueueService({
     provider,
     requestsRepo,
     defaultFalApiKey: config.FAL_API_KEY,
     clock: systemClock,
+    metrics,
   });
 
-  // Storage: one provider per process, one Redis-backed token cache
-  // pointed at the same Redis as auth caches. Token TTL math
-  // (safety margin + 24h cap) lives inside the cache factory.
   const storageProvider = new FalStorageProvider({
     tokenCache: createRedisStorageTokenCache({ redis }),
+    metrics,
   });
 
-  // Rate limit: one service per process, sharing the same Redis
-  // as auth caches. defaultRpm = 60 per ARCHITECTURE.md §7.4;
-  // Stage 12 can pipe env override here without changing service
-  // code.
   const rateLimitService = new RateLimitService({ redis });
 
   return {
     appOptions: {
-      logger: { level: config.LOG_LEVEL },
+      logger,
       authServices: { jwtService, apiKeyService },
       queueService,
       rateLimitService,
       storage: { provider: storageProvider, defaultFalApiKey: config.FAL_API_KEY },
       lifecycle: { db, redis },
+      metrics,
+      metricsRegistry,
     },
+    sentry,
     close: async () => {
-      // Symmetric with the lifecycle hooks (redis quit first, then
-      // db) — covers the case where main() needs to clean up before
-      // Fastify itself has been started (e.g. startup error).
+      // Sentry first so pending error captures aren't dropped, then
+      // infrastructure. Symmetric with the lifecycle hooks (redis
+      // quit, then db).
+      await sentry.close(2000);
       await Promise.allSettled([redis.quit(), db.close()]);
     },
   };
+}
+
+/**
+ * Builds the gateway logger. With Sentry disabled we hand Fastify a
+ * level + serializer config and let it construct its own pino. With
+ * Sentry enabled we MUST construct pino externally so we can wire
+ * the Sentry stream alongside stdout via `multistream` — Fastify
+ * accepts a fully-constructed pino instance for this case.
+ */
+function buildGatewayLogger(opts: {
+  level: string;
+  sentryEnabled: boolean;
+}): Logger {
+  if (!opts.sentryEnabled) {
+    // Fastify-managed pino: simpler, no manual multistream.
+    return pino({
+      level: opts.level,
+      serializers: defaultLogSerializers,
+    }) as unknown as Logger;
+  }
+  const sentryStream = createSentryPinoStream();
+  return pino(
+    {
+      level: opts.level,
+      serializers: defaultLogSerializers,
+    },
+    multistream([
+      // stdout for normal logs (every level pino emits).
+      { level: 'trace', stream: process.stdout },
+      // Sentry transport ONLY sees error+/fatal lines — the stream
+      // itself also filters by level, but the pino-side `level:
+      // 'error'` lets pino skip the JSON.stringify for sub-error
+      // lines that would never reach Sentry anyway.
+      { level: 'error', stream: sentryStream },
+    ]),
+  ) as unknown as Logger;
+}
+
+/**
+ * Maps `NODE_ENV` to a Sentry environment tag when
+ * `SENTRY_ENVIRONMENT` isn't set explicitly. The Zod schema only
+ * accepts the same enum, so the result is type-safe.
+ */
+function mapNodeEnv(
+  nodeEnv: 'development' | 'production' | 'test',
+): 'development' | 'staging' | 'production' | 'test' {
+  return nodeEnv;
 }

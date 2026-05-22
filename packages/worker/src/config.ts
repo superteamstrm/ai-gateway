@@ -141,6 +141,21 @@ const ConfigSchema = z.object({
     .int()
     .positive()
     .default(WORKER_DEFAULTS.shutdownDrainTimeoutMs),
+
+  /**
+   * Stage 11 observability switches. Same semantics as the
+   * gateway's variant (see `packages/gateway/src/config.ts`):
+   * `PROMETHEUS_METRICS=1` swaps the recorder + starts the
+   * `/metrics` HTTP listener; `SENTRY_DSN` empty → no init,
+   * non-empty → fail-fast on malformed URL.
+   */
+  PROMETHEUS_METRICS: z
+    .enum(['0', '1', 'true', 'false'])
+    .default('0')
+    .transform((v) => v === '1' || v === 'true'),
+  SENTRY_DSN: z.string().optional(),
+  SENTRY_ENVIRONMENT: z.enum(['development', 'staging', 'production', 'test']).optional(),
+  GIT_SHA: z.string().min(1).optional(),
 });
 
 export type WorkerConfig = z.infer<typeof ConfigSchema>;

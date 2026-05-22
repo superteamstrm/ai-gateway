@@ -7,53 +7,39 @@ import {
   type Job,
   type Logger,
   type MetricsRecorder,
+  type MetricsRegistry,
   PollStaleJobsJob,
   type RedisClient,
   Scheduler,
+  type SentryHandle,
   type ShutdownLifecycle,
   createClickHouseClient,
   createDbClient,
   createPinoMetricsRecorder,
+  createPrometheusMetricsRecorder,
   createRedisClient,
   createRequestsRepo,
+  createSentryPinoStream,
+  initSentry,
   schema,
 } from '@ai-gateway/core';
 import { systemClock } from '@ai-gateway/shared';
-import { pino } from 'pino';
+import { multistream, pino } from 'pino';
 import type { WorkerConfig } from './config.js';
 
 /**
- * Composition root for the worker process. Mirrors the gateway's
- * `buildAppFromConfig` (di.ts) in spirit — single function that
- * takes a parsed `WorkerConfig` and assembles every long-lived
- * service from infrastructure clients (Postgres, Redis, ClickHouse).
+ * Composition root for the worker process.
  *
- * ## Why a separate WorkerDeps type
+ * Mirrors the gateway's `buildAppFromConfig` (di.ts):
+ *   - Stage 11 observability switches: `PROMETHEUS_METRICS=1`
+ *     swaps the recorder; `SENTRY_DSN` non-empty wires the
+ *     pino-stream Sentry transport via `multistream`.
+ *   - Both env vars are independent — either / both / neither
+ *     are valid run modes.
  *
- * The gateway's `BuiltApp` is shaped around Fastify (`appOptions` is
- * a Fastify `AppOptions`). The worker has no Fastify; its surface is
- * a `Scheduler` plus the `ShutdownLifecycle` shared with gateway.
- * Distinct shapes, shared resources.
- *
- * ## ShutdownLifecycle reuse (DRY across both processes)
- *
- * `WorkerDeps.shutdown` is the SAME `ShutdownLifecycle` shape used
- * by the gateway's `registerShutdownHooks` (now living in core/).
- * Worker's `index.ts` walks it manually instead of delegating to
- * Fastify's onClose chain, but the underlying contract — what gets
- * closed and in what order — is identical to keep the two processes
- * symmetric.
- *
- * ## Schedule is NOT called here (signal-handler safety)
- *
- * `buildWorkerDeps` instantiates the scheduler and the jobs but does
- * NOT call `scheduler.schedule(...)`. Starting ticks before signal
- * handlers are installed would mean a SIGTERM arriving mid-build
- * could interrupt an in-flight tick without graceful drain. The
- * entry point (`index.ts`) installs signal handlers AS SOON AS
- * `buildWorkerDeps` returns, then iterates `deps.scheduledJobs` to
- * call `scheduler.schedule(...)` — the gap between handler install
- * and first tick is microseconds.
+ * Distinct from the gateway's `BuiltApp` because the worker has no
+ * Fastify surface: the assembly returns a `Scheduler` plus the
+ * shared `ShutdownLifecycle` shape.
  */
 export interface ScheduledJob {
   readonly job: Job;
@@ -65,15 +51,27 @@ export interface WorkerDeps {
   readonly db: DbClient<typeof schema>;
   readonly redis: RedisClient;
   readonly clickhouse: ClickHouseConnection;
-  /** Pino logger configured per `config.LOG_LEVEL`. */
+  /** Pino logger — optionally multistream'd to Sentry. */
   readonly logger: Logger;
   /**
-   * Default Pino-backed recorder for MVP; Stage 11 swaps in a
-   * Prometheus-backed recorder. Already wired into every Job +
-   * the drainStatsBuffer shutdown helper, so the upgrade is a
-   * single-line config change here.
+   * Recorder — pino-backed default, Prometheus-backed when
+   * `PROMETHEUS_METRICS=1`. Threaded through every job +
+   * statsWriter + provider; route the same shape regardless of
+   * underlying transport.
    */
   readonly metrics: MetricsRecorder;
+  /**
+   * Prometheus registry, present only when `PROMETHEUS_METRICS=1`.
+   * The worker's `index.ts` starts `startMetricsServer({ registry })`
+   * when set; otherwise the /metrics listener is skipped.
+   */
+  readonly metricsRegistry?: MetricsRegistry;
+  /**
+   * Sentry handle for graceful shutdown. `gracefulShutdown()`
+   * awaits `sentry.close(2000)` before tearing down infrastructure
+   * to flush pending error events.
+   */
+  readonly sentry: SentryHandle;
   /**
    * Holds the per-job interval timers. Empty until entry point
    * schedules; idempotent stop via `scheduler.stop()` regardless.
@@ -95,25 +93,41 @@ export interface WorkerDeps {
 /**
  * Builds every worker dependency from a parsed `WorkerConfig`.
  *
- * **Side effects on construction:** clients are connected, repos /
- * jobs are instantiated. Scheduler is created but no ticks run
- * until the entry point calls `scheduler.schedule(...)` per
- * `deps.scheduledJobs`.
+ * Side effects:
+ *   - Connects DB / Redis / ClickHouse clients.
+ *   - Calls `Sentry.init` IFF `SENTRY_DSN` is set (initSentry
+ *     handles the empty-DSN noop path).
+ *   - Constructs the metrics recorder (Prometheus or pino debug
+ *     depending on `PROMETHEUS_METRICS`).
+ *   - Scheduler is created but no ticks run until the entry point
+ *     calls `scheduler.schedule(...)` per `deps.scheduledJobs`.
  */
 export function buildWorkerDeps(config: WorkerConfig): WorkerDeps {
-  const logger: Logger = pino({
-    level: config.LOG_LEVEL,
-    serializers: {
-      err: pinoStdErrorSerializer,
-      // Pino auto-serializes the standard `err` field via its
-      // default serializer; `cause` is non-standard. When any log
-      // call passes `cause: someError`, this serializer captures
-      // the chain so Sentry (Stage 11) sees the full provenance.
-      cause: pinoStdErrorSerializer,
-    },
-  }) as unknown as Logger;
-  const metrics = createPinoMetricsRecorder(logger);
+  // ---- 1) Sentry first (fail-fast on malformed DSN) ------------------
+  const sentry = initSentry({
+    dsn: config.SENTRY_DSN,
+    environment: config.SENTRY_ENVIRONMENT ?? mapNodeEnv(config.NODE_ENV),
+    service: 'worker',
+    release: config.GIT_SHA,
+  });
 
+  // ---- 2) Logger (multistream'd when Sentry enabled) -----------------
+  const logger = buildWorkerLogger({
+    level: config.LOG_LEVEL,
+    sentryEnabled: sentry.enabled,
+  });
+
+  // ---- 3) Metrics recorder + optional registry ----------------------
+  let metricsRegistry: MetricsRegistry | undefined;
+  const metrics: MetricsRecorder = config.PROMETHEUS_METRICS
+    ? (() => {
+        const bundle = createPrometheusMetricsRecorder({ logger });
+        metricsRegistry = bundle.registry;
+        return bundle.recorder;
+      })()
+    : createPinoMetricsRecorder(logger);
+
+  // ---- 4) Infrastructure + jobs (unchanged from Stage 8) -------------
   const db = createDbClient({ connectionString: config.POSTGRES_URL, schema });
   const redis = createRedisClient({ url: config.REDIS_URL });
   const clickhouse = createClickHouseClient({ url: config.CLICKHOUSE_URL });
@@ -130,15 +144,10 @@ export function buildWorkerDeps(config: WorkerConfig): WorkerDeps {
   const flushStatsJob = new FlushStatsJob({
     writer: statsWriter,
     logger,
-    // Pin: wall-time budget ≤ interval so the next tick has room to
-    // fire on cadence at idle. Under burst the scheduler's overlap
-    // mutex handles it.
     wallTimeBudgetMs: config.WORKER_FLUSH_STATS_INTERVAL_MS,
     maxIterations: config.WORKER_FLUSH_STATS_MAX_ITERATIONS,
   });
 
-  // Single FalQueueProvider per process — per-call apiKey is
-  // resolved INSIDE the sweeper job (project.falApiKey ?? default).
   const provider = new FalQueueProvider({ logger, metrics });
 
   const pollStaleJobsJob = new PollStaleJobsJob({
@@ -162,6 +171,8 @@ export function buildWorkerDeps(config: WorkerConfig): WorkerDeps {
     clickhouse,
     logger,
     metrics,
+    metricsRegistry,
+    sentry,
     scheduler,
     scheduledJobs: [
       { job: flushStatsJob, intervalMs: config.WORKER_FLUSH_STATS_INTERVAL_MS },
@@ -169,6 +180,33 @@ export function buildWorkerDeps(config: WorkerConfig): WorkerDeps {
     ],
     shutdown: { db, redis, statsWriter },
   };
+}
+
+function buildWorkerLogger(opts: { level: string; sentryEnabled: boolean }): Logger {
+  const base = {
+    level: opts.level,
+    serializers: {
+      err: pinoStdErrorSerializer,
+      cause: pinoStdErrorSerializer,
+    },
+  };
+  if (!opts.sentryEnabled) {
+    return pino(base) as unknown as Logger;
+  }
+  const sentryStream = createSentryPinoStream();
+  return pino(
+    base,
+    multistream([
+      { level: 'trace', stream: process.stdout },
+      { level: 'error', stream: sentryStream },
+    ]),
+  ) as unknown as Logger;
+}
+
+function mapNodeEnv(
+  nodeEnv: 'development' | 'production' | 'test',
+): 'development' | 'staging' | 'production' | 'test' {
+  return nodeEnv;
 }
 
 /** Stripped-down pino error serializer — matches the gateway's shape. */
