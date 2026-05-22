@@ -1,0 +1,75 @@
+# Worker-side Prometheus alert rules. Maps 1-to-1 to §11.5.
+
+groups:
+  - name: worker-critical
+    interval: 30s
+    rules:
+      - alert: worker_stats_flush_stalled
+        expr: |
+          rate(worker_stats_written_total[5m]) == 0
+            and rate(gateway_requests_submitted_total[5m]) > 0
+        for: 5m
+        labels:
+          severity: page
+          service: worker
+        annotations:
+          summary: "Worker stats flush stalled while gateway is active"
+          description: "ClickHouseStatsWriter hasn't written events in 5m but the gateway is submitting requests. Data accumulating in Redis."
+          runbook: "docs/operator-runbook.md#worker-state"
+
+      - alert: worker_stats_data_loss
+        expr: rate(worker_stats_data_loss_total[1m]) > 0
+        for: 0s
+        labels:
+          severity: page
+          service: worker
+        annotations:
+          summary: "Worker stats data loss detected"
+          description: "Events confirmed lost (re-push to buffer also failed). Irrecoverable."
+
+      - alert: shutdown_flush_failed
+        expr: rate(stats_shutdown_flush_failed_total[5m]) > 0
+        for: 0s
+        labels:
+          severity: page
+          service: worker
+        annotations:
+          summary: "Shutdown-time stats flush failed"
+          description: "Process exited without draining stats buffer. Data loss confirmed on shutdown."
+
+  - name: worker-warning
+    interval: 60s
+    rules:
+      - alert: reconcile_drift_significant_appeared
+        expr: increase(worker_reconcile_drift_total{level="significant"}[1d]) > 0
+        for: 1d
+        labels:
+          severity: warning
+          service: worker
+        annotations:
+          summary: "Significant billing drift detected"
+          description: "Reconciliation found drift >5% on at least one row in the last 24h. Investigate before approving next monthly close."
+          runbook: "docs/operator-runbook.md#billing-reconciliation-monthly-or-per-incident"
+
+      - alert: csv_pricing_sync_rejection
+        expr: increase(worker_pricing_sync_outcomes_total{outcome="row_rejected"}[1h]) > 0
+        for: 1h
+        labels:
+          severity: warning
+          service: worker
+        annotations:
+          summary: "CSV pricing import rejected a row"
+          description: "Operator typo or schema drift in the latest pricing CSV upload. Inspect the import log for the rejected row."
+
+      - alert: job_repeated_failure
+        expr: |
+          sum by (job_name) (
+            increase(worker_jobs_processed_total{status="fail"}[15m])
+          ) >= 3
+        for: 15m
+        labels:
+          severity: warning
+          service: worker
+        annotations:
+          summary: "Worker job {{ $labels.job_name }} failed 3× in 15m"
+          description: "Same job_name reached `fail` outcome 3 or more times. Investigate the job's structured logs before next cycle."

@@ -1,0 +1,126 @@
+# Alertmanager configuration for AI Gateway.
+#
+# Three-tier routing per ARCHITECTURE.md §11.5:
+#   - severity=page    → PagerDuty (production) / Slack-only (dev)
+#   - severity=warning → Slack #ai-gateway-ops (production)
+#                        / #ai-gateway-dev-alerts (dev)
+#   - dashboard-only   → never reaches Alertmanager (no `severity` label)
+#
+# Environment-keyed silencing:
+#   Dev and staging fire the SAME rules as production (same
+#   Prometheus, same expressions) but Alertmanager routes them
+#   away from PagerDuty via the `environment` external label
+#   injected by Prometheus on scrape. Per §11.5 "Dev/staging
+#   routes never page".
+#
+# Stage-12 wiring TODO:
+#   PagerDuty integration_key + Slack webhook URLs are
+#   placeholders. The placeholder strings are *intentionally
+#   invalid* so a misconfigured production Alertmanager
+#   fails-loud on first delivery attempt rather than silently
+#   dropping pages. Stage 12 deployment wires real secrets via
+#   docker-compose env substitution (`${PAGERDUTY_KEY}` syntax —
+#   see C16 .env.example for the variable list).
+
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: default-warning
+  group_by: ['alertname', 'service']
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+
+  routes:
+    # ---- Critical pages, production only ------------------------------
+    # The {{ environment="production" }} matcher is the silence pivot —
+    # same rule in dev/staging falls through to the dev-slack route
+    # below instead of paging on-call.
+    - matchers:
+        - severity="page"
+        - environment="production"
+      receiver: pagerduty-critical
+      group_wait: 10s
+      repeat_interval: 1h
+      continue: false
+
+    # ---- Critical pages, dev/staging — Slack only ---------------------
+    - matchers:
+        - severity="page"
+      receiver: slack-dev-alerts
+      group_wait: 30s
+      repeat_interval: 4h
+      continue: false
+
+    # ---- Warnings, production — Slack #ai-gateway-ops ----------------
+    - matchers:
+        - severity="warning"
+        - environment="production"
+      receiver: slack-ops
+      group_wait: 1m
+      repeat_interval: 12h
+      continue: false
+
+    # ---- Warnings, dev/staging — Slack #ai-gateway-dev-alerts --------
+    - matchers:
+        - severity="warning"
+      receiver: slack-dev-alerts
+      group_wait: 1m
+      repeat_interval: 12h
+
+receivers:
+  - name: default-warning
+    # Catch-all for misconfigured rules — anything that lacks a
+    # severity label reaches here. Treat as a config bug surfaced
+    # via the same channel ops uses for warnings.
+    slack_configs:
+      - api_url: 'https://hooks.slack.com/services/STAGE12_TODO_OPS'
+        channel: '#ai-gateway-ops'
+        send_resolved: true
+        title: '[fallback] {{ .CommonLabels.alertname }}'
+        text: '{{ range .Alerts }}{{ .Annotations.summary }}{{ end }}'
+
+  - name: pagerduty-critical
+    pagerduty_configs:
+      - service_key: 'STAGE12_TODO_PAGERDUTY_INTEGRATION_KEY'
+        send_resolved: true
+        description: '{{ .CommonLabels.alertname }} — {{ .CommonAnnotations.summary }}'
+        details:
+          service: '{{ .CommonLabels.service }}'
+          runbook: '{{ .CommonAnnotations.runbook }}'
+          description: '{{ .CommonAnnotations.description }}'
+
+  - name: slack-ops
+    slack_configs:
+      - api_url: 'https://hooks.slack.com/services/STAGE12_TODO_OPS'
+        channel: '#ai-gateway-ops'
+        send_resolved: true
+        title: '⚠️ {{ .CommonLabels.alertname }}'
+        text: |
+          {{ range .Alerts }}
+          *Summary*: {{ .Annotations.summary }}
+          *Description*: {{ .Annotations.description }}
+          {{ if .Annotations.runbook }}*Runbook*: {{ .Annotations.runbook }}{{ end }}
+          {{ end }}
+
+  - name: slack-dev-alerts
+    slack_configs:
+      - api_url: 'https://hooks.slack.com/services/STAGE12_TODO_DEV'
+        channel: '#ai-gateway-dev-alerts'
+        send_resolved: true
+        title: '[{{ .CommonLabels.environment }}] {{ .CommonLabels.alertname }}'
+        text: |
+          {{ range .Alerts }}
+          {{ .Annotations.summary }}
+          {{ end }}
+
+# ---- Inhibition rules ---------------------------------------------------
+# When a page is firing for a given service, silence its warning-tier
+# alerts for the same service to reduce noise during an incident.
+inhibit_rules:
+  - source_matchers:
+      - severity="page"
+    target_matchers:
+      - severity="warning"
+    equal: ['service']

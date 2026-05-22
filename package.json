@@ -25,7 +25,9 @@
     "create-api-key": "pnpm --filter @ai-gateway/scripts create-api-key",
     "seed:dev": "pnpm --filter @ai-gateway/scripts seed-dev",
     "sync:pricing-from-csv": "pnpm --filter @ai-gateway/scripts sync-pricing-from-csv",
-    "reconcile:enter-manual": "pnpm --filter @ai-gateway/scripts reconcile-enter-manual"
+    "reconcile:enter-manual": "pnpm --filter @ai-gateway/scripts reconcile-enter-manual",
+    "test:rules": "docker run --rm --entrypoint promtool -v \"$PWD/ops/prometheus\":/etc/prometheus prom/prometheus:v2.54.1 check rules /etc/prometheus/rules/gateway.yaml /etc/prometheus/rules/worker.yaml && docker run --rm --entrypoint promtool -v \"$PWD/ops/prometheus\":/etc/prometheus -w /etc/prometheus prom/prometheus:v2.54.1 test rules rules/tests.yaml",
+    "test:alertmanager": "docker run --rm --entrypoint amtool -v \"$PWD/ops/alertmanager\":/etc/alertmanager prom/alertmanager:v0.27.0 check-config /etc/alertmanager/routes.yaml"
   },
   "devDependencies": {
     "@biomejs/biome": "1.9.4",

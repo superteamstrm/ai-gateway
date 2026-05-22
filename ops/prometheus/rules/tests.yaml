@@ -1,0 +1,271 @@
+# promtool unit tests for ops/prometheus/rules/*.yaml.
+#
+# Run with:
+#   pnpm test:rules           — promtool check rules + test rules via Docker
+#
+# Test design per ARCHITECTURE.md §11.5 + CLAUDE.md §7:
+#   Each test inserts synthetic series + asserts which alerts
+#   fire / don't. We test BOTH the positive case (rule fires
+#   when it should) AND the no-traffic guard case (division-by-
+#   zero branches stay silent) — the latter caught real bugs in
+#   the original §11.5 expression drafts during D-mode review.
+#
+# Conventions:
+#   - `input_series` values use `1+0x10` syntax meaning "value 1
+#     for 11 samples" — promtool interpolates at 1-minute steps
+#     by default. We pin `interval: 1m` explicitly for clarity.
+#   - `eval_time` is offset from t=0. Pick times AFTER the rule's
+#     `for:` window AND after the `[5m]` rate window so the test
+#     reflects steady-state behaviour, not warm-up.
+#   - Each test gets a `name` describing the SCENARIO, not the
+#     rule — multiple scenarios per rule are normal.
+
+rule_files:
+  - gateway.yaml
+  - worker.yaml
+
+evaluation_interval: 1m
+
+tests:
+  # =====================================================================
+  # gateway_high_error_rate — 5% failed/total threshold over 5m
+  # =====================================================================
+  - name: gateway_high_error_rate fires when failure ratio exceeds 5 percent
+    interval: 1m
+    input_series:
+      # 10% failure ratio: 1 failed per 10 total per minute.
+      - series: 'gateway_requests_total{status="failed"}'
+        values: '0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15'
+      - series: 'gateway_requests_total{status="ok"}'
+        values: '0 9 18 27 36 45 54 63 72 81 90 99 108 117 126 135'
+    alert_rule_test:
+      - eval_time: 11m
+        alertname: gateway_high_error_rate
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              service: gateway
+              alertname: gateway_high_error_rate
+            exp_annotations:
+              summary: 'Gateway error rate above 5%'
+              description: 'Sum of failed terminal transitions over the last 5m is more than 5% of all terminal transitions. §11.5 critical alert.'
+              runbook: 'docs/operator-runbook.md#errors'
+
+  - name: gateway_high_error_rate stays silent when ratio below threshold
+    interval: 1m
+    input_series:
+      # 2% failure ratio.
+      - series: 'gateway_requests_total{status="failed"}'
+        values: '0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15'
+      - series: 'gateway_requests_total{status="ok"}'
+        values: '0 49 98 147 196 245 294 343 392 441 490 539 588 637 686 735'
+    alert_rule_test:
+      - eval_time: 11m
+        alertname: gateway_high_error_rate
+        exp_alerts: []
+
+  - name: gateway_high_error_rate stays silent when there is no traffic
+    interval: 1m
+    input_series:
+      # Both series flat at 0 — without the `> 0` guard the
+      # division would explode into NaN/Inf and Prometheus would
+      # evaluate the threshold against a missing value (no alert,
+      # but a noisy warn log). This test pins the desired
+      # behaviour: no traffic, no fire.
+      - series: 'gateway_requests_total{status="failed"}'
+        values: '0x15'
+      - series: 'gateway_requests_total{status="ok"}'
+        values: '0x15'
+    alert_rule_test:
+      - eval_time: 11m
+        alertname: gateway_high_error_rate
+        exp_alerts: []
+
+  # =====================================================================
+  # provider_retry_storm — fal retry exhaustion > 0.5/s for 10m
+  # =====================================================================
+  - name: provider_retry_storm fires per-operation when exhaustion sustained
+    interval: 1m
+    input_series:
+      # 60 retries / minute = 1/s — over the 0.5/s threshold.
+      - series: 'provider_retry_exhausted_total{operation="submit"}'
+        values: '0+60x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: provider_retry_storm
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              service: gateway
+              alertname: provider_retry_storm
+              operation: submit
+            exp_annotations:
+              summary: 'fal retry exhaustion > 0.5/s on submit'
+              description: 'Customer-facing 502s on the affected operation. Check fal status page + provider-fal dashboard.'
+
+  # =====================================================================
+  # pricing_unpriced_model_appeared — any increase over 1h
+  # =====================================================================
+  - name: pricing_unpriced_model_appeared fires while unpriced lookups keep ticking
+    interval: 1m
+    input_series:
+      # One unpriced lookup per minute — the alert only fires while
+      # `increase[1h]` remains non-zero, so the counter must keep
+      # ticking. A real-world scenario: an app shipped with an
+      # unknown model literal, every user hits it.
+      - series: 'pricing_unpriced_total'
+        values: '0+1x180'
+    alert_rule_test:
+      - eval_time: 130m
+        alertname: pricing_unpriced_model_appeared
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: gateway
+              alertname: pricing_unpriced_model_appeared
+            exp_annotations:
+              summary: 'Unpriced pricing lookup detected'
+              description: 'A request hit a model that has no entry in the pricing CSV. Update the CSV via `pnpm sync:pricing-from-csv`.'
+              runbook: 'docs/operator-runbook.md#pricing-maintenance-monthly-cadence'
+
+  # =====================================================================
+  # worker_stats_flush_stalled — written=0 AND submitted>0 for 5m
+  # =====================================================================
+  - name: worker_stats_flush_stalled fires when worker stuck but gateway active
+    interval: 1m
+    input_series:
+      # Worker writes nothing but gateway is submitting steadily.
+      - series: 'worker_stats_written_total'
+        values: '0x15'
+      - series: 'gateway_requests_submitted_total'
+        values: '0+50x15'
+    alert_rule_test:
+      - eval_time: 11m
+        alertname: worker_stats_flush_stalled
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              service: worker
+              alertname: worker_stats_flush_stalled
+            exp_annotations:
+              summary: 'Worker stats flush stalled while gateway is active'
+              description: "ClickHouseStatsWriter hasn't written events in 5m but the gateway is submitting requests. Data accumulating in Redis."
+              runbook: 'docs/operator-runbook.md#worker-state'
+
+  - name: worker_stats_flush_stalled stays silent when gateway is idle
+    interval: 1m
+    input_series:
+      # Both flat at 0 — worker SHOULD be idle when gateway is idle.
+      # Without the `and rate(gateway_requests_submitted_total) > 0`
+      # guard we'd page on every quiet weekend.
+      - series: 'worker_stats_written_total'
+        values: '0x15'
+      - series: 'gateway_requests_submitted_total'
+        values: '0x15'
+    alert_rule_test:
+      - eval_time: 11m
+        alertname: worker_stats_flush_stalled
+        exp_alerts: []
+
+  # =====================================================================
+  # worker_stats_data_loss — immediate page on ANY rate > 0
+  # =====================================================================
+  - name: worker_stats_data_loss fires while loss events keep ticking
+    interval: 1m
+    input_series:
+      # Counter keeps ticking — `rate[1m]` requires the value to
+      # still be moving at eval time. A real loss incident is an
+      # ongoing failure (buffer flush keeps re-failing), not a
+      # single event.
+      - series: 'worker_stats_data_loss_total'
+        values: '0+1x10'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: worker_stats_data_loss
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              service: worker
+              alertname: worker_stats_data_loss
+            exp_annotations:
+              summary: 'Worker stats data loss detected'
+              description: 'Events confirmed lost (re-push to buffer also failed). Irrecoverable.'
+
+  # =====================================================================
+  # reconcile_drift_significant_appeared — any drift in 24h, for 1d
+  # =====================================================================
+  - name: reconcile_drift_significant_appeared fires after a day of sustained drift
+    interval: 1m
+    input_series:
+      # Drift events tick once per hour for 50h — the `increase[1d]`
+      # window must see at least one positive delta during the
+      # full `for: 1d` window. Hourly ticks comfortably satisfy
+      # that bar.
+      - series: 'worker_reconcile_drift_total{level="significant"}'
+        values: '0+1x3000'
+    alert_rule_test:
+      - eval_time: 26h
+        alertname: reconcile_drift_significant_appeared
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: worker
+              level: significant
+              alertname: reconcile_drift_significant_appeared
+            exp_annotations:
+              summary: 'Significant billing drift detected'
+              description: 'Reconciliation found drift >5% on at least one row in the last 24h. Investigate before approving next monthly close.'
+              runbook: 'docs/operator-runbook.md#billing-reconciliation-monthly-or-per-incident'
+
+  # =====================================================================
+  # job_repeated_failure — 3+ failures of the same job_name in 15m
+  # =====================================================================
+  - name: job_repeated_failure fires while same job keeps failing
+    interval: 1m
+    input_series:
+      # 1 failure per minute, sustained — the rule needs the
+      # `increase[15m]` window to see >=3 events AND the condition
+      # to hold for `for: 15m`. A real repeated-failure scenario
+      # is exactly this: the job retries every tick and keeps
+      # losing.
+      - series: 'worker_jobs_processed_total{job_name="poll-stale-jobs",status="fail"}'
+        values: '0+1x60'
+    alert_rule_test:
+      - eval_time: 35m
+        alertname: job_repeated_failure
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: worker
+              job_name: poll-stale-jobs
+              alertname: job_repeated_failure
+            exp_annotations:
+              summary: 'Worker job poll-stale-jobs failed 3× in 15m'
+              description: "Same job_name reached `fail` outcome 3 or more times. Investigate the job's structured logs before next cycle."
+
+  # =====================================================================
+  # cache_corruption_post_deploy — ANY cache_corruption counter ticks
+  # =====================================================================
+  - name: cache_corruption_post_deploy fires while jwt cache corruption sustained
+    interval: 1m
+    input_series:
+      # JWT cache corruption sustained — `rate[5m]` only sees a
+      # non-zero signal while the counter keeps moving. Real
+      # corruption post-deploy is sustained (every request hits
+      # the corrupted cache shape until the cache evicts).
+      # Exercises the OR branch added in C7 (jwt + api_key were
+      # beyond §11.5's original stats/pricing/storage list).
+      - series: 'jwt_cache_corruption_total{type="schema"}'
+        values: '0+1x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: cache_corruption_post_deploy
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: gateway
+              type: schema
+              alertname: cache_corruption_post_deploy
+            exp_annotations:
+              summary: 'Cache corruption detected — schema drift?'
+              description: 'A cached payload failed Zod validation. After a deploy this usually means a schema changed without bumping the cache key.'

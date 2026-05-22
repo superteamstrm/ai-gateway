@@ -1,0 +1,114 @@
+# Gateway-side Prometheus alert rules. Maps 1-to-1 to the §11.5
+# table in ARCHITECTURE.md — keep the rule names in sync so
+# operators investigating an Alertmanager page can grep the doc
+# by alertname.
+#
+# All expressions are tested in ops/prometheus/rules/tests.yaml
+# via `promtool test rules` (C14 CI hook).
+
+groups:
+  - name: gateway-critical
+    interval: 30s
+    rules:
+      - alert: gateway_high_error_rate
+        expr: |
+          (sum(rate(gateway_requests_total{status="failed"}[5m])) or vector(0))
+            / (sum(rate(gateway_requests_total[5m])) > 0) > 0.05
+        for: 5m
+        labels:
+          severity: page
+          service: gateway
+        annotations:
+          summary: "Gateway error rate above 5%"
+          description: "Sum of failed terminal transitions over the last 5m is more than 5% of all terminal transitions. §11.5 critical alert."
+          runbook: "docs/operator-runbook.md#errors"
+
+      - alert: gateway_p95_latency_high
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le, provider) (rate(gateway_request_duration_seconds_bucket[5m]))
+          ) > 5
+        for: 10m
+        labels:
+          severity: page
+          service: gateway
+        annotations:
+          summary: "Gateway p95 latency above 5s"
+          description: "95th percentile request duration exceeds 5s for 10m. fal latency degradation OR our internal hot path is slow."
+          runbook: "docs/operator-runbook.md#latency"
+
+      - alert: provider_retry_storm
+        expr: sum by (operation) (rate(provider_retry_exhausted_total[5m])) > 0.5
+        for: 10m
+        labels:
+          severity: page
+          service: gateway
+        annotations:
+          summary: "fal retry exhaustion > 0.5/s on {{ $labels.operation }}"
+          description: "Customer-facing 502s on the affected operation. Check fal status page + provider-fal dashboard."
+
+      - alert: gateway_upload_failure_rate_high
+        expr: |
+          (sum(rate(gateway_upload_total{status="fail"}[5m])) or vector(0))
+            / (sum(rate(gateway_upload_total[5m])) > 0) > 0.01
+        for: 10m
+        labels:
+          severity: page
+          service: gateway
+        annotations:
+          summary: "Gateway upload failure rate above 1%"
+          description: "fal-side upload issues OR our multipart parser is misconfigured."
+
+  - name: gateway-warning
+    interval: 60s
+    rules:
+      - alert: pricing_unpriced_model_appeared
+        expr: increase(pricing_unpriced_total[1h]) > 0
+        for: 1h
+        labels:
+          severity: warning
+          service: gateway
+        annotations:
+          summary: "Unpriced pricing lookup detected"
+          description: "A request hit a model that has no entry in the pricing CSV. Update the CSV via `pnpm sync:pricing-from-csv`."
+          runbook: "docs/operator-runbook.md#pricing-maintenance-monthly-cadence"
+
+      - alert: cache_corruption_post_deploy
+        expr: |
+          rate(gateway_stats_cache_corruption_total[5m]) > 0
+            or rate(pricing_cache_corruption_total[5m]) > 0
+            or rate(storage_cache_corruption_total[5m]) > 0
+            or rate(jwt_cache_corruption_total[5m]) > 0
+            or rate(api_key_cache_corruption_total[5m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+          service: gateway
+        annotations:
+          summary: "Cache corruption detected — schema drift?"
+          description: "A cached payload failed Zod validation. After a deploy this usually means a schema changed without bumping the cache key."
+
+      - alert: stats_endpoint_cache_hit_low
+        expr: |
+          (sum(rate(gateway_stats_cache_hits_total[1h])) or vector(0))
+            / (sum(rate(gateway_stats_requests_total[1h])) > 0) < 0.3
+        for: 1h
+        labels:
+          severity: warning
+          service: gateway
+        annotations:
+          summary: "/v1/stats/me cache hit ratio below 30% for 1h"
+          description: "Either operators are DEL'ing the cache too often OR a client is polling faster than the 60s TTL."
+          runbook: "docs/operator-runbook.md#why-stats-may-seem-outdated-stage-10---v1statsme"
+
+      - alert: rate_limit_block_rate_high
+        expr: |
+          (sum(rate(gateway_rate_limit_blocked_total[10m])) or vector(0))
+            / (sum(rate(gateway_requests_submitted_total[10m])) > 0) > 0.05
+        for: 10m
+        labels:
+          severity: warning
+          service: gateway
+        annotations:
+          summary: "Rate-limit block ratio above 5%"
+          description: "Quota tuning needed OR runaway client."
