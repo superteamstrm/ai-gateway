@@ -1,0 +1,17 @@
+apiVersion: 1
+
+# Single Prometheus datasource for all 5 dashboards. The UID is
+# referenced by every panel's `datasource` block — pinned so
+# dashboards remain portable across Grafana instances (a fresh
+# Grafana install with this same yaml gets the same UID).
+datasources:
+  - name: Prometheus
+    type: prometheus
+    uid: ai-gateway-prom
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+    jsonData:
+      timeInterval: 15s
+      httpMethod: POST

@@ -1,0 +1,19 @@
+apiVersion: 1
+
+# File-based provisioning per ARCHITECTURE.md §11.4. Grafana scans
+# /var/lib/grafana/dashboards on boot and applies anything matching
+# the providers config below. Manual UI edits are documentation-only —
+# any real change must go through a PR that updates the JSON files
+# tracked in git.
+providers:
+  - name: 'AI Gateway'
+    orgId: 1
+    folder: 'AI Gateway'
+    folderUid: ai-gateway
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 30
+    allowUiUpdates: false
+    options:
+      path: /var/lib/grafana/dashboards
+      foldersFromFilesStructure: false

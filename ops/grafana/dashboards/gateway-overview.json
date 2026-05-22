@@ -1,0 +1,358 @@
+{
+  "uid": "gateway-overview",
+  "title": "Gateway — Overview",
+  "tags": ["ai-gateway", "gateway", "overview"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": { "from": "now-1h", "to": "now" },
+  "templating": { "list": [] },
+  "annotations": { "list": [] },
+  "links": [
+    {
+      "title": "Worker overview",
+      "url": "/d/worker-overview",
+      "type": "link",
+      "icon": "external link",
+      "targetBlank": false
+    },
+    {
+      "title": "Billing & pricing",
+      "url": "/d/billing-pricing",
+      "type": "link",
+      "icon": "external link",
+      "targetBlank": false
+    },
+    {
+      "title": "Stats API",
+      "url": "/d/stats-api",
+      "type": "link",
+      "icon": "external link",
+      "targetBlank": false
+    },
+    {
+      "title": "fal provider",
+      "url": "/d/provider-fal",
+      "type": "link",
+      "icon": "external link",
+      "targetBlank": false
+    }
+  ],
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Requests per second",
+      "description": "Submit-rate health signal. Spikes correlate with traffic bursts; sustained drops with deploys / upstream outages.",
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(gateway_requests_submitted_total[5m]))",
+          "legendFormat": "RPS"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "decimals": 2,
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [{ "color": "green", "value": null }]
+          }
+        }
+      },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "area", "textMode": "auto" }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Error rate %",
+      "description": "Failed terminal transitions over total. Red ≥ 5% per §11.5 gateway_high_error_rate alert threshold.",
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(sum(rate(gateway_requests_total{status=\"failed\"}[5m])) or vector(0)) / (sum(rate(gateway_requests_total[5m])) > 0) * 100",
+          "legendFormat": "Error %"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "decimals": 2,
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 5 }
+            ]
+          }
+        }
+      },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "area", "textMode": "auto" }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "p95 latency",
+      "description": "95th percentile request duration. Red ≥ 5s per §11.5 gateway_p95_latency_high alert.",
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(gateway_request_duration_seconds_bucket[5m])))",
+          "legendFormat": "p95"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "decimals": 2,
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 5 }
+            ]
+          }
+        }
+      },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "area", "textMode": "auto" }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Rate-limit block rate",
+      "description": "Blocked requests per second. Red ≥ 5% of incoming RPS per §11.5 warning. Spikes = quota tuning OR runaway client.",
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(gateway_rate_limit_blocked_total[5m]))",
+          "legendFormat": "Blocks/s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "decimals": 2,
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 1 }
+            ]
+          }
+        }
+      },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "area", "textMode": "auto" }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Terminal outcomes by status",
+      "description": "Per-status terminal transitions over time. Stacked area shows the completed/failed/timeout mix at a glance.",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (status) (rate(gateway_requests_total[5m]))",
+          "legendFormat": "{{status}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "custom": { "drawStyle": "line", "fillOpacity": 30, "stacking": { "mode": "normal", "group": "A" } }
+        }
+      }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Submit vs complete divergence (in-flight)",
+      "description": "submit_rate − complete_rate. A growing positive number means requests are accumulating in fal's queue faster than they drain — early signal for stuck workloads.",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(gateway_requests_submitted_total[5m])) - sum(rate(gateway_requests_total[5m]))",
+          "legendFormat": "in-flight Δ"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "custom": { "drawStyle": "line", "fillOpacity": 10 }
+        }
+      }
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Provider retry rate by operation",
+      "description": "fal HTTP retries that DID happen (attempts), split by operation. Sustained > 0 means fal degradation.",
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 12 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (operation) (rate(provider_retry_attempt_total[5m]))",
+          "legendFormat": "attempt — {{operation}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (operation) (rate(provider_retry_exhausted_total[5m]))",
+          "legendFormat": "exhausted — {{operation}}"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "reqps", "custom": { "drawStyle": "line", "fillOpacity": 10 } } }
+    },
+    {
+      "id": 8,
+      "type": "piechart",
+      "title": "Auth-source mix",
+      "description": "JWT vs API-key traffic share. Sudden swing toward api_key may indicate a backend integration starting to poll.",
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 12 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (auth_source) (rate(gateway_requests_submitted_total[5m]))",
+          "legendFormat": "{{auth_source}}"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "reqps" } },
+      "options": { "legend": { "displayMode": "list", "placement": "right", "values": ["value"] }, "pieType": "donut" }
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Upload outcomes by status",
+      "description": "Image upload outcomes. status ∈ {success, fail, rejected}. Sustained `fail` rate > 1% pages the on-call (§11.5).",
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 12 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (status) (rate(gateway_upload_total[5m]))",
+          "legendFormat": "{{status}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "custom": { "drawStyle": "line", "fillOpacity": 30, "stacking": { "mode": "normal", "group": "B" } }
+        }
+      }
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Upload p95 duration",
+      "description": "Wall-clock duration of /v1/images/upload at the 95th percentile.",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 20 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le, provider) (rate(gateway_upload_duration_seconds_bucket[5m])))",
+          "legendFormat": "{{provider}} — p95"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "s", "custom": { "drawStyle": "line", "fillOpacity": 10 } } }
+    },
+    {
+      "id": 11,
+      "type": "heatmap",
+      "title": "Upload byte-size distribution",
+      "description": "Heatmap of upload sizes. The +Inf bucket = rejected uploads (over the 20MB cap).",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 20 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (le) (rate(gateway_upload_bytes_bucket[5m]))",
+          "format": "heatmap",
+          "legendFormat": "{{le}}"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "bytes" } }
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Process: heap usage %",
+      "description": "Node.js heap utilization. Red ≥ 80% indicates upcoming GC pressure / memory leak risk.",
+      "gridPos": { "h": 6, "w": 8, "x": 0, "y": 28 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "100 * (nodejs_heap_size_used_bytes{job=\"gateway\"} / nodejs_heap_size_total_bytes{job=\"gateway\"})",
+          "legendFormat": "heap %"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "max": 100,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 80 }
+            ]
+          },
+          "custom": { "drawStyle": "line", "fillOpacity": 10, "thresholdsStyle": { "mode": "line" } }
+        }
+      }
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "Process: event-loop lag",
+      "description": "Node.js event-loop lag. Sustained > 50ms means the gateway is CPU-bound or blocked on a synchronous call.",
+      "gridPos": { "h": 6, "w": 8, "x": 8, "y": 28 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "nodejs_eventloop_lag_seconds{job=\"gateway\"}",
+          "legendFormat": "EL lag"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "s", "custom": { "drawStyle": "line", "fillOpacity": 10 } } }
+    },
+    {
+      "id": 14,
+      "type": "stat",
+      "title": "Open file descriptors",
+      "description": "Process FD count. A steadily-rising count without recovery indicates a leak (unclosed connections / files).",
+      "gridPos": { "h": 6, "w": 8, "x": 16, "y": 28 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "process_open_fds{job=\"gateway\"}",
+          "legendFormat": "FDs"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short", "color": { "mode": "thresholds" } } },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "area", "textMode": "auto" }
+    }
+  ]
+}
