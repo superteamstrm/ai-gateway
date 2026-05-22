@@ -223,8 +223,20 @@ export class QueueService {
       // Metric emission deliberately skipped here — the OTHER observer
       // wins the emit-lock too (it'll see metric_emitted_at IS NULL
       // before we get there), so we don't try.
+      // Stage 11 C8 (TODO #18) — structured `event` field for
+      // log greppability + bounded counter for dashboard rate.
+      // `operation` label is bounded — only `'getStatus'` today;
+      // future Stage 8 sweeper-side observers will join with their
+      // own enum value. NOT an `eventTag` — this is warn level and
+      // the Sentry transport only forwards error+/fatal, so a
+      // Sentry-tag would never reach Sentry anyway. If operators
+      // ever want to surface this in Sentry, bump to error level
+      // AND add 'stale_observer' to KNOWN_EVENT_TAGS in sentry.ts.
+      this.metrics.inc('gateway_stale_observer_total', { operation: 'getStatus' });
       this.logger?.warn(
         {
+          event: 'stale_observer',
+          operation: 'getStatus',
           requestId: input.requestId,
           observedStatus: upstream.status,
         },

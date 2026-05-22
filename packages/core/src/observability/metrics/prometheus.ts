@@ -229,6 +229,17 @@ export const METRIC_SCHEMA: Readonly<Record<string, MetricSpec>> = {
     help: 'ApiKeyService cache corruption events. type ∈ {json_parse, schema}. Same semantics as jwt_cache_corruption_total.',
     labelNames: ['type'],
   },
+  // ---- Stage 11 C8 — Stale observer (TODO #18) ----
+  // Emitted by QueueService.getStatus when terminal-protection
+  // no-ops because the DB is already terminal (race between route
+  // and a future Stage 8 sweeper). Bounded `operation` label —
+  // only 'getStatus' today; future observers join with their own
+  // enum values.
+  gateway_stale_observer_total: {
+    type: 'counter',
+    help: 'Stale-observer race detections. operation ∈ {getStatus} today; future sweeper-side observers add their own enum values.',
+    labelNames: ['operation'],
+  },
   stats_shutdown_flush_failed_total: {
     type: 'counter',
     help: 'Shutdown-time stats flush failures. reason ∈ {timeout}. Critical — confirmed data loss.',

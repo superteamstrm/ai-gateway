@@ -381,17 +381,20 @@ describe('QueueService.getStatus', () => {
   let repo: ReturnType<typeof makeRepo>;
   let service: QueueService;
   let logger: ReturnType<typeof makeLogger>;
+  let metrics: { inc: ReturnType<typeof vi.fn>; observe: ReturnType<typeof vi.fn> };
 
   beforeEach(() => {
     provider = makeProvider();
     repo = makeRepo();
     logger = makeLogger();
+    metrics = { inc: vi.fn(), observe: vi.fn() };
     service = new QueueService({
       provider,
       requestsRepo: repo,
       defaultFalApiKey: 'env-default-key',
       clock: fixedClock,
       logger,
+      metrics: metrics as unknown as Parameters<typeof QueueService>[0]['metrics'],
     });
   });
 
@@ -495,6 +498,38 @@ describe('QueueService.getStatus', () => {
       }),
       expect.stringContaining('stale observer'),
     );
+  });
+
+  it('stale-observer path: warn log carries event="stale_observer" + operation="getStatus" (TODO #18 / Stage 11 C8)', async () => {
+    repo.findById
+      .mockResolvedValueOnce(makeRow({ status: 'queued' }))
+      .mockResolvedValueOnce(makeRow({ status: 'failed' }));
+    provider.pollStatus.mockResolvedValue({ status: 'completed', metrics: {} });
+    repo.updateStatusAndPolled.mockResolvedValue(false);
+
+    await service.getStatus({ requestId: REQUEST_ID_BRANDED, project: makeProject() });
+
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: 'stale_observer',
+        operation: 'getStatus',
+      }),
+      expect.stringContaining('stale observer'),
+    );
+  });
+
+  it('stale-observer path: emits gateway_stale_observer_total{operation:"getStatus"} counter (TODO #18)', async () => {
+    repo.findById
+      .mockResolvedValueOnce(makeRow({ status: 'queued' }))
+      .mockResolvedValueOnce(makeRow({ status: 'failed' }));
+    provider.pollStatus.mockResolvedValue({ status: 'completed', metrics: {} });
+    repo.updateStatusAndPolled.mockResolvedValue(false);
+
+    await service.getStatus({ requestId: REQUEST_ID_BRANDED, project: makeProject() });
+
+    expect(metrics.inc).toHaveBeenCalledWith('gateway_stale_observer_total', {
+      operation: 'getStatus',
+    });
   });
 
   it('stale-observer path: row vanished between writes → 404', async () => {
@@ -651,10 +686,16 @@ describe('QueueService.getStatus — metric emission on terminal transition (S9)
     expect(metrics.observe).not.toHaveBeenCalled();
   });
 
-  it('stale-observer path (updateStatusAndPolled returns false) → no metric calls', async () => {
-    // Already covered for the warn-log + re-read path; here we pin
-    // that the metric side stays quiet too (the other writer will
-    // emit on their happy path, single-writer guarantee).
+  it('stale-observer path (updateStatusAndPolled returns false) → no TERMINAL metric calls (but stale_observer counter DOES fire)', async () => {
+    // Pin the single-writer guarantee for the TERMINAL metrics
+    // (gateway_requests_total + gateway_request_duration_seconds) —
+    // the other writer emits on their happy path, this one stays
+    // quiet for terminal counters.
+    //
+    // The stale-observer counter (Stage 11 C8) is a SEPARATE signal —
+    // it fires here per design to track the race rate. Asserted
+    // explicitly so a future regression that re-suppresses it
+    // (mistaking it for "terminal metric") fails loudly.
     repo.findById
       .mockResolvedValueOnce(makeRow({ status: 'queued', createdAt: CREATED_AT }))
       .mockResolvedValueOnce(makeRow({ status: 'failed', createdAt: CREATED_AT }));
@@ -664,8 +705,13 @@ describe('QueueService.getStatus — metric emission on terminal transition (S9)
     await service.getStatus({ requestId: REQUEST_ID_BRANDED, project: makeProject() });
 
     expect(repo.acquireMetricEmitLock).not.toHaveBeenCalled();
-    expect(metrics.inc).not.toHaveBeenCalled();
+    // Terminal counters NOT incremented (single-writer guarantee).
+    expect(metrics.inc).not.toHaveBeenCalledWith('gateway_requests_total', expect.anything());
     expect(metrics.observe).not.toHaveBeenCalled();
+    // Stale-observer counter IS incremented (Stage 11 C8 / TODO #18).
+    expect(metrics.inc).toHaveBeenCalledWith('gateway_stale_observer_total', {
+      operation: 'getStatus',
+    });
   });
 
   it('duration is clamped at 0 (defensive against clock skew)', async () => {
