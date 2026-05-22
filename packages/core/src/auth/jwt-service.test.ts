@@ -172,3 +172,116 @@ describe('JwtService', () => {
     expect(ttl).toBeLessThanOrEqual(120);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Stage 11 C7 — cache corruption handling (Zod parse + DEL + metric)
+// ---------------------------------------------------------------------------
+
+describe('JwtService cache corruption (Zod validation)', () => {
+  it('invalid JSON in cache → DEL + jwt_cache_corruption_total{type:"json_parse"} + verifyFresh fallthrough', async () => {
+    const base = await makeHarness();
+    const metrics = { inc: vi.fn(), observe: vi.fn() };
+    const service = new JwtService({
+      redis: base.redis,
+      projectsRepo: base.projectsRepo,
+      // biome-ignore lint/suspicious/noExplicitAny: re-use private jwksKey
+      jwksKey: (base.service as any).jwksKey,
+      nowMs: () => base.fixedNowMs,
+      metrics,
+    });
+
+    const token = await base.signJwt(defaultPayload(base));
+    // Plant a corrupt entry under the same cache key the service uses.
+    // hashToken is private, but the key shape is "jwt:<sha256>" and the
+    // service rewrites it on miss, so any sha256 over the token works.
+    const { createHash } = await import('node:crypto');
+    const hash = createHash('sha256').update(token).digest('hex');
+    await base.redis.set(`jwt:${hash}`, 'not valid json {{{');
+
+    const ctx = await service.verify(token);
+    expect(ctx.source).toBe('jwt');
+    expect(metrics.inc).toHaveBeenCalledWith('jwt_cache_corruption_total', {
+      type: 'json_parse',
+    });
+    // After the fall-through, the cache was overwritten with the fresh
+    // valid context. Verify it parses cleanly now.
+    const after = await base.redis.get(`jwt:${hash}`);
+    expect(after).not.toBe('not valid json {{{');
+    await base.redis.quit();
+  });
+
+  it('shape mismatch in cache → DEL + jwt_cache_corruption_total{type:"schema"} + fallthrough', async () => {
+    const base = await makeHarness();
+    const metrics = { inc: vi.fn(), observe: vi.fn() };
+    const service = new JwtService({
+      redis: base.redis,
+      projectsRepo: base.projectsRepo,
+      // biome-ignore lint/suspicious/noExplicitAny: re-use private jwksKey
+      jwksKey: (base.service as any).jwksKey,
+      nowMs: () => base.fixedNowMs,
+      metrics,
+    });
+
+    const token = await base.signJwt(defaultPayload(base));
+    const { createHash } = await import('node:crypto');
+    const hash = createHash('sha256').update(token).digest('hex');
+    // Valid JSON but wrong shape (missing required `project` field).
+    await base.redis.set(`jwt:${hash}`, JSON.stringify({ source: 'jwt' }));
+
+    const ctx = await service.verify(token);
+    expect(ctx.source).toBe('jwt');
+    expect(metrics.inc).toHaveBeenCalledWith('jwt_cache_corruption_total', { type: 'schema' });
+    await base.redis.quit();
+  });
+
+  it('valid cached payload round-trips back to AuthenticatedContext via verify()', async () => {
+    const base = await makeHarness();
+    const token = await base.signJwt(defaultPayload(base));
+    // First call populates cache.
+    const fresh = await base.service.verify(token);
+    // Second call must return identical shape (cache hit path).
+    const cached = await base.service.verify(token);
+    expect(cached).toEqual(fresh);
+    expect(cached.source).toBe('jwt');
+    expect(cached.project.id).toBe(TEST_PROJECT_ID);
+    await base.redis.quit();
+  });
+
+  it('schema rejects unknown extra fields (.strict() catches forward-drift)', async () => {
+    const base = await makeHarness();
+    const metrics = { inc: vi.fn(), observe: vi.fn() };
+    const service = new JwtService({
+      redis: base.redis,
+      projectsRepo: base.projectsRepo,
+      // biome-ignore lint/suspicious/noExplicitAny: re-use private jwksKey
+      jwksKey: (base.service as any).jwksKey,
+      nowMs: () => base.fixedNowMs,
+      metrics,
+    });
+
+    const token = await base.signJwt(defaultPayload(base));
+    const { createHash } = await import('node:crypto');
+    const hash = createHash('sha256').update(token).digest('hex');
+    // Project missing one field AND has an extra field — .strict() rejects.
+    await base.redis.set(
+      `jwt:${hash}`,
+      JSON.stringify({
+        project: {
+          id: TEST_PROJECT_ID,
+          name: 'p',
+          firebaseAud: null,
+          status: 'active',
+          falApiKey: null,
+          rateLimitRpm: null,
+          futureUnknownField: 'oops',
+        },
+        source: 'jwt',
+        userId: 'x',
+      }),
+    );
+
+    await service.verify(token);
+    expect(metrics.inc).toHaveBeenCalledWith('jwt_cache_corruption_total', { type: 'schema' });
+    await base.redis.quit();
+  });
+});

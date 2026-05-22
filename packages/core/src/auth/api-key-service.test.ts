@@ -171,3 +171,172 @@ describe.skipIf(skip)('ApiKeyService (integration)', () => {
     expect(updated).toBeLessThanOrEqual(after + 1000);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Stage 11 C7 — cache corruption handling (Zod validation)
+// ---------------------------------------------------------------------------
+
+import { createHash } from 'node:crypto';
+import RedisMock from 'ioredis-mock';
+import { vi } from 'vitest';
+import type { ApiKeysRepo } from '../repositories/api-keys-repo.js';
+
+function makeMockRepo(): ApiKeysRepo & { findActiveWithProject: ReturnType<typeof vi.fn> } {
+  return {
+    insert: vi.fn(),
+    findActiveWithProject: vi.fn(),
+    updateLastUsed: vi.fn(),
+  } as unknown as ApiKeysRepo & { findActiveWithProject: ReturnType<typeof vi.fn> };
+}
+
+const PROJECT_ID_UUID = '11111111-1111-1111-1111-111111111111';
+const API_KEY_ID = '22222222-2222-2222-2222-222222222222';
+
+function planted(token: string): { hash: string; cacheKey: string } {
+  const hash = createHash('sha256').update(token).digest('hex');
+  return { hash, cacheKey: `apikey:${hash}` };
+}
+
+describe('ApiKeyService cache corruption (Zod validation)', () => {
+  it('invalid JSON in cache → DEL + corruption metric + DB fallthrough', async () => {
+    const redis = new RedisMock() as unknown as RedisClient;
+    await redis.flushall();
+    const repo = makeMockRepo();
+    repo.findActiveWithProject.mockResolvedValue({
+      key: { id: API_KEY_ID },
+      project: {
+        id: PROJECT_ID_UUID,
+        name: 'p',
+        firebaseAud: null,
+        status: 'active',
+        falApiKey: null,
+        rateLimitRpm: null,
+      } as Project,
+    });
+    const metrics = { inc: vi.fn(), observe: vi.fn() };
+    const svc = new ApiKeyService({ apiKeysRepo: repo, redis, metrics });
+
+    const token = 'agw_live_test_token_abcdefghij';
+    const { cacheKey } = planted(token);
+    await redis.set(cacheKey, 'not valid json {{{');
+
+    const ctx = await svc.verify(token);
+    expect(ctx.source).toBe('api_key');
+    expect(metrics.inc).toHaveBeenCalledWith('api_key_cache_corruption_total', {
+      type: 'json_parse',
+    });
+    expect(repo.findActiveWithProject).toHaveBeenCalled();
+    await redis.quit();
+  });
+
+  it('shape mismatch in cache → DEL + corruption metric + fallthrough', async () => {
+    const redis = new RedisMock() as unknown as RedisClient;
+    await redis.flushall();
+    const repo = makeMockRepo();
+    repo.findActiveWithProject.mockResolvedValue({
+      key: { id: API_KEY_ID },
+      project: {
+        id: PROJECT_ID_UUID,
+        name: 'p',
+        firebaseAud: null,
+        status: 'active',
+        falApiKey: null,
+        rateLimitRpm: null,
+      } as Project,
+    });
+    const metrics = { inc: vi.fn(), observe: vi.fn() };
+    const svc = new ApiKeyService({ apiKeysRepo: repo, redis, metrics });
+
+    const token = 'agw_live_shape_mismatch_token';
+    const { cacheKey } = planted(token);
+    // Valid JSON, missing required apiKeyId.
+    await redis.set(
+      cacheKey,
+      JSON.stringify({
+        source: 'api_key',
+        project: { id: PROJECT_ID_UUID },
+      }),
+    );
+
+    await svc.verify(token);
+    expect(metrics.inc).toHaveBeenCalledWith('api_key_cache_corruption_total', {
+      type: 'schema',
+    });
+    expect(repo.findActiveWithProject).toHaveBeenCalled();
+    await redis.quit();
+  });
+
+  it('source: "jwt" in api_key cache → corruption (literal mismatch)', async () => {
+    const redis = new RedisMock() as unknown as RedisClient;
+    await redis.flushall();
+    const repo = makeMockRepo();
+    repo.findActiveWithProject.mockResolvedValue({
+      key: { id: API_KEY_ID },
+      project: {
+        id: PROJECT_ID_UUID,
+        name: 'p',
+        firebaseAud: null,
+        status: 'active',
+        falApiKey: null,
+        rateLimitRpm: null,
+      } as Project,
+    });
+    const metrics = { inc: vi.fn(), observe: vi.fn() };
+    const svc = new ApiKeyService({ apiKeysRepo: repo, redis, metrics });
+
+    const token = 'agw_live_source_mismatch';
+    const { cacheKey } = planted(token);
+    // Sneaky cross-namespace corruption: a JWT cache entry leaked
+    // into the api_key namespace. literal('api_key') catches it.
+    await redis.set(
+      cacheKey,
+      JSON.stringify({
+        source: 'jwt',
+        apiKeyId: API_KEY_ID,
+        project: {
+          id: PROJECT_ID_UUID,
+          name: 'p',
+          firebaseAud: null,
+          status: 'active',
+          falApiKey: null,
+          rateLimitRpm: null,
+        },
+      }),
+    );
+
+    await svc.verify(token);
+    expect(metrics.inc).toHaveBeenCalledWith('api_key_cache_corruption_total', {
+      type: 'schema',
+    });
+    await redis.quit();
+  });
+
+  it('valid cached payload round-trips back to AuthenticatedContext (no DB hit)', async () => {
+    const redis = new RedisMock() as unknown as RedisClient;
+    await redis.flushall();
+    const repo = makeMockRepo();
+    // Repo deliberately NOT mocked to return — second call must hit cache.
+    repo.findActiveWithProject.mockResolvedValue({
+      key: { id: API_KEY_ID },
+      project: {
+        id: PROJECT_ID_UUID,
+        name: 'p',
+        firebaseAud: null,
+        status: 'active',
+        falApiKey: null,
+        rateLimitRpm: null,
+      } as Project,
+    });
+    const svc = new ApiKeyService({ apiKeysRepo: repo, redis });
+    const token = 'agw_live_roundtrip_token';
+
+    const fresh = await svc.verify(token);
+    const cached = await svc.verify(token);
+
+    expect(cached).toEqual(fresh);
+    expect(cached.source).toBe('api_key');
+    expect(cached.apiKeyId).toBe(API_KEY_ID);
+    expect(repo.findActiveWithProject).toHaveBeenCalledTimes(1);
+    await redis.quit();
+  });
+});

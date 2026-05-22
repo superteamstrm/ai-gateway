@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { type ApiKeyId, AuthError, toApiKeyId, toProjectId } from '@ai-gateway/shared';
+import { z } from 'zod';
 import type { RedisClient } from '../cache/client.js';
 import { CacheTimeoutError, withTimeout, withTimeoutOrNull } from '../cache/with-timeout.js';
 import type { ApiKey } from '../db/schema/api-keys.js';
@@ -8,6 +9,31 @@ import type { Logger } from '../observability/logger.js';
 import type { MetricsRecorder } from '../observability/metrics/recorder.js';
 import type { ApiKeysRepo } from '../repositories/api-keys-repo.js';
 import type { AuthenticatedContext, ProjectSummary } from './types.js';
+
+/**
+ * Zod schema for cached AuthenticatedContext on the api_key path.
+ * Same role as JwtCacheEntrySchema in jwt-service.ts — validates
+ * Redis-read JSON before trusting it. On corruption, the service
+ * DELs the entry + emits `api_key_cache_corruption_total{type}` +
+ * falls through to a fresh DB lookup.
+ */
+const ApiKeyCacheEntrySchema = z
+  .object({
+    project: z
+      .object({
+        id: z.string(),
+        name: z.string(),
+        firebaseAud: z.string().nullable(),
+        status: z.enum(['active', 'disabled']),
+        falApiKey: z.string().nullable(),
+        rateLimitRpm: z.number().int().nullable(),
+      })
+      .strict(),
+    source: z.literal('api_key'),
+    userId: z.string().optional(),
+    apiKeyId: z.string().min(1),
+  })
+  .strict();
 
 export type ApiKeyEnv = 'live' | 'test';
 
@@ -113,8 +139,12 @@ export class ApiKeyService {
       metrics: this.metrics,
       logger: this.logger,
     });
-    if (cached) {
-      return JSON.parse(cached) as AuthenticatedContext;
+    if (cached !== null) {
+      const parsed = this.parseCachedContext(cached);
+      if (parsed !== null) {
+        return parsed;
+      }
+      await this.deleteCacheKey(cacheKey);
     }
 
     const found = await this.apiKeysRepo.findActiveWithProject(hash);
@@ -144,6 +174,53 @@ export class ApiKeyService {
 
   async markUsed(apiKeyId: ApiKeyId): Promise<void> {
     await this.apiKeysRepo.updateLastUsed(apiKeyId);
+  }
+
+  /**
+   * Zod-validates cached AuthenticatedContext. Returns null + emits
+   * corruption metric on JSON parse failure or shape mismatch. Same
+   * pattern as JwtService.parseCachedContext + PricingService's
+   * parseCachedPriceEntry. CLAUDE.md §4.3 — Redis is external data.
+   */
+  private parseCachedContext(raw: string): AuthenticatedContext | null {
+    let json: unknown;
+    try {
+      json = JSON.parse(raw);
+    } catch {
+      this.metrics?.inc('api_key_cache_corruption_total', { type: 'json_parse' });
+      this.logger?.warn({ service: 'api_key' }, 'api_key: cache JSON.parse failed; DELing');
+      return null;
+    }
+    const result = ApiKeyCacheEntrySchema.safeParse(json);
+    if (!result.success) {
+      this.metrics?.inc('api_key_cache_corruption_total', { type: 'schema' });
+      this.logger?.warn(
+        { service: 'api_key', issues: result.error.issues },
+        'api_key: cache shape mismatch; DELing',
+      );
+      return null;
+    }
+    const data = result.data;
+    return {
+      project: { ...data.project, id: toProjectId(data.project.id) },
+      source: 'api_key',
+      apiKeyId: toApiKeyId(data.apiKeyId),
+      ...(data.userId !== undefined ? { userId: data.userId } : {}),
+    };
+  }
+
+  private async deleteCacheKey(key: string): Promise<void> {
+    try {
+      await withTimeout(this.redis.del(key), {
+        ms: this.cacheReadMs,
+        service: 'api_key',
+        op: 'del',
+        metrics: this.metrics,
+        logger: this.logger,
+      });
+    } catch (err) {
+      if (!(err instanceof CacheTimeoutError)) throw err;
+    }
   }
 }
 

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { AuthError, ForbiddenError, toProjectId } from '@ai-gateway/shared';
 import { type JWTPayload, type JWTVerifyGetKey, createRemoteJWKSet, jwtVerify } from 'jose';
+import { z } from 'zod';
 import type { RedisClient } from '../cache/client.js';
 import { CacheTimeoutError, withTimeout, withTimeoutOrNull } from '../cache/with-timeout.js';
 import type { Project } from '../db/schema/projects.js';
@@ -8,6 +9,36 @@ import type { Logger } from '../observability/logger.js';
 import type { MetricsRecorder } from '../observability/metrics/recorder.js';
 import type { ProjectsRepo } from '../repositories/projects-repo.js';
 import type { AuthenticatedContext, ProjectSummary } from './types.js';
+
+/**
+ * Zod schema for the cached AuthenticatedContext payload. CLAUDE.md
+ * §4.3 — Redis is external data; never bypass Zod. On corruption
+ * (invalid JSON OR shape mismatch), the JwtService DELs the entry,
+ * increments `jwt_cache_corruption_total{type}`, and falls through
+ * to a fresh verifyFresh call.
+ *
+ * Branded IDs (`ProjectId`) are validated as `string` here — at this
+ * layer the value already came from a previously-successful
+ * verifyFresh call, so the brand was already enforced. Re-coerce on
+ * read would just add ceremony.
+ */
+const JwtCacheEntrySchema = z
+  .object({
+    project: z
+      .object({
+        id: z.string(),
+        name: z.string(),
+        firebaseAud: z.string().nullable(),
+        status: z.enum(['active', 'disabled']),
+        falApiKey: z.string().nullable(),
+        rateLimitRpm: z.number().int().nullable(),
+      })
+      .strict(),
+    source: z.literal('jwt'),
+    userId: z.string().min(1).optional(),
+    apiKeyId: z.string().optional(),
+  })
+  .strict();
 
 /**
  * Google's Firebase secure-token JWKS endpoint.
@@ -108,8 +139,15 @@ export class JwtService {
       metrics: this.metrics,
       logger: this.logger,
     });
-    if (cached) {
-      return JSON.parse(cached) as AuthenticatedContext;
+    if (cached !== null) {
+      const parsed = this.parseCachedContext(cached);
+      if (parsed !== null) {
+        return parsed;
+      }
+      // Corruption recovery: DEL the bad key + fall through to a
+      // fresh verifyFresh below. DEL is best-effort (timeout swallowed
+      // — TTL covers the eventual cleanup).
+      await this.deleteCacheKey(cacheKey);
     }
 
     const { context, expSec } = await this.verifyFresh(token);
@@ -213,5 +251,59 @@ export class JwtService {
 
   private hashToken(token: string): string {
     return createHash('sha256').update(token).digest('hex');
+  }
+
+  /**
+   * Parses + Zod-validates the cached AuthenticatedContext payload.
+   * Returns null + emits `jwt_cache_corruption_total{type}` on
+   * invalid JSON (`type='json_parse'`) or shape mismatch
+   * (`type='schema'`). On success, returns the typed context — same
+   * shape the route layer expects.
+   *
+   * Mirrors `parseCachedPriceEntry` in pricing-service.ts. The
+   * common "DEL + metric + fallthrough" pattern keeps cache
+   * corruption invisible to clients (CLAUDE.md §4.3).
+   */
+  private parseCachedContext(raw: string): AuthenticatedContext | null {
+    let json: unknown;
+    try {
+      json = JSON.parse(raw);
+    } catch {
+      this.metrics?.inc('jwt_cache_corruption_total', { type: 'json_parse' });
+      this.logger?.warn({ service: 'jwt' }, 'jwt: cache JSON.parse failed; DELing');
+      return null;
+    }
+    const result = JwtCacheEntrySchema.safeParse(json);
+    if (!result.success) {
+      this.metrics?.inc('jwt_cache_corruption_total', { type: 'schema' });
+      this.logger?.warn(
+        { service: 'jwt', issues: result.error.issues },
+        'jwt: cache shape mismatch; DELing',
+      );
+      return null;
+    }
+    // Re-coerce the project id back to its branded type — the
+    // schema validated as `string` for runtime cost reasons.
+    const data = result.data;
+    return {
+      project: { ...data.project, id: toProjectId(data.project.id) },
+      source: 'jwt',
+      ...(data.userId !== undefined ? { userId: data.userId } : {}),
+    };
+  }
+
+  private async deleteCacheKey(key: string): Promise<void> {
+    try {
+      await withTimeout(this.redis.del(key), {
+        ms: this.cacheReadMs,
+        service: 'jwt',
+        op: 'del',
+        metrics: this.metrics,
+        logger: this.logger,
+      });
+    } catch (err) {
+      if (!(err instanceof CacheTimeoutError)) throw err;
+      // Timeout already logged + counted; TTL covers the cleanup.
+    }
   }
 }

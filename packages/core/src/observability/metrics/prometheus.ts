@@ -214,6 +214,21 @@ export const METRIC_SCHEMA: Readonly<Record<string, MetricSpec>> = {
     help: 'RateLimitService Redis Lua script ops that exceeded their wall-clock budget. op ∈ {eval}.',
     labelNames: ['op'],
   },
+  // ---- Stage 11 C7 — Auth cache corruption counters ----
+  // type ∈ {'json_parse', 'schema'} mirrors storage_cache_corruption_total
+  // — same diagnostic split between "Redis returned non-JSON" vs
+  // "Zod shape mismatch". 2 series each, 4 series total across both
+  // metrics.
+  jwt_cache_corruption_total: {
+    type: 'counter',
+    help: 'JwtService cache corruption events. type ∈ {json_parse, schema}. Non-zero after deploy usually means AuthenticatedContext shape changed without bumping cache key.',
+    labelNames: ['type'],
+  },
+  api_key_cache_corruption_total: {
+    type: 'counter',
+    help: 'ApiKeyService cache corruption events. type ∈ {json_parse, schema}. Same semantics as jwt_cache_corruption_total.',
+    labelNames: ['type'],
+  },
   stats_shutdown_flush_failed_total: {
     type: 'counter',
     help: 'Shutdown-time stats flush failures. reason ∈ {timeout}. Critical — confirmed data loss.',
