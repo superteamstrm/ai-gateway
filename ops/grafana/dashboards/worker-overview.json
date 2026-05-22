@@ -1,0 +1,303 @@
+{
+  "uid": "worker-overview",
+  "title": "Worker — Overview",
+  "tags": ["ai-gateway", "worker", "overview"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": { "from": "now-1h", "to": "now" },
+  "templating": { "list": [] },
+  "annotations": { "list": [] },
+  "links": [
+    {
+      "title": "Gateway overview",
+      "url": "/d/gateway-overview",
+      "type": "link",
+      "icon": "external link",
+      "targetBlank": false
+    },
+    {
+      "title": "Billing & pricing",
+      "url": "/d/billing-pricing",
+      "type": "link",
+      "icon": "external link",
+      "targetBlank": false
+    },
+    {
+      "title": "Stats API",
+      "url": "/d/stats-api",
+      "type": "link",
+      "icon": "external link",
+      "targetBlank": false
+    }
+  ],
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Stats events written /s",
+      "description": "Throughput of ClickHouseStatsWriter — drained-and-written event rate. Sustained 0 while gateway is active = stalled flush (alert in §11.5).",
+      "gridPos": { "h": 4, "w": 8, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(worker_stats_written_total[5m])",
+          "legendFormat": "events/s"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ops", "decimals": 2 } },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "area", "textMode": "auto" }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Job failure rate",
+      "description": "Fraction of scheduler ticks ending with status='fail'. Red ≥ 10% suggests a stuck job; alert fires on 3× same job_name in 15m (§11.5).",
+      "gridPos": { "h": 4, "w": 8, "x": 8, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(sum(rate(worker_jobs_processed_total{status=\"fail\"}[15m])) or vector(0)) / (sum(rate(worker_jobs_processed_total[15m])) > 0) * 100",
+          "legendFormat": "fail %"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "decimals": 2,
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 10 }
+            ]
+          }
+        }
+      },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "area", "textMode": "auto" }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Stats data loss /s",
+      "description": "Events confirmed lost (re-push also failed). RED at any non-zero rate — pages the on-call (§11.5 worker_stats_data_loss).",
+      "gridPos": { "h": 4, "w": 8, "x": 16, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(worker_stats_data_loss_total[5m])",
+          "legendFormat": "lost/s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "decimals": 4,
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 0.001 }
+            ]
+          }
+        }
+      },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "area", "textMode": "auto" }
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Job tick rate by name",
+      "description": "Scheduler ticks per second, split by job_name. Flat lines confirm cron cadence.",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (job_name) (rate(worker_jobs_processed_total[5m]))",
+          "legendFormat": "{{job_name}}"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ops", "custom": { "drawStyle": "line", "fillOpacity": 10 } } }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Job outcome mix",
+      "description": "Stacked breakdown by status. success / partial / skipped / fail. `skipped` is mutex contention (overlapping tick); `partial` is the job-specific in-flight signal.",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (status) (rate(worker_jobs_processed_total[5m]))",
+          "legendFormat": "{{status}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": { "drawStyle": "line", "fillOpacity": 30, "stacking": { "mode": "normal", "group": "A" } }
+        }
+      }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Job duration p50 / p95 by name",
+      "description": "Per-job-name latency. p95 climbing toward the JOB_DURATION_BUCKETS upper bound (10 min) means a tick is timing out.",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.5, sum by (le, job_name) (rate(worker_jobs_duration_seconds_bucket[5m])))",
+          "legendFormat": "p50 — {{job_name}}"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, sum by (le, job_name) (rate(worker_jobs_duration_seconds_bucket[5m])))",
+          "legendFormat": "p95 — {{job_name}}"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "s", "custom": { "drawStyle": "line", "fillOpacity": 10 } } }
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Stats integrity (re-push + data loss)",
+      "description": "worker_stats_repush_total = events bounced back to the buffer after a failed CH INSERT. worker_stats_data_loss_total = events confirmed lost. Re-push should briefly spike during CH degradation; loss should NEVER appear.",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(worker_stats_repush_total[5m])",
+          "legendFormat": "re-push /s"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(worker_stats_data_loss_total[5m])",
+          "legendFormat": "DATA LOSS /s"
+        },
+        {
+          "refId": "C",
+          "expr": "rate(worker_stats_parse_failed_total[5m])",
+          "legendFormat": "parse-failed /s"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ops", "custom": { "drawStyle": "line", "fillOpacity": 10 } } }
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Poll-stale sweeper outcomes",
+      "description": "Per-row outcomes of poll-stale-jobs. polled / terminated / timeout / error. timeout spike = fal silent failures piling up.",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 20 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (outcome) (rate(worker_poll_stale_outcomes_total[5m]))",
+          "legendFormat": "{{outcome}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": { "drawStyle": "line", "fillOpacity": 30, "stacking": { "mode": "normal", "group": "B" } }
+        }
+      }
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Stats emit failures by reason",
+      "description": "StatsBuffer.emit() failures (gateway-side, but visible here as a worker-overview concern — they're the upstream of the flush queue).",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 20 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (reason) (rate(stats_emit_failed_total[5m]))",
+          "legendFormat": "{{reason}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": { "drawStyle": "line", "fillOpacity": 30, "stacking": { "mode": "normal", "group": "C" } }
+        }
+      }
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Process: heap usage %",
+      "description": "Worker heap utilization. Red ≥ 80% = GC pressure / leak.",
+      "gridPos": { "h": 6, "w": 8, "x": 0, "y": 28 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "100 * (nodejs_heap_size_used_bytes{job=\"worker\"} / nodejs_heap_size_total_bytes{job=\"worker\"})",
+          "legendFormat": "heap %"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "max": 100,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 80 }
+            ]
+          },
+          "custom": { "drawStyle": "line", "fillOpacity": 10, "thresholdsStyle": { "mode": "line" } }
+        }
+      }
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Process: event-loop lag",
+      "description": "Sustained > 50ms in the worker indicates a CPU-bound tick. CH bulk INSERTs are the usual suspect.",
+      "gridPos": { "h": 6, "w": 8, "x": 8, "y": 28 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "nodejs_eventloop_lag_seconds{job=\"worker\"}",
+          "legendFormat": "EL lag"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "s", "custom": { "drawStyle": "line", "fillOpacity": 10 } } }
+    },
+    {
+      "id": 12,
+      "type": "stat",
+      "title": "Open file descriptors",
+      "description": "Worker FD count. Rising without recovery = unclosed CH / Redis / DB connections.",
+      "gridPos": { "h": 6, "w": 8, "x": 16, "y": 28 },
+      "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "process_open_fds{job=\"worker\"}",
+          "legendFormat": "FDs"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short", "color": { "mode": "thresholds" } } },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "area", "textMode": "auto" }
+    }
+  ]
+}
