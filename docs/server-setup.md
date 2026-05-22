@@ -1,0 +1,642 @@
+# Server Setup — AI Gateway Production
+
+Operator playbook: bare-metal-style setup of a single Hetzner VPS from a fresh
+Ubuntu image to a working AI Gateway prod deployment.
+
+This is the *exact-commands* layer. Architecture decisions and rationale live
+in `ARCHITECTURE.md §13`; if anything below contradicts the architecture doc,
+the architecture doc wins and this playbook is wrong.
+
+> **Status:** Stage 12 D1 placeholder draft. Sections marked **TBD** are
+> open decisions; fill them in before first prod deploy. The remaining
+> sections are committed and stable.
+
+---
+
+## 0. Cheat sheet
+
+| Item | Choice | Source |
+|---|---|---|
+| Provider | Hetzner Cloud | §13.1 |
+| Server | CPX31 (4 vCPU, 8 GB RAM, 160 GB NVMe) | §13.1 |
+| OS | Ubuntu 24.04 LTS | §13.1 |
+| Region | Falkenstein (fsn1) recommended for EU latency | operator pick |
+| Domain | `api.<TBD>.tld` | §14 open |
+| DNS | Cloudflare (DNS-only, grey cloud) | Stage 12 D1 |
+| TLS | Caddy auto-Let's Encrypt | Stage 12 D1 |
+| Secrets | `.env` on host, edited manually via SSH | Stage 12 D1 |
+| Backups | Cloudflare R2 (S3-compatible, zero egress) | Stage 12 D1 |
+| Sentry | Single project, environment tag splits prod/staging | Stage 12 D1 |
+| PagerDuty | placeholder until first incident drill | Stage 12 D1 |
+| Deploy mechanics | **TBD** (Caddy rolling restart vs. blue-green vs. simple recreate) | Stage 12 D1 |
+| CI/CD trigger | **TBD** (push-to-main auto vs. tag-gated vs. manual) | Stage 12 D1 |
+
+---
+
+## 1. Provision the Hetzner server
+
+1. Hetzner Cloud Console → New project `ai-gateway` → Add Server.
+2. Image: **Ubuntu 24.04**.
+3. Type: **CPX31**.
+4. Location: Falkenstein (fsn1) unless pilot traffic is geo-locked elsewhere.
+5. Networking: **IPv4 + IPv6**, both enabled.
+6. SSH keys: upload the operator's `~/.ssh/id_ed25519.pub`. **No password
+   login.**
+7. Firewall: create `ai-gateway-public` rule set:
+   - Inbound TCP 22 (SSH) — restricted to operator IP allowlist if possible.
+   - Inbound TCP 80 + 443 (HTTP/HTTPS).
+   - Everything else closed. Prometheus/Grafana/Alertmanager + DB ports are
+     NOT exposed to the public internet — they bind to the docker network
+     only.
+8. Confirm + wait for boot.
+
+```bash
+ssh root@<server-ip>
+# First login. Expected: Ubuntu 24.04 banner, no password prompt.
+```
+
+---
+
+## 2. Base hardening (10 minutes)
+
+```bash
+# Create a non-root operator user.
+adduser --disabled-password --gecos '' deploy
+usermod -aG sudo deploy
+mkdir -p /home/deploy/.ssh
+cp /root/.ssh/authorized_keys /home/deploy/.ssh/authorized_keys
+chown -R deploy:deploy /home/deploy/.ssh
+chmod 700 /home/deploy/.ssh
+chmod 600 /home/deploy/.ssh/authorized_keys
+
+# Disable root SSH + password auth.
+sed -i 's/^#*PermitRootLogin.*/PermitRootLogin no/' /etc/ssh/sshd_config
+sed -i 's/^#*PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config
+systemctl restart ssh
+
+# Patch + unattended-upgrades for security only.
+apt-get update && apt-get upgrade -y
+apt-get install -y unattended-upgrades fail2ban
+dpkg-reconfigure -plow unattended-upgrades  # accept defaults
+
+# Verify: log out, log back in as deploy.
+exit
+ssh deploy@<server-ip>
+sudo -v   # password? none configured. exit code 0 expected.
+```
+
+---
+
+## 3. Docker engine + Compose plugin
+
+```bash
+sudo apt-get install -y ca-certificates curl gnupg
+sudo install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg \
+  | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+sudo chmod a+r /etc/apt/keyrings/docker.gpg
+
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] \
+  https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable" \
+  | sudo tee /etc/apt/sources.list.d/docker.list >/dev/null
+
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+
+sudo usermod -aG docker deploy
+# log out + back in for group membership to apply
+exit
+ssh deploy@<server-ip>
+docker compose version   # expect: Docker Compose version v2.x
+```
+
+---
+
+## 4. DNS — Cloudflare
+
+> Domain choice is **TBD** (§14 open question). Pick before this step.
+
+1. Cloudflare → Add Site → enter root domain.
+2. Update domain registrar nameservers to Cloudflare's.
+3. Cloudflare DNS records:
+   - `A   api   <server-ipv4>   DNS only (grey cloud)`
+   - `AAAA api  <server-ipv6>   DNS only (grey cloud)`
+   - **Grey cloud, not orange.** We rely on Caddy auto-LE; orange-cloud
+     proxy would require Cloudflare origin certs + Real IP restoration
+     (CF-Connecting-IP). Defer until DDoS becomes a real concern.
+4. `dig +short api.<domain>` from operator laptop should return the server's
+   IPv4 within a minute.
+
+---
+
+## 5. Reverse proxy — Caddy
+
+We run Caddy as a docker service (defined later in `docker-compose.prod.yml`)
+so its config lives next to the app config. The host doesn't install Caddy
+as a system package.
+
+`Caddyfile` lives at `/opt/ai-gateway/ops/caddy/Caddyfile`:
+
+```caddy
+{
+    # Global options. ACME email used for Let's Encrypt account.
+    email ops@<TBD>.tld
+}
+
+api.<TBD>.tld {
+    # Logs go to stdout → docker logs caddy → pino-compatible if needed.
+    log {
+        output stdout
+        format json
+    }
+
+    # Reverse proxy to both gateway replicas. Caddy load-balances and
+    # health-checks them passively (sets unhealthy on 5xx burst).
+    reverse_proxy gateway1:3000 gateway2:3000 {
+        lb_policy least_conn
+        health_uri /health
+        health_interval 5s
+        health_timeout 2s
+        health_status 200
+        # On unhealthy: 30s cooldown before retry.
+        fail_duration 30s
+        max_fails 3
+    }
+
+    # /metrics is bypassed at app layer (no auth) but blocked here at the
+    # edge — Prometheus scrapes inside the docker network, not from
+    # internet.
+    @metrics path /metrics /v1/metrics
+    respond @metrics 404
+
+    # Health check endpoints stay public — load balancers + uptime
+    # checkers need them.
+}
+
+# Grafana behind Caddy basic auth, separate hostname so app and ops
+# traffic are visually separated in logs.
+grafana.<TBD>.tld {
+    basicauth /* {
+        # Generate with: caddy hash-password
+        admin <bcrypt-hash-from-caddy-hash-password>
+    }
+    reverse_proxy grafana:3000
+}
+```
+
+**Decisions documented here:**
+
+- `lb_policy least_conn` — picks the gateway with fewest in-flight
+  requests. Works well for the queue-poll pattern where some submits
+  block on fal longer than others.
+- `health_uri /health` (not `/health/ready`) — Stage 11 deferred the
+  full ready-check (DB + Redis + CH reachability) to Stage 12. Until
+  `/health/ready` lands, Caddy uses the lightweight `/health`. Switch
+  the line when ready-check ships.
+- `respond @metrics 404` blocks `/metrics` at the edge. Defense in
+  depth — the app doesn't auth `/metrics` (§11.6) but the edge does.
+
+---
+
+## 6. Application deployment directory
+
+```bash
+sudo mkdir -p /opt/ai-gateway
+sudo chown deploy:deploy /opt/ai-gateway
+cd /opt/ai-gateway
+
+# Clone repo OR pull pre-built docker images. Decision deferred to D1.
+# Below uses the clone-and-run-from-source path (simplest, slow first
+# deploy). Image-based deploy will be in a follow-up doc once CI is wired.
+git clone https://github.com/<org>/ai-gateway.git .
+git checkout main
+```
+
+---
+
+## 7. Production `.env`
+
+```bash
+cd /opt/ai-gateway
+cp .env.example .env
+chmod 600 .env
+nano .env
+```
+
+Fill in **at minimum**:
+
+```bash
+NODE_ENV=production
+LOG_LEVEL=info
+
+# DB connection strings — point at the docker-network service names, not
+# localhost. Inside the docker network they resolve to the container IPs.
+POSTGRES_URL=postgres://gateway:<PROD_DB_PASSWORD>@postgres:5432/gateway
+CLICKHOUSE_URL=http://gateway:<PROD_CH_PASSWORD>@clickhouse:8123/gateway
+REDIS_URL=redis://redis:6379/0
+
+# fal.ai
+FAL_API_KEY=<KEY_ID>:<SECRET>
+
+# Observability
+PROMETHEUS_METRICS=1
+WORKER_METRICS_PORT=9100
+SENTRY_DSN=<paste-from-Sentry-wizard>
+SENTRY_ENVIRONMENT=production
+GIT_SHA=<set-by-deploy-script>
+
+# Worker tunables — leave defaults unless investigating
+```
+
+**Database passwords:** generate fresh per environment.
+
+```bash
+openssl rand -base64 24
+```
+
+These are used by:
+
+- `POSTGRES_PASSWORD` env var on the postgres container (set in
+  `docker-compose.prod.yml`, value matches what you put in `POSTGRES_URL`).
+- Same for ClickHouse via `CLICKHOUSE_PASSWORD`.
+
+**Never commit `.env`.** `.gitignore` already covers it. Verify:
+
+```bash
+git check-ignore -v .env   # expect: .gitignore:N:.env  .env
+```
+
+---
+
+## 8. Bring up infrastructure layer
+
+```bash
+docker compose --profile observability up -d postgres redis clickhouse
+docker compose --profile observability ps
+# all three should show `healthy` within 60s.
+```
+
+Run migrations BEFORE starting the app processes:
+
+```bash
+docker compose run --rm gateway pnpm migrate:all
+# expected: postgres + clickhouse migrations both run to head.
+```
+
+---
+
+## 9. Bring up the app + observability stack
+
+```bash
+docker compose --profile observability up -d
+docker compose ps
+```
+
+Expected services up:
+`postgres`, `redis`, `clickhouse`, `gateway`, `worker`, `prometheus`,
+`alertmanager`, `grafana`, `caddy` (caddy added in `docker-compose.prod.yml`
+overlay — see §10).
+
+Smoke:
+
+```bash
+curl https://api.<TBD>.tld/health
+# expect: 200 OK, body {"status":"ok"}
+
+curl -s https://api.<TBD>.tld/v1/queue/submit  # without auth
+# expect: 401 AUTH_FAILED (auth plugin working)
+```
+
+---
+
+## 10. Production compose overlay
+
+We don't edit `docker-compose.yml` (the dev file). We add an overlay:
+
+`/opt/ai-gateway/docker-compose.prod.yml` — production-only deltas:
+
+```yaml
+services:
+  postgres:
+    # Bind only to docker network. Remove host port mapping from dev.
+    ports: []
+
+  redis:
+    ports: []
+
+  clickhouse:
+    ports: []
+
+  gateway:
+    # Two replicas behind Caddy.
+    deploy:
+      replicas: 2
+    # No host port — Caddy reaches it via docker DNS.
+    ports: []
+
+  worker:
+    # Stage 11 design: worker x 1. Multi-worker requires distributed
+    # locks on jobs that aren't safe to run twice (poll-stale-jobs).
+    deploy:
+      replicas: 1
+    ports: []   # metrics scraped via docker DNS
+
+  prometheus:
+    # No host port. Grafana reaches it via docker DNS.
+    ports: []
+
+  alertmanager:
+    ports: []
+
+  grafana:
+    # Reached via Caddy basic auth. No direct host port.
+    ports: []
+
+  caddy:
+    image: caddy:2.8
+    container_name: ai-gateway-caddy
+    restart: unless-stopped
+    ports:
+      - '80:80'
+      - '443:443'
+    volumes:
+      - ./ops/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      gateway:
+        condition: service_started
+
+volumes:
+  caddy-data:
+  caddy-config:
+```
+
+Daily operations use:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile observability up -d
+```
+
+Wrap this in `/opt/ai-gateway/ops/scripts/up.sh` so operators never type
+the long form.
+
+---
+
+## 11. Backups — Cloudflare R2
+
+R2 bucket setup (one-time, in Cloudflare dashboard):
+
+1. R2 → Create bucket → name `ai-gateway-backups`.
+2. R2 → Manage API tokens → Create token with R2 R/W on this bucket.
+3. Save `Access Key ID` + `Secret Access Key` + `Endpoint URL`. These are
+   the S3-API credentials.
+
+Install rclone on the host (lightweight, S3-compatible):
+
+```bash
+sudo apt-get install -y rclone
+rclone config
+# Type: s3, Provider: Cloudflare, Access key + Secret from above,
+# Endpoint: https://<account-id>.r2.cloudflarestorage.com
+# Remote name: r2
+```
+
+Daily Postgres backup script `/opt/ai-gateway/ops/scripts/backup-pg.sh`:
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+TMP=/tmp/pg-${STAMP}.sql.gz
+
+docker exec ai-gateway-postgres pg_dump -U gateway gateway \
+  | gzip -c \
+  > "$TMP"
+
+rclone copy "$TMP" "r2:ai-gateway-backups/postgres/" --progress
+rm "$TMP"
+
+# Retention: 30 days. Lifecycle on R2 bucket handles the rest if
+# configured. Until then, prune manually:
+rclone delete --min-age 30d "r2:ai-gateway-backups/postgres/"
+```
+
+Weekly ClickHouse backup similar shape (uses CH's `BACKUP TO Disk('s3',...)`
+once we configure an S3 disk in CH config — TBD section, see CH docs).
+
+Wire into cron:
+
+```bash
+crontab -e
+```
+
+```cron
+# Daily PG backup at 03:00 UTC
+0 3 * * * /opt/ai-gateway/ops/scripts/backup-pg.sh >> /var/log/ai-gateway-backup.log 2>&1
+
+# Weekly CH backup at 04:00 UTC Sunday
+0 4 * * 0 /opt/ai-gateway/ops/scripts/backup-ch.sh >> /var/log/ai-gateway-backup.log 2>&1
+```
+
+**Backup verification (monthly, by hand initially):**
+
+```bash
+# Pull yesterday's backup back down.
+rclone copy "r2:ai-gateway-backups/postgres/pg-YYYYMMDDTHHMMSSZ.sql.gz" /tmp/
+
+# Restore into a scratch container.
+gunzip -c /tmp/pg-*.sql.gz | docker exec -i <scratch-pg> psql -U gateway -d gateway
+
+# Run a sanity query.
+docker exec <scratch-pg> psql -U gateway gateway -c \
+  "SELECT count(*) FROM projects;"
+```
+
+---
+
+## 12. Sentry wiring
+
+DSN already in `.env` (§7). Sentry transport is conditional on `SENTRY_DSN`
+being non-empty — see `packages/core/src/observability/sentry.ts`. Once the
+gateway and worker boot with the DSN set, you'll see events appear in the
+Sentry project on first error.
+
+**One project, two services, two environments:**
+
+- `service` tag — set by C2 init code (gateway vs worker).
+- `environment` tag — `SENTRY_ENVIRONMENT` env var. Set to `production`
+  here; staging uses `staging`.
+- Sentry org-side: create per-environment alert rules, NOT per-environment
+  projects. The single-project decision keeps DSN management trivial.
+
+**`sendDefaultPii` is FORCED OFF** in our init code. Do NOT override in
+`.env`. The Sentry wizard's onboarding snippet sets `sendDefaultPii: true`
+— ignore it. Our `beforeSend` strips Authorization / Cookie / api-key
+headers + verifies request-body absence.
+
+---
+
+## 13. PagerDuty wiring (placeholder until pilot)
+
+Stage 11 `ops/alertmanager/routes.yaml` ships intentionally-invalid
+`STAGE12_TODO_PAGERDUTY_INTEGRATION_KEY` strings. Until PagerDuty is
+provisioned:
+
+1. Skip the PagerDuty receiver — page-tier alerts fall through to
+   `slack-dev-alerts` via the environment-keyed route fallback.
+2. Slack webhook `STAGE12_TODO_DEV` placeholder also needs replacement
+   for ANY alerting to actually deliver.
+
+When ready:
+
+1. PagerDuty → Service → Create new "AI Gateway prod".
+2. Add Events API V2 integration → copy integration key.
+3. Sed-replace placeholders in `routes.yaml`:
+
+```bash
+sed -i.bak "s/STAGE12_TODO_PAGERDUTY_INTEGRATION_KEY/<real-key>/" \
+  ops/alertmanager/routes.yaml
+sed -i.bak "s|STAGE12_TODO_OPS|https://hooks.slack.com/services/<real-url>|" \
+  ops/alertmanager/routes.yaml
+sed -i.bak "s|STAGE12_TODO_DEV|https://hooks.slack.com/services/<real-url>|" \
+  ops/alertmanager/routes.yaml
+
+rm ops/alertmanager/routes.yaml.bak
+```
+
+4. Reload Alertmanager:
+
+```bash
+docker compose restart alertmanager
+```
+
+5. Fire a synthetic alert to verify (uses the same path C15 e2e tests):
+
+```bash
+curl -X POST http://localhost:9093/api/v2/alerts \
+  -H 'Content-Type: application/json' \
+  -d '[{"labels":{"alertname":"pagerduty_smoke","severity":"page","service":"gateway","environment":"production"},"annotations":{"summary":"PagerDuty wiring smoke"},"startsAt":"'$(date -u +%FT%TZ)'"}]'
+```
+
+Expect a real page within 30s. Resolve via PagerDuty UI.
+
+---
+
+## 14. Deploy mechanics — **TBD**
+
+Decision pending: see Stage 12 D1.
+
+Three candidates documented in ARCHITECTURE.md §13.3 follow-up:
+
+- **Caddy rolling restart** (recommended): operator script stops 1
+  replica, waits for `/health`, starts new version, repeats. Caddy
+  drains the unhealthy replica via passive health checks.
+- **Blue-green compose files**: separate `compose.blue.yml` +
+  `compose.green.yml`. Switch Caddy upstream when new color is ready.
+- **Simple recreate**: `docker compose up -d` with health-gated stop.
+  ~5-10s downtime. Acceptable for pilot.
+
+Operator script lives at `/opt/ai-gateway/ops/scripts/deploy.sh` once
+chosen.
+
+---
+
+## 15. CI/CD trigger — **TBD**
+
+Decision pending: see Stage 12 D1.
+
+Three candidates:
+
+- **PR checks + push-to-main auto-deploy** (recommended): trunk-based,
+  fastest feedback loop.
+- **PR checks + tag-gated deploy**: explicit release control.
+- **Manual deploy, CI is tests-only**: maximum control, slowest cadence.
+
+GitHub Actions workflow lives at `.github/workflows/` once shape decided.
+
+---
+
+## 16. First-deploy smoke checklist
+
+After §1-§13 complete on a fresh server, run through this list in order.
+If any step fails, STOP and investigate — do NOT proceed.
+
+- [ ] `dig +short api.<domain>` returns server IPv4.
+- [ ] `curl -I https://api.<domain>/health` returns `200 OK` over TLS.
+      Cert issued by Let's Encrypt (verify in `curl -v` output).
+- [ ] `docker compose ps` — all services `Up` and `healthy`.
+- [ ] `docker compose logs gateway worker | grep -i error` — no startup
+      errors after the initial connection warm-up.
+- [ ] Sentry project shows the boot event (`Gateway started` log line at
+      info level — won't trigger alert but confirms transport works).
+      Trigger a deliberate error to verify capture: `curl https://api.<domain>/v1/queue/submit -X POST -H 'Content-Type: application/json' -d '{"broken": true}'` should error and appear in Sentry within 60s.
+- [ ] Prometheus targets page (`grafana.<domain>` → Datasources →
+      Prometheus → Test) shows gateway + worker as `up`.
+- [ ] Grafana dashboard loads (`Gateway Overview` shows a green panel
+      under "Requests per second" — at least the synthetic curl traffic).
+- [ ] Alertmanager UI loads (only reachable via ssh tunnel until §13
+      wires the receivers).
+- [ ] Backup script: run once by hand, verify R2 has the file.
+- [ ] First real project + API key created via
+      `docker compose run --rm gateway pnpm create-api-key`.
+      **Save the plaintext key from stdout — it is the ONE-TIME view.**
+
+---
+
+## 17. Day-2 runbook references
+
+- Incident response: see `docs/operator-runbook.md`.
+- Observability queries: see `docs/observability-recipes.md`.
+- Common fal API quirks: see `docs/fal-api-notes.md`.
+- Architectural rationale: see `ARCHITECTURE.md` (§13 deploy, §11
+  observability).
+
+---
+
+## Appendix A — port reference
+
+Internal docker network (NOT exposed to public internet):
+
+| Service | Port | Used by |
+|---|---|---|
+| postgres | 5432 | gateway, worker, scripts |
+| redis | 6379 | gateway, worker |
+| clickhouse | 8123 (HTTP) | gateway, worker |
+| gateway | 3000 | caddy, prometheus |
+| worker | 9100 (metrics only) | prometheus |
+| prometheus | 9090 | grafana, ssh-tunneled ops |
+| alertmanager | 9093 | prometheus, ssh-tunneled ops |
+| grafana | 3000 | caddy (with basic auth) |
+
+Public (via Caddy on host port 80/443):
+
+| Host | Backend | Auth |
+|---|---|---|
+| `api.<domain>` | gateway1, gateway2 | per-request JWT or API key |
+| `grafana.<domain>` | grafana | Caddy basic auth |
+
+Prometheus / Alertmanager / DB ports are **never** exposed publicly. For
+operator access:
+
+```bash
+ssh -L 9090:localhost:9090 -L 9093:localhost:9093 deploy@<server-ip>
+# then browse to localhost:9090 / localhost:9093 in the operator browser.
+```
+
+---
+
+## Appendix B — placeholders to fill before deploy
+
+Search and replace the following before this doc goes to a real operator:
+
+- `<TBD>.tld` → real domain (§14 open question)
+- `<server-ip>` / `<server-ipv4>` / `<server-ipv6>` → Hetzner public IPs
+- `<org>` → GitHub org owning the repo
+- `<account-id>` → Cloudflare R2 account id
+- `<PROD_DB_PASSWORD>` / `<PROD_CH_PASSWORD>` → fresh `openssl rand`
+- `<real-key>` / `<real-url>` (PagerDuty + Slack webhooks) → from §13
+
+A `grep -RnE '<[A-Z_-]+>' docs/server-setup.md` from a fresh checkout
+lists every remaining placeholder.
