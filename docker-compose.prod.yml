@@ -1,0 +1,149 @@
+# Production overlay — applied on top of docker-compose.yml.
+#
+# Daily ops chain both files:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml \
+#     --profile observability up -d
+#
+# `ops/scripts/{up,down,deploy}.sh` wrap this so operators never type
+# the long form. See ARCHITECTURE.md §13.2 for the design + the
+# "compose env-override gotcha" rationale below.
+
+# Capped JSON log driver — without this, Docker's default driver
+# grows unbounded and a pilot-year of pino logs eats tens of GB
+# under /var/lib/docker. 100 MB × 5 = 500 MB per service hard cap.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: '100m'
+    max-file: '5'
+
+services:
+  postgres:
+    # Bind only to the docker network. Removes the localhost:5432
+    # exposure that dev needs for `psql` ergonomics.
+    ports: []
+    logging: *default-logging
+
+  redis:
+    ports: []
+    logging: *default-logging
+
+  clickhouse:
+    ports: []
+    logging: *default-logging
+
+  gateway:
+    # Single replica for entire Stage 12. TODO #45 (rolling deploy)
+    # is the path that adds the second replica AND the deploy-script
+    # changes to drain replicas one at a time. Don't try to scale
+    # manually via `docker compose up -d --scale gateway=N` until
+    # TODO #45 lands — Caddyfile is wired for one upstream AND the
+    # dev compose's `container_name: ai-gateway-gateway` would
+    # collide on the second container.
+    ports: []
+    logging: *default-logging
+    # Override the dev compose's hardcoded POSTGRES_URL / REDIS_URL /
+    # CLICKHOUSE_URL so the operator's .env values win on prod.
+    # Compose merge semantics: `environment:` overrides `env_file:`,
+    # so the dev URLs would otherwise leak into `docker compose run
+    # --rm gateway pnpm migrate:all` and try to connect with dev
+    # credentials against the prod DB. ARCHITECTURE.md §13.2 gotcha.
+    environment:
+      POSTGRES_URL: null
+      REDIS_URL: null
+      CLICKHOUSE_URL: null
+    # Caddy depends on this being healthy before it starts sending
+    # traffic — avoids the "first 30s of post-boot 502" window.
+    # node:22-alpine includes busybox `wget`; if the Dockerfile ever
+    # switches base, this command needs to follow.
+    healthcheck:
+      test: ['CMD', 'wget', '--no-verbose', '--tries=1', '--spider', 'http://127.0.0.1:3000/health']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 30s
+
+  worker:
+    # SINGLETON. Decision I in §14 Stage 12 closed-before-C1 list:
+    # running ≥2 workers would re-fire every scheduled job
+    # (poll-stale-jobs would double-poll fal, flush-stats would
+    # double-flush). The constraint is enforced here by NOT setting
+    # `deploy.replicas` and by holding the dev compose's
+    # `container_name: ai-gateway-worker` which forbids a second
+    # instance. DO NOT run `docker compose up -d --scale worker=N` —
+    # multi-worker support is Stage 14+ work and requires a
+    # distributed lock layer (Redis SETNX, Postgres advisory locks,
+    # or extraction to a proper queue).
+    ports: []
+    logging: *default-logging
+    # Same env null-out as gateway, same rationale.
+    environment:
+      POSTGRES_URL: null
+      REDIS_URL: null
+      CLICKHOUSE_URL: null
+
+  prometheus:
+    ports: []
+    logging: *default-logging
+
+  alertmanager:
+    ports: []
+    logging: *default-logging
+
+  grafana:
+    ports: []
+    logging: *default-logging
+
+  # ---------------------------------------------------------------
+  # Caddy — the only public-facing container. Routes:
+  #   api.<domain>     → gateway:3000  (TLS via Let's Encrypt)
+  #   grafana.<domain> → grafana:3000  (basic auth)
+  #
+  # Configuration via env-var substitution in `ops/caddy/Caddyfile`
+  # — same git-doesn't-store-secrets pattern as
+  # `ops/alertmanager/routes.yaml` (Stage 12 D1.1). Operator
+  # populates API_DOMAIN / GRAFANA_DOMAIN / ACME_EMAIL /
+  # GRAFANA_ADMIN_PASSWORD_HASH via /opt/ai-gateway/.env.
+  # ---------------------------------------------------------------
+  caddy:
+    image: caddy:2.8
+    container_name: ai-gateway-caddy
+    restart: unless-stopped
+    logging: *default-logging
+    ports:
+      - '80:80'
+      - '443:443'
+    environment:
+      # Falsy defaults so `docker compose config --quiet` validates
+      # in dev (no .env). Caddy auto-LE will fail gracefully when
+      # vars are empty — the operator finds out before traffic lands
+      # because the cert never issues.
+      API_DOMAIN: ${API_DOMAIN:-:80}
+      GRAFANA_DOMAIN: ${GRAFANA_DOMAIN:-:81}
+      # Caddy requires `email` to be a syntactically valid address for
+      # the LE registration to succeed. The placeholder makes
+      # `caddy validate` pass without env-injection; operator overrides
+      # with a real ops inbox before prod cuts cert (LE expiry warnings
+      # go here — set it to something a human reads).
+      ACME_EMAIL: ${ACME_EMAIL:-noreply@example.com}
+      # Bcrypt of literal "PLACEHOLDER-CHANGE-IN-PROD". Lets
+      # `caddy validate` pass without env-injection AND lets a hurried
+      # operator boot the stack — but the C5 first-deploy smoke
+      # checklist explicitly verifies the hash differs from this
+      # default before traffic lands.
+      GRAFANA_ADMIN_PASSWORD_HASH: ${GRAFANA_ADMIN_PASSWORD_HASH:-$$2a$$14$$Gjs5jEYkr3oAQddKnyPi3eb23F6BN49IE.qtlyYqopkVgiJUTEEv2}
+    volumes:
+      - ./ops/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      gateway:
+        # `service_healthy` (not `service_started`) so Caddy doesn't
+        # start sending traffic to a gateway that's still booting.
+        # Requires the gateway healthcheck above.
+        condition: service_healthy
+
+volumes:
+  caddy-data:
+  caddy-config:

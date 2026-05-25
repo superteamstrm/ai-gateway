@@ -1,0 +1,84 @@
+# Caddy 2.x reverse proxy for AI Gateway production.
+#
+# Architecture: ARCHITECTURE.md §13.3. Operator playbook:
+# docs/server-setup.md §5.
+#
+# Env-var substitution at parse time keeps git clean of secrets +
+# environment-specific values. Vars come from /opt/ai-gateway/.env
+# via the docker-compose.prod.yml caddy service `environment:` block.
+# Same pattern as ops/alertmanager/routes.yaml (Stage 12 D1.1).
+#
+# Required vars (defaults in compose make `docker compose config`
+# pass; production REQUIRES real values):
+#   API_DOMAIN                    e.g. api.example.com  (Caddy expects FQDN; ":80" default disables TLS for local validate)
+#   GRAFANA_DOMAIN                e.g. grafana.example.com
+#   ACME_EMAIL                    Let's Encrypt account email
+#   GRAFANA_ADMIN_PASSWORD_HASH   bcrypt hash from `caddy hash-password`
+{
+	# Global options. ACME email is the Let's Encrypt account
+	# identifier — LE sends expiry warnings here if auto-renewal
+	# silently breaks. Set it to an inbox the operator actually
+	# reads (NOT a no-reply alias).
+	email {$ACME_EMAIL}
+}
+
+{$API_DOMAIN} {
+	# JSON-format access log → stdout → docker logs. Operator can
+	# tail with `docker compose logs -f caddy`. JSON keeps the
+	# format parseable if we ever ship it to Loki / similar.
+	log {
+		output stdout
+		format json
+	}
+
+	# Defense in depth: app layer keeps /metrics unauthenticated so
+	# Prometheus scrapes work inside the docker network (§11.6), but
+	# external scrapes from the internet are silently refused at the
+	# edge. Both the canonical path and a guard for any future /v1
+	# misregistration are blocked. ARCHITECTURE.md §13.3.
+	@metrics path /metrics /v1/metrics
+	respond @metrics 404
+
+	# Reverse proxy to the gateway service.
+	#
+	# Single upstream today (Compose DNS gives one hostname per
+	# service → one container IP). TODO #45 (rolling deploy) bumps
+	# replicas; Caddy then resolves `gateway:3000` to multiple IPs
+	# at request time and load-balances across them. No Caddyfile
+	# edit needed to go multi-replica — only the deploy script
+	# changes.
+	#
+	# Active health checks (`health_uri` + `health_interval`) pull
+	# a dead upstream out of rotation within seconds. Today with one
+	# upstream, an unhealthy gateway means 502 to clients; under
+	# TODO #45 the second replica keeps serving while the first
+	# recycles.
+	reverse_proxy gateway:3000 {
+		health_uri /health
+		health_interval 5s
+		health_timeout 2s
+		health_status 200
+
+		# On unhealthy: 30s cooldown before Caddy retries the upstream.
+		fail_duration 30s
+		max_fails 3
+	}
+}
+
+{$GRAFANA_DOMAIN} {
+	log {
+		output stdout
+		format json
+	}
+
+	# Basic auth in front of Grafana. Generate the hash with:
+	#   docker run --rm caddy:2.8 caddy hash-password
+	# Username pinned to `admin`. The default hash below decodes a
+	# throwaway password literal ("PLACEHOLDER-CHANGE-IN-PROD") that
+	# no operator should ever leave in production — Stage 12 C5
+	# smoke checklist verifies the hash differs from this default.
+	basic_auth /* {
+		admin {$GRAFANA_ADMIN_PASSWORD_HASH}
+	}
+	reverse_proxy grafana:3000
+}
