@@ -13,14 +13,23 @@
 #   injected by Prometheus on scrape. Per §11.5 "Dev/staging
 #   routes never page".
 #
-# Stage-12 wiring TODO:
-#   PagerDuty integration_key + Slack webhook URLs are
-#   placeholders. The placeholder strings are *intentionally
-#   invalid* so a misconfigured production Alertmanager
-#   fails-loud on first delivery attempt rather than silently
-#   dropping pages. Stage 12 deployment wires real secrets via
-#   docker-compose env substitution (`${PAGERDUTY_KEY}` syntax —
-#   see C16 .env.example for the variable list).
+# Secret wiring via env substitution:
+#   PagerDuty service_key + Slack webhook URLs come from env vars
+#   expanded by Alertmanager at startup. The Alertmanager container
+#   must be started with `--config.expand-env=true` (set in
+#   docker-compose.yml). Env vars live in `.env` on the host:
+#     ALERTMANAGER_PAGERDUTY_KEY       (PagerDuty Events API V2 integration key)
+#     ALERTMANAGER_SLACK_OPS_URL       (full Slack webhook URL for #ai-gateway-ops)
+#     ALERTMANAGER_SLACK_DEV_URL       (full Slack webhook URL for #ai-gateway-dev-alerts)
+#
+#   When unset (default for local dev), the ${VAR} expansions
+#   resolve to empty strings — Alertmanager loads the config
+#   without error but delivery attempts fail loudly on first
+#   firing. By design — operators see the failure during incident
+#   drill rather than discovering silent drops mid-incident.
+#
+#   `pnpm test:alertmanager` injects dummy env vars at validation
+#   time so amtool check-config succeeds without real credentials.
 
 global:
   resolve_timeout: 5m
@@ -75,7 +84,7 @@ receivers:
     # severity label reaches here. Treat as a config bug surfaced
     # via the same channel ops uses for warnings.
     slack_configs:
-      - api_url: 'https://hooks.slack.com/services/STAGE12_TODO_OPS'
+      - api_url: ${ALERTMANAGER_SLACK_OPS_URL}
         channel: '#ai-gateway-ops'
         send_resolved: true
         title: '[fallback] {{ .CommonLabels.alertname }}'
@@ -83,7 +92,7 @@ receivers:
 
   - name: pagerduty-critical
     pagerduty_configs:
-      - service_key: 'STAGE12_TODO_PAGERDUTY_INTEGRATION_KEY'
+      - service_key: ${ALERTMANAGER_PAGERDUTY_KEY}
         send_resolved: true
         description: '{{ .CommonLabels.alertname }} — {{ .CommonAnnotations.summary }}'
         details:
@@ -93,7 +102,7 @@ receivers:
 
   - name: slack-ops
     slack_configs:
-      - api_url: 'https://hooks.slack.com/services/STAGE12_TODO_OPS'
+      - api_url: ${ALERTMANAGER_SLACK_OPS_URL}
         channel: '#ai-gateway-ops'
         send_resolved: true
         title: '⚠️ {{ .CommonLabels.alertname }}'
@@ -106,7 +115,7 @@ receivers:
 
   - name: slack-dev-alerts
     slack_configs:
-      - api_url: 'https://hooks.slack.com/services/STAGE12_TODO_DEV'
+      - api_url: ${ALERTMANAGER_SLACK_DEV_URL}
         channel: '#ai-gateway-dev-alerts'
         send_resolved: true
         title: '[{{ .CommonLabels.environment }}] {{ .CommonLabels.alertname }}'

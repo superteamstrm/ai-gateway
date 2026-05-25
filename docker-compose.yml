@@ -158,6 +158,19 @@ services:
     command:
       - '--config.file=/etc/alertmanager/routes.yaml'
       - '--storage.path=/alertmanager'
+      # Expand ${ENV} placeholders in routes.yaml at startup. Without
+      # this flag, the literal strings ship to PagerDuty / Slack and
+      # deliveries fail with a non-obvious error. See routes.yaml
+      # header for the env-var list.
+      - '--config.expand-env=true'
+    environment:
+      # Falsy defaults so dev (no .env entries) loads the config
+      # without error. Operator overrides in prod via the host's
+      # .env file. Empty webhooks cause Alertmanager to fail-loud on
+      # first firing — by design.
+      ALERTMANAGER_PAGERDUTY_KEY: ${ALERTMANAGER_PAGERDUTY_KEY:-}
+      ALERTMANAGER_SLACK_OPS_URL: ${ALERTMANAGER_SLACK_OPS_URL:-}
+      ALERTMANAGER_SLACK_DEV_URL: ${ALERTMANAGER_SLACK_DEV_URL:-}
     volumes:
       - ./ops/alertmanager/routes.yaml:/etc/alertmanager/routes.yaml:ro
       - alertmanager-data:/alertmanager
