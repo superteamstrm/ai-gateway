@@ -1087,3 +1087,65 @@ should bring it back into scope.
   Stage 12 pilot cadence (one deploy / few days, off-hours)
   this is operationally invisible — the cost-of-fix > cost-of-
   current-state until traffic grows or SLA tightens.
+
+## #46 ClickHouse backup strategy — pick ONE of `BACKUP TO S3` direct vs `clickhouse-backup` CLI
+
+- **Now**: Stage 12 D1.1 narrows §13.7 + `docs/server-setup.md §11.4`
+  to "pick one" but does NOT pick. C4 in §14 Stage 12 ships the
+  choice. The original D1 draft mixed both approaches incoherently
+  (`BACKUP DATABASE … TO Disk('backups', …)` THEN `rclone copy`
+  the same artifact to B2 — which would only work if the disk is a
+  local one, AND wastes a copy if it's actually an S3-typed disk).
+- **Trigger**: C4 in Stage 12 (already on the checklist). This
+  TODO exists only so the deferral has a stable handle — drop it
+  once C4 closes.
+- **Plan**: pick ONE in C4's first commit, with the rationale
+  recorded in §13.7:
+  - **(a) `BACKUP TO S3(...)` direct**: CH writes straight to B2 via
+    a configured S3 endpoint in the BACKUP statement. No rclone, no
+    `/var/lib/clickhouse/backups/` staging. Failure mode is harder
+    to debug (network issues happen inside CH's BACKUP execution).
+  - **(b) `clickhouse-backup` CLI**: separate process dumps to local
+    disk, then uploads. Two phases means clearer error attribution
+    (dump succeeded / upload failed are distinct exit codes). Extra
+    disk space needed (~size of the table).
+  - **(c) Native `BACKUP TO Disk('backups', …)` + rclone**: only
+    works if `backups` is a local disk (not S3-typed). Extra copy
+    cost but simplest reasoning model.
+  - Recommendation absent further investigation: (b) — separation
+    of concerns matches Stage 11's pattern of distinct emit + flush
+    paths, and `clickhouse-backup` is maintained well enough that
+    pulling it as a sidecar is low-risk.
+- **Current impact**: zero pre-pilot (no backups running). Becomes
+  blocking when C4 lands.
+
+## #47 Cloudflare orange-cloud proxy + origin-cert + Real IP
+
+- **Now**: `docs/server-setup.md §4` documents Cloudflare DNS-only
+  (grey cloud) as path 4B. Orange-cloud (proxy mode with Cloudflare
+  TLS termination) is deferred — would require origin cert + Real
+  IP restoration (`CF-Connecting-IP` header instead of remote_addr)
+  + a different Caddyfile shape (no auto-LE for the public hostname,
+  since Cloudflare already terminates TLS).
+- **Trigger**: any of
+  - Sustained inbound traffic with credential-stuffing or
+    submit-flood pattern that bypasses our rate limiter (the rate
+    limiter is per-project, so a malicious project key would still
+    eat budget).
+  - Operator complaint about latency from geographically distant
+    pilot users where Cloudflare edge caching of public endpoints
+    (only `/health`) would visibly help.
+  - First DDoS / volumetric attack attempt.
+- **Plan**:
+  - Switch Cloudflare records from grey to orange cloud.
+  - Generate Cloudflare Origin Certificate, install in Caddy as
+    static cert (no auto-LE for the public hostname).
+  - Add a Fastify plugin to trust `CF-Connecting-IP` header from
+    Cloudflare IP ranges only (require the source IP to be in
+    Cloudflare's published list, otherwise ignore the header to
+    prevent spoofing).
+  - Update rate-limit + auth plugins to read the resolved IP from
+    the trusted header.
+- **Current impact**: nil at pilot scale. Inbound traffic is
+  bounded by the pilot's mobile clients + a couple of backend
+  callers; DDoS surface is small.

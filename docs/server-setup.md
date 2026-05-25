@@ -174,7 +174,7 @@ Pick whichever path matches your provider:
    - **Grey cloud, not orange.** We rely on Caddy auto-LE;
      orange-cloud proxy would require Cloudflare origin certs +
      Real IP restoration (CF-Connecting-IP). Defer until DDoS
-     becomes a real concern. Documented in TODO #46 (future).
+     becomes a real concern. Documented in TODO #47 (future).
 
 ### Verification (any provider)
 
@@ -206,10 +206,12 @@ api.<TBD>.tld {
         format json
     }
 
-    # Reverse proxy to both gateway replicas. Caddy load-balances and
-    # health-checks them passively (sets unhealthy on 5xx burst).
-    reverse_proxy gateway1:3000 gateway2:3000 {
-        lb_policy least_conn
+    # Reverse proxy to the gateway service. Single upstream today
+    # (Compose DNS gives one name → one container); multi-upstream
+    # wiring lands in TODO #45 alongside the deploy script change.
+    # Caddy still health-checks actively so a dead gateway is
+    # detected within `health_interval`.
+    reverse_proxy gateway:3000 {
         health_uri /health
         health_interval 5s
         health_timeout 2s
@@ -242,13 +244,20 @@ grafana.<TBD>.tld {
 
 **Decisions documented here:**
 
-- `lb_policy least_conn` — picks the gateway with fewest in-flight
-  requests. Works well for the queue-poll pattern where some submits
-  block on fal longer than others.
+- **Single upstream `gateway:3000`** — Docker Compose DNS gives one
+  hostname per service, not `gatewayN` per replica. Even when we add
+  `replicas: 2` (TODO #45) Caddy's `reverse_proxy gateway:3000`
+  resolves DNS at request time and balances across the container
+  IPs. No Caddyfile change needed to go multi-replica; only the
+  deploy script changes. (Earlier drafts had `gateway1:3000
+  gateway2:3000`, which would not have worked under plain Compose.)
 - `health_uri /health` (not `/health/ready`) — Stage 11 deferred the
-  full ready-check (DB + Redis + CH reachability) to Stage 12. Until
-  `/health/ready` lands, Caddy uses the lightweight `/health`. Switch
-  the line when ready-check ships.
+  full ready-check (DB + Redis + CH reachability) to Stage 12 C3.
+  Until `/health/ready` lands as a *real* probe, Caddy uses the
+  lightweight `/health`. Stage 12 D1.1 explicitly **deleted** the
+  Stage 11 stub that returned `{status:'ready'}` regardless of DB
+  state — that stub was a silent fallback per CLAUDE.md §5.3.
+  Switch this line to `/health/ready` only after C3 ships.
 - `respond @metrics 404` blocks `/metrics` at the edge. Defense in
   depth — the app doesn't auth `/metrics` (§11.6) but the edge does.
 
@@ -300,6 +309,19 @@ WORKER_METRICS_PORT=9100
 SENTRY_DSN=<paste-from-Sentry-wizard>
 SENTRY_ENVIRONMENT=production
 GIT_SHA=<set-by-deploy-script>
+
+# Alertmanager secrets (Stage 12 D1.1). Empty defaults are fine —
+# Alertmanager loads the config but firing alerts fail loudly on
+# first delivery attempt. Fill in once PagerDuty + Slack are wired
+# (see §13 below).
+ALERTMANAGER_PAGERDUTY_KEY=
+ALERTMANAGER_SLACK_OPS_URL=
+ALERTMANAGER_SLACK_DEV_URL=
+
+# Public health-check URL for deploy.sh post-deploy smoke. Full URL
+# WITHOUT trailing /health — the script appends it. Example:
+#   PROD_API_URL=https://api.example.com
+PROD_API_URL=
 
 # Worker tunables — leave defaults unless investigating
 ```
@@ -372,46 +394,83 @@ We don't edit `docker-compose.yml` (the dev file). We add an overlay:
 `/opt/ai-gateway/docker-compose.prod.yml` — production-only deltas:
 
 ```yaml
+# Capped JSON log driver — without this Docker's default driver
+# grows unbounded and a pilot-year of pino logs eats tens of GB.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: '100m'
+    max-file: '5'
+
 services:
   postgres:
     # Bind only to docker network. Remove host port mapping from dev.
     ports: []
+    logging: *default-logging
 
   redis:
     ports: []
+    logging: *default-logging
 
   clickhouse:
     ports: []
+    logging: *default-logging
 
   gateway:
-    # Two replicas behind Caddy.
-    deploy:
-      replicas: 2
-    # No host port — Caddy reaches it via docker DNS.
-    ports: []
+    # Single replica today. TODO #45 (rolling deploy) bumps this to
+    # 2 AND requires the deploy script to know how to drain replicas
+    # one at a time. Don't try to scale via `--scale gateway=N`
+    # until the script lands — Caddy is configured for one upstream
+    # and `container_name` in dev compose would collide.
+    ports: []   # No host port — Caddy reaches it via docker DNS.
+    logging: *default-logging
+    # Override the dev compose's hardcoded POSTGRES_URL / REDIS_URL /
+    # CLICKHOUSE_URL so the operator's .env values win on prod.
+    # Compose merge semantics: `environment:` overrides `env_file:`,
+    # so the dev URLs would otherwise leak into `docker compose run`.
+    environment:
+      POSTGRES_URL: null
+      REDIS_URL: null
+      CLICKHOUSE_URL: null
+    healthcheck:
+      test: ['CMD', 'wget', '--no-verbose', '--tries=1', '--spider', 'http://127.0.0.1:3000/health']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 30s
 
   worker:
-    # Stage 11 design: worker x 1. Multi-worker requires distributed
-    # locks on jobs that aren't safe to run twice (poll-stale-jobs).
-    deploy:
-      replicas: 1
+    # SINGLETON. Stage 12 D1 decision I: running ≥2 workers would
+    # re-fire every scheduled job (poll-stale-jobs would double-poll
+    # fal, flush-stats would double-flush). The constraint is
+    # enforced here. DO NOT run `docker compose up -d --scale
+    # worker=N` — multi-worker support is Stage 14+ work.
     ports: []   # metrics scraped via docker DNS
+    logging: *default-logging
+    environment:
+      POSTGRES_URL: null
+      REDIS_URL: null
+      CLICKHOUSE_URL: null
 
   prometheus:
     # No host port. Grafana reaches it via docker DNS.
     ports: []
+    logging: *default-logging
 
   alertmanager:
     ports: []
+    logging: *default-logging
 
   grafana:
     # Reached via Caddy basic auth. No direct host port.
     ports: []
+    logging: *default-logging
 
   caddy:
     image: caddy:2.8
     container_name: ai-gateway-caddy
     restart: unless-stopped
+    logging: *default-logging
     ports:
       - '80:80'
       - '443:443'
@@ -421,7 +480,11 @@ services:
       - caddy-config:/config
     depends_on:
       gateway:
-        condition: service_started
+        # service_healthy (not service_started) so Caddy doesn't
+        # start sending traffic to a gateway that's still booting.
+        # Avoids the "first 30s of post-boot 502" window. Requires
+        # the gateway healthcheck block above.
+        condition: service_healthy
 
 volumes:
   caddy-data:
@@ -612,39 +675,50 @@ headers + verifies request-body absence.
 
 ## 13. PagerDuty wiring (placeholder until pilot)
 
-Stage 11 `ops/alertmanager/routes.yaml` ships intentionally-invalid
-`STAGE12_TODO_PAGERDUTY_INTEGRATION_KEY` strings. Until PagerDuty is
-provisioned:
+`ops/alertmanager/routes.yaml` uses three env-var placeholders that
+Alertmanager expands at startup (`--config.expand-env=true`):
 
-1. Skip the PagerDuty receiver — page-tier alerts fall through to
-   `slack-dev-alerts` via the environment-keyed route fallback.
-2. Slack webhook `STAGE12_TODO_DEV` placeholder also needs replacement
-   for ANY alerting to actually deliver.
+  - `ALERTMANAGER_PAGERDUTY_KEY` — PagerDuty Events API V2
+    integration key.
+  - `ALERTMANAGER_SLACK_OPS_URL` — full webhook URL for
+    `#ai-gateway-ops` Slack channel.
+  - `ALERTMANAGER_SLACK_DEV_URL` — full webhook URL for
+    `#ai-gateway-dev-alerts`.
 
-When ready:
+Until they're set, Alertmanager loads the config without error but
+delivery attempts fail loudly on first firing — by design (same
+fail-loud posture as the original Stage 11 STAGE12_TODO_* string
+placeholders, but with a working substitution mechanism that
+survives `deploy.sh git reset --hard`).
+
+When PagerDuty + Slack are ready:
 
 1. PagerDuty → Service → Create new "AI Gateway prod".
 2. Add Events API V2 integration → copy integration key.
-3. Sed-replace placeholders in `routes.yaml`:
+3. Slack → App settings → Incoming Webhooks → create one webhook
+   per channel (`#ai-gateway-ops`, `#ai-gateway-dev-alerts`). Each
+   gives a full URL like
+   `https://hooks.slack.com/services/T00/B00/abc...`.
+4. Edit `/opt/ai-gateway/.env`:
 
 ```bash
-sed -i.bak "s/STAGE12_TODO_PAGERDUTY_INTEGRATION_KEY/<real-key>/" \
-  ops/alertmanager/routes.yaml
-sed -i.bak "s|STAGE12_TODO_OPS|https://hooks.slack.com/services/<real-url>|" \
-  ops/alertmanager/routes.yaml
-sed -i.bak "s|STAGE12_TODO_DEV|https://hooks.slack.com/services/<real-url>|" \
-  ops/alertmanager/routes.yaml
-
-rm ops/alertmanager/routes.yaml.bak
+ALERTMANAGER_PAGERDUTY_KEY=<pagerduty-integration-key>
+ALERTMANAGER_SLACK_OPS_URL=https://hooks.slack.com/services/<real-url>
+ALERTMANAGER_SLACK_DEV_URL=https://hooks.slack.com/services/<real-url>
 ```
 
-4. Reload Alertmanager:
+5. Reload Alertmanager so it re-reads the env-substituted config:
 
 ```bash
-docker compose restart alertmanager
+docker compose -f docker-compose.yml -f docker-compose.prod.yml \
+  --profile observability up -d --force-recreate alertmanager
 ```
 
-5. Fire a synthetic alert to verify (uses the same path C15 e2e tests):
+(`restart` alone does NOT re-read env vars on an already-running
+container — must recreate. Same gotcha applies to ANY secret
+rotation in `.env`; see §17 below.)
+
+6. Fire a synthetic alert to verify (uses the same path C15 e2e tests):
 
 ```bash
 curl -X POST http://localhost:9093/api/v2/alerts \
@@ -653,6 +727,10 @@ curl -X POST http://localhost:9093/api/v2/alerts \
 ```
 
 Expect a real page within 30s. Resolve via PagerDuty UI.
+
+The `routes.yaml` config in git stays unchanged across all this —
+only `.env` on the host changes. That's the whole point of the
+env-substitution approach.
 
 ---
 
@@ -678,12 +756,13 @@ TODO #45: traffic is dominated by mobile submit/poll which retries
 transparently, and worker singleton constraint already implies
 short scheduler-tick gaps during deploy.
 
-**Cost-of-fix accepted as deferred.** The `gateway: replicas: 2`
-override in `docker-compose.prod.yml` (§10) is a no-op as long as
-deploy is simple-recreate; both replicas restart at once. When we
-graduate to TODO #45 the docker-compose.prod.yml change is
-unnecessary (already in place) and only the deploy script needs to
-change.
+**Cost-of-fix accepted as deferred.** The gateway service stays at
+`replicas: 1` for the entire Stage 12 ship — single recreate is
+the deploy model. TODO #45 (rolling deploy) is the path that
+introduces a second replica AND the script changes needed to
+drain replicas one at a time. Until then, do not try to scale
+manually via `--scale gateway=N` (Caddyfile is wired for one
+upstream + dev compose's `container_name` would collide).
 
 **Trigger to migrate** (see TODO #45 for full criteria): RPS > 5
 sustained, customer-visible 502 spikes correlated with deploys, OR
@@ -696,17 +775,30 @@ Operator script today lives at
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Env-guard: fail loud BEFORE any work if the post-deploy health
+# check URL isn't set. Otherwise the script gets all the way to
+# step 6 and curls a malformed URL — exit non-zero with no rollback.
+: "${PROD_API_URL:?must be set in /opt/ai-gateway/.env (full URL, no path)}"
+
 cd /opt/ai-gateway
 
 echo "[deploy] fetching main"
 git fetch origin main
 git reset --hard origin/main
 
+# Re-assert .env perms — `git reset` doesn't touch .env (it's
+# .gitignored), but defensive: a bad `cp .env.example .env` from
+# a hurried operator restores 644.
+chmod 600 .env || true
+
 echo "[deploy] pulling images"
 docker compose -f docker-compose.yml -f docker-compose.prod.yml \
   --profile observability pull
 
 echo "[deploy] running migrations"
+# The prod overlay nulls out gateway's dev POSTGRES_URL etc., so
+# this run picks up the operator's .env values rather than dev's
+# gateway:gateway@postgres credentials.
 docker compose -f docker-compose.yml -f docker-compose.prod.yml \
   run --rm gateway pnpm migrate:all
 
@@ -716,8 +808,12 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml \
 
 echo "[deploy] post-deploy health check"
 sleep 5
-curl -fsSL "https://api.${API_HOST}/health" > /dev/null || {
-  echo "[deploy] HEALTH CHECK FAILED — investigate immediately"
+# PROD_API_URL is the FULL URL (e.g. https://api.example.com).
+# Strip trailing slash, append /health.
+curl -fsSL "${PROD_API_URL%/}/health" > /dev/null || {
+  echo "[deploy] HEALTH CHECK FAILED at ${PROD_API_URL%/}/health"
+  echo "[deploy] Rollback: revert the bad commit on main + push."
+  echo "[deploy] Next deploy fires automatically with the reverted code."
   exit 1
 }
 echo "[deploy] OK"
@@ -735,14 +831,21 @@ Stage 12 ships **trunk-based CI/CD**:
   `docker-compose.yml` as local dev. Required check on `main`. PR
   can't merge unless the suite passes.
 - **Deploy workflow** (`.github/workflows/deploy.yml`): on push to
-  `main`, build the docker image, push to `ghcr.io/<org>/ai-gateway`
-  tagged with both `main` and the commit SHA, then ssh to the prod
-  host and run `/opt/ai-gateway/ops/scripts/deploy.sh` (§14 above).
+  `main`, `docker buildx build --platform linux/amd64,linux/arm64
+  --push` the image to `ghcr.io/<org>/ai-gateway` tagged with both
+  `main` and the commit SHA, then ssh to the prod host (exporting
+  `PROD_API_URL` through the ssh env) and run
+  `/opt/ai-gateway/ops/scripts/deploy.sh` (§14 above). Multi-arch
+  keeps the build honest if the operator's VPS is ARM (Hetzner
+  CAX, Oracle Ampere, etc. — decision A in §13 architecture).
 - **Secrets needed in GitHub Actions** (Settings → Secrets and variables → Actions):
   - `PROD_HOST` — `deploy@<server-ip>`.
   - `PROD_SSH_KEY` — private key of the deploy account
     (`~/.ssh/id_ed25519` of a CI-only user; not the operator's key).
   - `GHCR_TOKEN` — GitHub PAT with `write:packages` for image push.
+  - `PROD_API_URL` — full public health-check URL (e.g.
+    `https://api.example.com`). Passed through ssh env so
+    `deploy.sh`'s post-deploy smoke can run.
 - **Rollback** until §14 graduates to rolling-restart: revert the
   bad commit on `main`. The next push-to-main triggers a deploy of
   the reverted version. Window is ~3-5 minutes from "I noticed it"
@@ -786,7 +889,42 @@ If any step fails, STOP and investigate — do NOT proceed.
 
 ---
 
-## 17. Day-2 runbook references
+## 17. Secret rotation
+
+Secrets live in `/opt/ai-gateway/.env` per decision E (§13.6). When
+a secret needs to change (quarterly rotation, leaked credential,
+operator handoff), the procedure is:
+
+1. SSH to the prod host as `deploy`.
+2. Edit `.env` with the new value. Keep `chmod 600`.
+3. **Force-recreate the containers that read the changed var**
+   (NOT just `restart` — a restart re-execs the process inside the
+   container but keeps the original env block, so `.env` changes
+   don't propagate).
+
+```bash
+cd /opt/ai-gateway
+
+# After editing .env: pick the relevant subset of services to recreate.
+docker compose -f docker-compose.yml -f docker-compose.prod.yml \
+  --profile observability up -d --force-recreate <service-names>
+```
+
+Quick reference per secret:
+
+  | Secret | Services to recreate |
+  |---|---|
+  | `FAL_API_KEY` | gateway, worker |
+  | `SENTRY_DSN` | gateway, worker |
+  | `ALERTMANAGER_*` | alertmanager |
+  | `PROMETHEUS_METRICS=1` toggle | gateway, worker |
+  | DB password (Postgres) | `ALTER USER` first, then update `POSTGRES_URL`, then recreate gateway + worker |
+  | DB password (ClickHouse) | same shape via `ALTER USER … IDENTIFIED WITH`, then recreate gateway + worker |
+
+The `--force-recreate` flag is the load-bearing detail. Without it,
+`up -d` is a no-op when the image and config hash haven't changed.
+
+## 18. Day-2 runbook references
 
 - Incident response: see `docs/operator-runbook.md`.
 - Observability queries: see `docs/observability-recipes.md`.
@@ -815,7 +953,7 @@ Public (via Caddy on host port 80/443):
 
 | Host | Backend | Auth |
 |---|---|---|
-| `api.<domain>` | gateway1, gateway2 | per-request JWT or API key |
+| `api.<domain>` | `gateway:3000` (single replica until TODO #45) | per-request JWT or API key |
 | `grafana.<domain>` | grafana | Caddy basic auth |
 
 Prometheus / Alertmanager / DB ports are **never** exposed publicly. For
