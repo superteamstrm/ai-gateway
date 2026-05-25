@@ -1927,26 +1927,38 @@ Grafana.
 `deploy.sh` (lives in git, runs on host) is the single deploy
 script — manual operator-driven deploys use the same script. It:
 
-  1. **Env-guard**: `: "${PROD_API_URL:?must be set}"` so the script
-     exits non-zero immediately if the operator hasn't exported the
-     post-deploy health-check URL.
-  2. `git fetch origin main && git reset --hard origin/main` —
+  1. **Pre-condition + .env-extraction**: `[[ -f .env ]]` exits 1
+     with actionable error if missing. Then grep-extracts
+     `PROD_API_URL` from `.env` (with whitespace trim + optional
+     quote-strip) — NOT `source .env`, because shell-source would
+     mangle bcrypt hashes via `$VAR` expansion (C1.1 B-2 fix).
+  2. **Env-guard**: `: "${PROD_API_URL:?must be set...}"` aborts
+     non-zero immediately if PROD_API_URL is unset OR empty.
+  3. `chmod 600 .env` — re-assert ownership; defensive.
+  4. `git fetch origin main && git reset --hard origin/main` —
      sync the repo checkout on host so config files (Caddyfile,
      compose overlays, rule files) match the deployed image.
-  3. `chmod 600 .env` — re-assert ownership after the `git reset`
-     (no-op if perms are already right; defensive).
-  4. `docker compose -f docker-compose.yml -f docker-compose.prod.yml
-     pull` — fetch new image.
+     **Footgun: this rewrites `deploy.sh` itself.** Bash reads
+     scripts via `lseek`, so a same-deploy script edit could
+     silently corrupt subsequent reads. TODO #48 documents the
+     `exec "$0" "$@"` fix pattern, deferred until needed.
   5. `docker compose -f docker-compose.yml -f docker-compose.prod.yml
+     pull` — fetch new image.
+  6. `docker compose -f docker-compose.yml -f docker-compose.prod.yml
      run --rm gateway pnpm migrate:all` — migrations BEFORE app
      containers restart, so a failed migration never starts the new
      code. Per §13.2 the prod overlay nulls out the dev env URL
      overrides, so this run picks up the operator's `.env` values.
-  6. `docker compose -f docker-compose.yml -f docker-compose.prod.yml
+  7. `docker compose -f docker-compose.yml -f docker-compose.prod.yml
      --profile observability up -d` — recreate containers with new
      image.
-  7. Post-deploy `curl -fsSL "${PROD_API_URL%/}/health"` smoke;
-     non-200 exits non-zero so the deploy workflow shows red.
+  8. **Post-deploy health check**: retry loop, 30 attempts × 2s
+     sleep, `curl -fsSL --max-time 5 "${PROD_API_URL%/}/health"`
+     per attempt. Best-case ~60s wall (fast-fail connect-refused),
+     worst-case ~210s (every attempt hits curl timeout). Tolerates
+     first-deploy Let's Encrypt cert issuance (5-30s). On
+     exhaustion, runs one diagnostic `curl -v` so the operator
+     sees the exact failure mode (DNS / TLS / 5xx) before exit 1.
 
 `PROD_API_URL` is the **full** health-check URL (e.g.
 `https://api.example.com`). The script appends `/health` so the URL

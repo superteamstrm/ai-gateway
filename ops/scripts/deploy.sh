@@ -56,7 +56,17 @@ cd /opt/ai-gateway
 # duplicates: `tail -n1` picks the LAST occurrence (matches
 # .env-file precedence in dotenv libraries).
 if [[ -z "${PROD_API_URL:-}" ]]; then
-	PROD_API_URL=$(grep -E '^PROD_API_URL=' .env | tail -n1 | cut -d= -f2- | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'\$//")
+	# Pipeline: anchor on PROD_API_URL=, last-occurrence wins
+	# (dotenv precedence), strip everything before the first `=`,
+	# trim surrounding whitespace, strip optional matching quote
+	# pair. Whitespace trim is important: an operator with a
+	# trailing space in .env would otherwise burn 60s of retries
+	# against `https://api.example.com   /health` and the trailing
+	# whitespace is easy to miss in terminal output (C1.1 review M-1).
+	PROD_API_URL=$(grep -E '^PROD_API_URL=' .env | tail -n1 | cut -d= -f2- \
+		| sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
+		      -e 's/^"//' -e 's/"$//' \
+		      -e "s/^'//" -e "s/'\$//")
 	export PROD_API_URL
 fi
 
@@ -98,10 +108,11 @@ echo "[deploy] post-deploy health check"
 # `up -d` returns above, the gateway's healthcheck has passed at
 # least once. But: on FIRST prod deploy Caddy is still issuing the
 # Let's Encrypt cert (5-30s depending on LE load), and curl would
-# get a TLS error during that window. Retry loop tolerates LE
-# first-issuance up to 60s; subsequent deploys hit success on
-# iteration 1. PROD_API_URL is the FULL URL (e.g.
-# https://api.example.com); `%/` strips one trailing slash.
+# get a TLS error during that window. Retry loop budget: best-case
+# ~60s (every curl fast-fails connect-refused, sleep dominates);
+# worst-case ~210s (every curl hits the 5s timeout). Subsequent
+# deploys hit success on iteration 1. PROD_API_URL is the FULL URL
+# (e.g. https://api.example.com); `%/` strips one trailing slash.
 # `--max-time 5` per CLAUDE.md §10.3 (no HTTP without timeout).
 url="${PROD_API_URL%/}/health"
 for attempt in $(seq 1 30); do
@@ -112,7 +123,14 @@ for attempt in $(seq 1 30); do
 	sleep 2
 done
 
-echo "[deploy] HEALTH CHECK FAILED at $url after 30 attempts (~60s)" >&2
+echo "[deploy] HEALTH CHECK FAILED at $url after 30 attempts (worst-case ~210s)" >&2
+echo "[deploy] last-attempt diagnostic (curl -v output below):" >&2
+# Run one non-silent curl so the operator sees the exact failure mode
+# (DNS, TLS handshake, connection refused, HTTP 5xx, etc.) instead
+# of guessing from a generic "FAILED" message (C1.1 review M-2).
+# `|| true` because we already know it's failing; we only want the
+# diagnostic, not to mask the exit-1 below.
+curl -v --max-time 5 "$url" >&2 || true
 echo "[deploy] Rollback: revert the bad commit on main + push." >&2
 echo "[deploy] Next push-to-main fires this script with the reverted code." >&2
 exit 1

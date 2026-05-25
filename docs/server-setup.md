@@ -393,6 +393,11 @@ We don't edit `docker-compose.yml` (the dev file). We add an overlay:
 
 `/opt/ai-gateway/docker-compose.prod.yml` — production-only deltas:
 
+> **The canonical version lives in git at the repo root** —
+> `docker-compose.prod.yml`. Always copy from there rather than
+> from the snippet below; the snippet is illustrative + may drift.
+> Reviewer-caught-and-fixed-in-C1.1 footguns are marked inline.
+
 ```yaml
 # Capped JSON log driver — without this Docker's default driver
 # grows unbounded and a pilot-year of pino logs eats tens of GB.
@@ -404,16 +409,18 @@ x-logging: &default-logging
 
 services:
   postgres:
-    # Bind only to docker network. Remove host port mapping from dev.
-    ports: []
+    # !reset is REQUIRED — `ports: []` alone is APPEND, not REPLACE,
+    # and dev compose's `ports: ['5432:5432']` would leak through.
+    # `pnpm test:compose-prod` is the regression test for this class.
+    ports: !reset []
     logging: *default-logging
 
   redis:
-    ports: []
+    ports: !reset []
     logging: *default-logging
 
   clickhouse:
-    ports: []
+    ports: !reset []
     logging: *default-logging
 
   gateway:
@@ -422,7 +429,7 @@ services:
     # one at a time. Don't try to scale via `--scale gateway=N`
     # until the script lands — Caddy is configured for one upstream
     # and `container_name` in dev compose would collide.
-    ports: []   # No host port — Caddy reaches it via docker DNS.
+    ports: !reset []   # No host port — Caddy reaches it via docker DNS.
     logging: *default-logging
     # Override the dev compose's hardcoded POSTGRES_URL / REDIS_URL /
     # CLICKHOUSE_URL so the operator's .env values win on prod.
@@ -445,7 +452,7 @@ services:
     # fal, flush-stats would double-flush). The constraint is
     # enforced here. DO NOT run `docker compose up -d --scale
     # worker=N` — multi-worker support is Stage 14+ work.
-    ports: []   # metrics scraped via docker DNS
+    ports: !reset []   # metrics scraped via docker DNS
     logging: *default-logging
     environment:
       POSTGRES_URL: null
@@ -454,16 +461,16 @@ services:
 
   prometheus:
     # No host port. Grafana reaches it via docker DNS.
-    ports: []
+    ports: !reset []
     logging: *default-logging
 
   alertmanager:
-    ports: []
+    ports: !reset []
     logging: *default-logging
 
   grafana:
     # Reached via Caddy basic auth. No direct host port.
-    ports: []
+    ports: !reset []
     logging: *default-logging
 
   caddy:
@@ -474,6 +481,16 @@ services:
     ports:
       - '80:80'
       - '443:443'
+    # Fail-CLOSED env-guards. `${VAR:?msg}` aborts compose with an
+    # actionable error if the var is unset or empty. Prevents the
+    # "operator forgot .env → Caddy boots on plain :80 → publicly-
+    # exposed gateway accepting any Host" silent foot-gun. CI must
+    # inject dummy values for `caddy validate` / `test:compose-prod`.
+    environment:
+      API_DOMAIN: ${API_DOMAIN:?API_DOMAIN must be set in /opt/ai-gateway/.env — see §7}
+      GRAFANA_DOMAIN: ${GRAFANA_DOMAIN:?GRAFANA_DOMAIN must be set in /opt/ai-gateway/.env — see §7}
+      ACME_EMAIL: ${ACME_EMAIL:?ACME_EMAIL must be set in /opt/ai-gateway/.env — used as LE registration / expiry notification address}
+      GRAFANA_ADMIN_PASSWORD_HASH: ${GRAFANA_ADMIN_PASSWORD_HASH:?GRAFANA_ADMIN_PASSWORD_HASH must be set in /opt/ai-gateway/.env — generate with `docker run --rm caddy:2.8 caddy hash-password`}
     volumes:
       - ./ops/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data
@@ -768,78 +785,58 @@ upstream + dev compose's `container_name` would collide).
 sustained, customer-visible 502 spikes correlated with deploys, OR
 Stage 13 graduates to multi-customer SLA.
 
-Operator script today lives at
-`/opt/ai-gateway/ops/scripts/deploy.sh`:
+Operator script lives at `/opt/ai-gateway/ops/scripts/deploy.sh`
+(canonical version in git; this section is the high-level outline).
 
-```bash
-#!/usr/bin/env bash
-set -euo pipefail
+**Why a high-level outline rather than the verbatim script body?**
+The previous revision of this section duplicated the script
+verbatim, and every C1.1 fix (M-1 whitespace trim, M-2 diagnostic
+curl, B-2 source→grep extraction, H-4 retry loop) drifted the doc
+out of sync within hours. Read the file in git when in doubt.
 
-cd /opt/ai-gateway
+**Pipeline (8 steps):**
 
-# Hard precondition: .env must exist. Operators following §7 put
-# PROD_API_URL + secrets in /opt/ai-gateway/.env; without it,
-# the env-guard below would fire with a confusing message AND
-# Compose would later fail on `env_file:` with a less actionable
-# error. Fail loud, fail early.
-[[ -f .env ]] || {
-  echo "[deploy] /opt/ai-gateway/.env not found — see docs/server-setup.md §7"
-  exit 1
-}
+1. **Pre-condition**: `[[ -f .env ]]` — exits 1 with actionable
+   error if `.env` doesn't exist on the host.
+2. **Extract `PROD_API_URL` from `.env`**: grep + cut + sed
+   pipeline. NOT `source .env` — source would mangle bcrypt
+   hashes in `.env` via shell expansion (`$2a$14$...` → garbage).
+   Whitespace trimmed; surrounding quotes stripped; last-
+   occurrence wins (dotenv precedence). CI path already has
+   `PROD_API_URL` in ssh-env — extraction is a no-op fallback.
+3. **Env-guard**: `: "${PROD_API_URL:?must be set...}"`. Fires
+   on unset OR empty (`:?` colon-form).
+4. **`chmod 600 .env`**: re-assert perms; defensive against
+   `cp .env.example .env` reverting them.
+5. **`git fetch && git reset --hard origin/main`**: sync repo
+   on host with deployed image's source config (Caddyfile,
+   compose, rules). NOTE: this rewrites `deploy.sh` itself —
+   TODO #48 documents the bash script-rewrite footgun + the
+   `exec "$0" "$@"` fix pattern (deferred until a deploy
+   actually modifies the script).
+6. **`docker compose pull`**: fetch the new image.
+7. **`docker compose run --rm gateway pnpm migrate:all`**:
+   migrations run BEFORE app restart, so a failed migration
+   never starts the new code. Prod overlay's `null` env
+   overrides (§10) make this pick up operator's `.env` values
+   rather than dev URLs.
+8. **`docker compose ... up -d`**: simple recreate (5-10s
+   downtime window per decision H).
+9. **Post-deploy health check**: retry loop, 30 attempts ×
+   2s sleep, `curl --max-time 5` per attempt. Best-case ~60s
+   (every curl fast-fails), worst-case ~210s (every curl hits
+   the timeout). Tolerates first-deploy Let's Encrypt cert
+   issuance (5-30s). On final failure, runs ONE diagnostic
+   `curl -v` so the operator sees the exact mode (DNS / TLS /
+   503 / connection-refused) rather than a generic "FAILED".
 
-# Source .env so PROD_API_URL (and any other operator-set vars)
-# become available to this script. `set -a` exports every var
-# assigned during the source; `set +a` restores normal behavior.
-# CI path: PROD_API_URL is already in the ssh-env, so sourcing
-# .env just makes it idempotent. Manual operator path: this is
-# how PROD_API_URL gets read at all.
-set -a
-# shellcheck disable=SC1091
-source .env
-set +a
-
-# Env-guard: fail loud BEFORE any work if the post-deploy health
-# check URL isn't set OR is empty. `:?` fires on both unset and
-# empty — operators who left `PROD_API_URL=` in .env get a
-# pointed error rather than a "https:///health" curl later.
-: "${PROD_API_URL:?must be set in /opt/ai-gateway/.env (full URL, no path)}"
-
-# Re-assert .env perms — `git reset` below doesn't touch .env
-# (it's .gitignored), but defensive: a previous `cp .env.example
-# .env` may have restored 644.
-chmod 600 .env
-
-echo "[deploy] fetching main"
-git fetch origin main
-git reset --hard origin/main
-
-echo "[deploy] pulling images"
-docker compose -f docker-compose.yml -f docker-compose.prod.yml \
-  --profile observability pull
-
-echo "[deploy] running migrations"
-# The prod overlay nulls out gateway's dev POSTGRES_URL etc., so
-# this run picks up the operator's .env values rather than dev's
-# gateway:gateway@postgres credentials.
-docker compose -f docker-compose.yml -f docker-compose.prod.yml \
-  run --rm gateway pnpm migrate:all
-
-echo "[deploy] restarting services (recreate)"
-docker compose -f docker-compose.yml -f docker-compose.prod.yml \
-  --profile observability up -d
-
-echo "[deploy] post-deploy health check"
-sleep 5
-# PROD_API_URL is the FULL URL (e.g. https://api.example.com).
-# Strip trailing slash, append /health.
-curl -fsSL "${PROD_API_URL%/}/health" > /dev/null || {
-  echo "[deploy] HEALTH CHECK FAILED at ${PROD_API_URL%/}/health"
-  echo "[deploy] Rollback: revert the bad commit on main + push."
-  echo "[deploy] Next deploy fires automatically with the reverted code."
-  exit 1
-}
-echo "[deploy] OK"
-```
+CI / regression coverage:
+  - `pnpm test:compose-prod` — asserts the prod overlay strips
+    every infra port except Caddy 80+443 (catches the `ports: []`
+    vs `!reset []` bug class).
+  - `caddy validate` with dummy env (run via `pnpm` script in C2)
+    catches Caddyfile drift before deploy.
+  - `bash -n ops/scripts/*.sh` syntax check.
 
 ---
 
