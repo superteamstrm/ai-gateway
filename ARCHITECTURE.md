@@ -1341,16 +1341,6 @@ Per-row error in one row doesn't fail the whole job — one bad request shouldn'
 ```
 
 **Никогда** в response body:
-
-### 10.5 Error envelope контракт
-
-Все ошибки, идущие наружу через `gateway/plugins/error.ts`, имеют единый shape:
-
-```json
-{ "error": { "code": "VALIDATION", "message": "..." } }
-```
-
-**Никогда** в response body:
 - `cause` (Error.cause из AppError) — может содержать stack trace / внутренние детали.
 - `stack`.
 - Произвольные поля из `err.cause` (включая body провайдера, request payload).
@@ -2051,10 +2041,6 @@ pattern). Reference / setup walked through in
     either (a) `BACKUP TO S3(...)` direct, no rclone copy, or
     (b) `clickhouse-backup` CLI tool that handles both the dump
     and the S3 upload. Weekly at 04:00 UTC Sunday. Retention same.
-  - **Restore drill**: monthly, by hand. Pull yesterday's pg
-    backup, restore into a scratch container, run a count(*) on
-    `projects`. A backup that hasn't been restored is wishful
-    thinking.
   - **Restore drill**: monthly, by hand. Pull yesterday's pg
     backup, restore into a scratch container, run a count(*) on
     `projects`. A backup that hasn't been restored is wishful
@@ -2988,9 +2974,11 @@ operator playbook (already shipped during D1).
     out `gateway.environment.{POSTGRES_URL, REDIS_URL,
     CLICKHOUSE_URL}` and same for worker so the operator's `.env`
     wins over the dev compose's hardcoded URLs (§13.2 gotcha); add
-    a gateway+worker `healthcheck:` block so Caddy can `depends_on:
+    a gateway `healthcheck:` block so Caddy can `depends_on:
     condition: service_healthy` rather than `service_started` (no
-    "first 30s of 502 on boot"); add a `DO NOT --scale worker`
+    "first 30s of 502 on boot") — worker healthcheck deferred until
+    something depends on its readiness (nothing does today); add a
+    `DO NOT --scale worker`
     block-comment guard for decision I; add docker logging driver
     defaults (`json-file`, `max-size: 100m`, `max-file: 5`) to
     cap unbounded log growth.
@@ -3030,7 +3018,7 @@ operator playbook (already shipped during D1).
   100ms timeout; OK = 200, ANY fail = 503 with structured body
   listing failing dependencies. Caddy switches `health_uri` from
   `/health` to `/health/ready` once shipped (Caddyfile edit). Adds
-  the gateway+worker healthchecks referenced in C1 (so Caddy's
+  the gateway healthcheck referenced in C1 (so Caddy's
   `service_healthy` dependency has something to wait on).
   **~6 integration tests**: all-healthy → 200, one-down per
   dependency → 503 + correct body, timeout → 503 (not hang).

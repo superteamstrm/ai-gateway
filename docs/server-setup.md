@@ -775,21 +775,43 @@ Operator script today lives at
 #!/usr/bin/env bash
 set -euo pipefail
 
+cd /opt/ai-gateway
+
+# Hard precondition: .env must exist. Operators following §7 put
+# PROD_API_URL + secrets in /opt/ai-gateway/.env; without it,
+# the env-guard below would fire with a confusing message AND
+# Compose would later fail on `env_file:` with a less actionable
+# error. Fail loud, fail early.
+[[ -f .env ]] || {
+  echo "[deploy] /opt/ai-gateway/.env not found — see docs/server-setup.md §7"
+  exit 1
+}
+
+# Source .env so PROD_API_URL (and any other operator-set vars)
+# become available to this script. `set -a` exports every var
+# assigned during the source; `set +a` restores normal behavior.
+# CI path: PROD_API_URL is already in the ssh-env, so sourcing
+# .env just makes it idempotent. Manual operator path: this is
+# how PROD_API_URL gets read at all.
+set -a
+# shellcheck disable=SC1091
+source .env
+set +a
+
 # Env-guard: fail loud BEFORE any work if the post-deploy health
-# check URL isn't set. Otherwise the script gets all the way to
-# step 6 and curls a malformed URL — exit non-zero with no rollback.
+# check URL isn't set OR is empty. `:?` fires on both unset and
+# empty — operators who left `PROD_API_URL=` in .env get a
+# pointed error rather than a "https:///health" curl later.
 : "${PROD_API_URL:?must be set in /opt/ai-gateway/.env (full URL, no path)}"
 
-cd /opt/ai-gateway
+# Re-assert .env perms — `git reset` below doesn't touch .env
+# (it's .gitignored), but defensive: a previous `cp .env.example
+# .env` may have restored 644.
+chmod 600 .env
 
 echo "[deploy] fetching main"
 git fetch origin main
 git reset --hard origin/main
-
-# Re-assert .env perms — `git reset` doesn't touch .env (it's
-# .gitignored), but defensive: a bad `cp .env.example .env` from
-# a hurried operator restores 644.
-chmod 600 .env || true
 
 echo "[deploy] pulling images"
 docker compose -f docker-compose.yml -f docker-compose.prod.yml \

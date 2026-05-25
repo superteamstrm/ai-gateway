@@ -1062,23 +1062,38 @@ should bring it back into scope.
   - Stage 13 pilot graduates to >1 paying customer where SLA
     matters more than convenience.
 - **Plan**: migrate to Caddy load-balanced rolling restart.
-  Mechanics already drafted in `docs/server-setup.md` §5 and
-  §14:
-  - Production compose overlay sets `gateway` to `replicas: 2`
-    (one extra ~250 MB RAM on a CPX31 8 GB box — noise).
-  - Caddy `reverse_proxy gateway1:3000 gateway2:3000` with
-    `health_uri /health` + `health_interval 5s` already in the
-    drafted `Caddyfile`. Passive health checks pull the unhealthy
-    replica out of rotation within seconds.
+  Two compose shapes are viable; the §13.3 narrative pins (b),
+  the deploy script is what changes:
+  - Pick ONE of the following replica wire-ups (decide as part
+    of the rolling-deploy commit):
+    - (a) **Named services**: `gateway1:` and `gateway2:` as
+      separate compose services with explicit container_names.
+      Caddy `reverse_proxy gateway1:3000 gateway2:3000`. Explicit
+      distinct hostnames so the rolling-deploy script can stop
+      ONE while the other keeps serving.
+    - (b) **Replicas with Compose DNS** (matches §13.3 narrative):
+      remove dev compose's `container_name: ai-gateway-gateway`
+      (it forbids replica count > 1); use Compose's per-service
+      DNS that round-robins across container IPs. Caddy stays at
+      `reverse_proxy gateway:3000`. Deploy script uses
+      `docker compose up -d --scale gateway=2 --no-recreate`
+      patterns to surgically replace one container at a time.
+      Requires `docker compose exec` / container-ID tracking
+      rather than service-name lookups.
+  - Production compose overlay bumps gateway to two replicas
+    (~250 MB RAM extra on a CPX31 8 GB box — noise).
+  - Caddy already has `health_uri /health` + `health_interval 5s`
+    (shipped in C1) — active health checks pull the unhealthy
+    container out of rotation within seconds either way.
   - New deploy script `ops/scripts/rolling-deploy.sh` (estimated
-    50 lines bash): pull image → `docker compose stop gateway1`
-    → poll Caddy `/config/` or curl-loop `/health` until gateway2
-    is sole-serving + healthy → `docker compose up -d gateway1`
-    → poll gateway1 /health → repeat for gateway2. Worker still
-    recreates in place (its singleton constraint doesn't change).
-  - CI/CD step changes from `docker compose up -d` to
-    `ops/scripts/rolling-deploy.sh`. Database migrations still
-    run in a separate pre-deploy step (already true today).
+    50-80 lines bash depending on the shape picked): pull image,
+    stop one replica, wait for Caddy to see the survivor as
+    sole-serving via /health, start the new version, poll
+    /health, repeat. Worker still recreates in place (its
+    singleton constraint doesn't change).
+  - CI/CD step changes from `deploy.sh` to `rolling-deploy.sh`.
+    Database migrations still run in a separate pre-deploy step
+    (already true today).
   - Smoke test: deploy a known-bad-version (e.g. one that prints
     a startup error before binding the port) and assert that
     Caddy stays on the healthy replica. Catches the "rolling
