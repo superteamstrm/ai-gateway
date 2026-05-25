@@ -3022,9 +3022,12 @@ operator playbook (already shipped during D1).
     (already true), `USER node` (currently runs as root — add),
     `pnpm install --frozen-lockfile --prod` in the runtime stage
     (already skips dev deps; verify).
-  - **~3 smoke tests** (workflow validation via `act` or
-    dry-run): PR workflow runs vitest matrix, deploy workflow
-    builds image without pushing.
+  - **Validation**: `actionlint` v1.7.7 via Docker
+    (`pnpm test:workflows` — runs inside the same `infra-validate`
+    job as `test:rules` / `test:alertmanager` / `test:compose-prod`).
+    Catches YAML structure errors + common action-misuse patterns.
+    End-to-end smoke (real CI run, real deploy) deferred to C5
+    first-deploy verification.
 - [ ] C3: Implement `/health/ready` completeness probe (Stage 12
   D1.1 deleted the Stage 11 no-op stub; this C-step is the *new*
   endpoint, not a "replace"). Closes Stage 11 deferred decision D.

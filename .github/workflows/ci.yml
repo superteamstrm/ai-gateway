@@ -38,6 +38,21 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
+    # Test DB connection strings, mirroring `.env.example` defaults.
+    # Without these:
+    #   - `pnpm migrate:test:all` aborts on first step (`packages/core/
+    #     src/db/testing.ts` throws when POSTGRES_TEST_URL is unset).
+    #   - All `describe.skipIf(!process.env.POSTGRES_TEST_URL)` blocks
+    #     silently skip — integration tests against real Postgres /
+    #     Redis / ClickHouse never run; CI greens-up while covering
+    #     only unit tests + plugin tests. CLAUDE.md §7.1 mandates the
+    #     real-DB integration coverage, so silent skip = invisible
+    #     hole. C2.1 fix (review pass 5 blockers B-1 + B-2).
+    env:
+      POSTGRES_TEST_URL: postgres://gateway:gateway@localhost:5432/gateway_test
+      CLICKHOUSE_TEST_URL: http://gateway:gateway@localhost:8123/gateway_test
+      REDIS_URL: redis://localhost:6379/0
+
     steps:
       - uses: actions/checkout@v4
 
@@ -57,11 +72,13 @@ jobs:
 
       - name: Start infra services (postgres + redis + clickhouse)
         # `--wait` (Compose v2.x) blocks until containers are healthy
-        # or fail. Three healthchecks are already defined in the dev
-        # docker-compose.yml — no extra wait loop needed.
+        # or fail. `--wait-timeout 120` bounds the wait so a stuck init
+        # script doesn't burn the full 15-min job ceiling before
+        # surfacing the failure (review pass 5 N-6). Three healthchecks
+        # are already defined in the dev docker-compose.yml.
         # Explicit service list (NOT --profile observability) per the
         # CI scope note above.
-        run: docker compose up -d --wait postgres redis clickhouse
+        run: docker compose up -d --wait --wait-timeout 120 postgres redis clickhouse
 
       - name: Run test migrations
         run: pnpm migrate:test:all
@@ -100,11 +117,11 @@ jobs:
         with:
           version: 9.15.0
 
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          # No install step needed — these scripts run docker, not Node.
+      # No actions/setup-node + no `pnpm install` — every `pnpm test:*`
+      # script below shells straight out to `docker run ...` and needs
+      # only the `pnpm` binary (to read package.json) + docker on the
+      # runner (pre-installed on ubuntu-latest). Adding setup-node
+      # would burn ~10s for zero benefit (review pass 5 H-3).
 
       - name: Prometheus rules — promtool check + test
         run: pnpm test:rules

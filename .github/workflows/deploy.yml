@@ -65,6 +65,14 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GHCR_TOKEN }}
 
+      - name: Compute lowercase image path
+        # GHCR rejects uppercase segments — a repo named `MyOrg/AI-Gateway`
+        # would push to `ghcr.io/MyOrg/AI-Gateway` and fail with
+        # `name unknown`. tr-lowercase here regardless of repo casing
+        # (review pass 5 H-1).
+        id: img
+        run: echo "name=$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
       - name: Build and push multi-arch image
         # Two-arch build (amd64 + arm64) so the operator's VPS may be
         # ARM (Hetzner CAX, Oracle Free Tier Ampere, AWS Graviton)
@@ -77,8 +85,8 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |
-            ghcr.io/${{ github.repository }}:main
-            ghcr.io/${{ github.repository }}:${{ github.sha }}
+            ghcr.io/${{ steps.img.outputs.name }}:main
+            ghcr.io/${{ steps.img.outputs.name }}:${{ github.sha }}
           # Layer cache — pulls from / pushes to ghcr to speed up
           # incremental builds. Cache layer is platform-specific;
           # buildx handles the matrix.
@@ -92,7 +100,7 @@ jobs:
         # extraction logic prefers shell env over .env, so this
         # provides the value without the operator having to ssh-edit
         # .env on every deploy.
-        uses: appleboy/ssh-action@v1.0.3
+        uses: appleboy/ssh-action@v1.2.0
         with:
           host: ${{ secrets.PROD_HOST }}
           username: deploy

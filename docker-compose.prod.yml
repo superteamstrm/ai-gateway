@@ -53,6 +53,14 @@ services:
       POSTGRES_URL: null
       REDIS_URL: null
       CLICKHOUSE_URL: null
+      # Sentry release tagging — `:-` fallback (NOT `:?`) because
+      # manual operator deploys may not set GIT_SHA and that's fine:
+      # Sentry just drops to "no release". CI deploys (deploy.yml)
+      # forward `${{ github.sha }}` so events group per commit.
+      # Without this line, Compose doesn't auto-forward shell env vars
+      # to container env — Sentry releases would never tag despite
+      # the Stage 11 C5 wiring being correct on the app side.
+      GIT_SHA: ${GIT_SHA:-}
     # Caddy depends on this being healthy before it starts sending
     # traffic — avoids the "first 30s of post-boot 502" window.
     # node:22-alpine includes busybox `wget`; if the Dockerfile ever
@@ -82,6 +90,8 @@ services:
       POSTGRES_URL: null
       REDIS_URL: null
       CLICKHOUSE_URL: null
+      # Same Sentry release tagging as gateway — see gateway block.
+      GIT_SHA: ${GIT_SHA:-}
 
   prometheus:
     ports: !reset []
