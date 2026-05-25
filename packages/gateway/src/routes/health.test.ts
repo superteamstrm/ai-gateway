@@ -24,10 +24,14 @@ describe('health routes', () => {
     expect(res.headers['content-type']).toMatch(/application\/json/);
   });
 
-  it('GET /health/ready returns 200 with { status: "ready" }', async () => {
+  it('GET /health/ready returns 404 until Stage 12 C3 ships the real probe', async () => {
+    // Stage 11 had a no-op stub returning `{status: 'ready'}` — a
+    // silent fallback in CLAUDE.md §5.3 terms (Caddy would consider
+    // the gateway healthy regardless of DB/Redis/CH state). Deleted
+    // in Stage 12 D1.1; C3 will register the route with a real
+    // probe. Until then, 404 is the honest answer.
     const res = await app.inject({ method: 'GET', url: '/health/ready' });
-    expect(res.statusCode).toBe(200);
-    expect(res.json()).toEqual({ status: 'ready' });
+    expect(res.statusCode).toBe(404);
   });
 
   it('HEAD /health is supported (Fastify auto-derives from GET)', async () => {

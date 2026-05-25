@@ -17,8 +17,9 @@ export interface MetricsRouteOptions {
  *
  * ## Scope and auth posture
  *
- * Registered OUTSIDE the `/v1` scope alongside `/health` and
- * `/health/ready`. Same exemption rationale:
+ * Registered OUTSIDE the `/v1` scope alongside `/health` (and the
+ * future `/health/ready` once Stage 12 C3 ships the real probe).
+ * Same exemption rationale:
  *
  *   - Auth plugin would require an Authorization header — Prometheus
  *     scrapers don't carry JWTs.

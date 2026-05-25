@@ -71,9 +71,9 @@ const rateLimitPluginImpl: FastifyPluginAsync<RateLimitPluginOptions> = async (a
  *
  * Every /v1/* route — submit, status, result, upload, future
  * stats. Protection against both submission-DDoS and polling-DDoS.
- * Health endpoints (/health, /health/ready) are outside the /v1
- * scope where this plugin lives, so they stay public and
- * un-rate-limited.
+ * Health endpoint (/health), `/metrics`, and the future
+ * `/health/ready` (Stage 12 C3) are outside the /v1 scope where
+ * this plugin lives, so they stay public and un-rate-limited.
  */
 export const rateLimitPlugin = fp(rateLimitPluginImpl, {
   name: 'rate-limit',
