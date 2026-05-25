@@ -39,15 +39,26 @@ cd /opt/ai-gateway
 	exit 1
 }
 
-# ---- Source .env so this shell can see PROD_API_URL ----------------
-# `set -a` exports every var assigned during the source; `set +a`
-# restores normal behavior. CI path: PROD_API_URL is already in the
-# ssh-env, sourcing .env is idempotent. Manual operator path: this
-# is how PROD_API_URL becomes available at all.
-set -a
-# shellcheck disable=SC1091
-source .env
-set +a
+# ---- Read PROD_API_URL from .env -----------------------------------
+# We do NOT `source .env`. Bash `source` performs shell expansion on
+# values, and `.env` contains literal `$2a$14$...` bcrypt hashes
+# (Caddy basic-auth) — `source` would mangle them by treating `$2`,
+# `$a` etc. as variable expansions, silently corrupting the Caddy
+# auth hash. Verified C1 review B-2.
+#
+# Instead: extract the single var we need from .env via grep. CI
+# path: PROD_API_URL is ALSO in the ssh-env (set by GitHub Actions
+# secret); the extraction is then redundant but harmless. Manual
+# operator path: this is how PROD_API_URL becomes available at all.
+#
+# Format expectation: line `PROD_API_URL=https://api.example.com`,
+# optionally with surrounding quotes that we strip. Comments and
+# duplicates: `tail -n1` picks the LAST occurrence (matches
+# .env-file precedence in dotenv libraries).
+if [[ -z "${PROD_API_URL:-}" ]]; then
+	PROD_API_URL=$(grep -E '^PROD_API_URL=' .env | tail -n1 | cut -d= -f2- | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'\$//")
+	export PROD_API_URL
+fi
 
 # ---- Env-guard: PROD_API_URL is required ---------------------------
 # `:?` fires on both unset AND empty. Operators who left
@@ -83,22 +94,25 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml \
 	--profile observability up -d
 
 echo "[deploy] post-deploy health check"
-# Caddy has `service_healthy` depends_on the gateway, so by the time
+# Caddy `service_healthy` depends_on the gateway, so by the time
 # `up -d` returns above, the gateway's healthcheck has passed at
-# least once. The 5s sleep here is for external DNS / Caddy boot
-# settling — without it, the curl can race the ACME issuance and
-# get a TLS error.
-sleep 5
+# least once. But: on FIRST prod deploy Caddy is still issuing the
+# Let's Encrypt cert (5-30s depending on LE load), and curl would
+# get a TLS error during that window. Retry loop tolerates LE
+# first-issuance up to 60s; subsequent deploys hit success on
+# iteration 1. PROD_API_URL is the FULL URL (e.g.
+# https://api.example.com); `%/` strips one trailing slash.
+# `--max-time 5` per CLAUDE.md §10.3 (no HTTP without timeout).
+url="${PROD_API_URL%/}/health"
+for attempt in $(seq 1 30); do
+	if curl -fsSL --max-time 5 "$url" > /dev/null 2>&1; then
+		echo "[deploy] OK (health check passed on attempt $attempt)"
+		exit 0
+	fi
+	sleep 2
+done
 
-# PROD_API_URL is the FULL URL (e.g. https://api.example.com).
-# Strip trailing slash, append /health. The `%/` parameter
-# expansion strips one trailing slash if present; the URL still
-# works without it.
-if curl -fsSL "${PROD_API_URL%/}/health" > /dev/null; then
-	echo "[deploy] OK"
-else
-	echo "[deploy] HEALTH CHECK FAILED at ${PROD_API_URL%/}/health" >&2
-	echo "[deploy] Rollback: revert the bad commit on main + push." >&2
-	echo "[deploy] Next push-to-main fires this script with the reverted code." >&2
-	exit 1
-fi
+echo "[deploy] HEALTH CHECK FAILED at $url after 30 attempts (~60s)" >&2
+echo "[deploy] Rollback: revert the bad commit on main + push." >&2
+echo "[deploy] Next push-to-main fires this script with the reverted code." >&2
+exit 1

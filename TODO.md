@@ -1164,3 +1164,33 @@ should bring it back into scope.
 - **Current impact**: nil at pilot scale. Inbound traffic is
   bounded by the pilot's mobile clients + a couple of backend
   callers; DDoS surface is small.
+
+## #48 `deploy.sh` re-exec after `git reset` to avoid bash script-rewrite footgun
+
+- **Now**: `ops/scripts/deploy.sh` step 3 runs `git reset --hard
+  origin/main` while bash is itself executing the script from
+  the same file. Bash reads scripts via `lseek` on the file
+  descriptor; if a deploy changes `deploy.sh` itself (line-count
+  or content), bash's next read returns bytes from the NEW file
+  at the OLD offset — silent corruption, unpredictable behavior.
+  Standard bash footgun (BashFAQ/096). Caught in Stage 12 C1
+  review pass 3 (H-2).
+- **Trigger**: any deploy that modifies `ops/scripts/deploy.sh`.
+  Discovered probabilistically: most deploys don't touch the
+  script, so the bug surfaces only when refactoring the script
+  itself.
+- **Plan**: re-exec the script after `git reset` so bash reloads
+  it from the new file:
+  ```bash
+  git fetch origin main
+  NEW_SHA=$(git rev-parse origin/main)
+  if [[ "$(git rev-parse HEAD)" != "$NEW_SHA" ]]; then
+    git reset --hard "$NEW_SHA"
+    exec "$0" "$@"   # reload the new script + re-run with same args
+  fi
+  ```
+  Single re-exec; cheap; the second invocation skips the `if` and
+  proceeds normally.
+- **Current impact**: nil under simple-recreate cadence (deploys
+  rarely touch the script). Becomes loud the first time someone
+  changes deploy.sh itself.

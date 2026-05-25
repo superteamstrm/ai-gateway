@@ -22,15 +22,15 @@ services:
   postgres:
     # Bind only to the docker network. Removes the localhost:5432
     # exposure that dev needs for `psql` ergonomics.
-    ports: []
+    ports: !reset []
     logging: *default-logging
 
   redis:
-    ports: []
+    ports: !reset []
     logging: *default-logging
 
   clickhouse:
-    ports: []
+    ports: !reset []
     logging: *default-logging
 
   gateway:
@@ -41,7 +41,7 @@ services:
     # TODO #45 lands — Caddyfile is wired for one upstream AND the
     # dev compose's `container_name: ai-gateway-gateway` would
     # collide on the second container.
-    ports: []
+    ports: !reset []
     logging: *default-logging
     # Override the dev compose's hardcoded POSTGRES_URL / REDIS_URL /
     # CLICKHOUSE_URL so the operator's .env values win on prod.
@@ -75,7 +75,7 @@ services:
     # multi-worker support is Stage 14+ work and requires a
     # distributed lock layer (Redis SETNX, Postgres advisory locks,
     # or extraction to a proper queue).
-    ports: []
+    ports: !reset []
     logging: *default-logging
     # Same env null-out as gateway, same rationale.
     environment:
@@ -84,15 +84,15 @@ services:
       CLICKHOUSE_URL: null
 
   prometheus:
-    ports: []
+    ports: !reset []
     logging: *default-logging
 
   alertmanager:
-    ports: []
+    ports: !reset []
     logging: *default-logging
 
   grafana:
-    ports: []
+    ports: !reset []
     logging: *default-logging
 
   # ---------------------------------------------------------------
@@ -115,24 +115,19 @@ services:
       - '80:80'
       - '443:443'
     environment:
-      # Falsy defaults so `docker compose config --quiet` validates
-      # in dev (no .env). Caddy auto-LE will fail gracefully when
-      # vars are empty — the operator finds out before traffic lands
-      # because the cert never issues.
-      API_DOMAIN: ${API_DOMAIN:-:80}
-      GRAFANA_DOMAIN: ${GRAFANA_DOMAIN:-:81}
-      # Caddy requires `email` to be a syntactically valid address for
-      # the LE registration to succeed. The placeholder makes
-      # `caddy validate` pass without env-injection; operator overrides
-      # with a real ops inbox before prod cuts cert (LE expiry warnings
-      # go here — set it to something a human reads).
-      ACME_EMAIL: ${ACME_EMAIL:-noreply@example.com}
-      # Bcrypt of literal "PLACEHOLDER-CHANGE-IN-PROD". Lets
-      # `caddy validate` pass without env-injection AND lets a hurried
-      # operator boot the stack — but the C5 first-deploy smoke
-      # checklist explicitly verifies the hash differs from this
-      # default before traffic lands.
-      GRAFANA_ADMIN_PASSWORD_HASH: ${GRAFANA_ADMIN_PASSWORD_HASH:-$$2a$$14$$Gjs5jEYkr3oAQddKnyPi3eb23F6BN49IE.qtlyYqopkVgiJUTEEv2}
+      # Fail-CLOSED defaults: `${VAR:?msg}` aborts `docker compose ...`
+      # with an actionable error if the var is unset or empty. This
+      # prevents the "operator forgot .env → Caddy boots on plain
+      # HTTP :80 with no TLS → publicly-exposed gateway accepting
+      # any Host" silent foot-gun (C1 review B-1/H-1 pair).
+      #
+      # CI validation paths (`pnpm test:compose-prod`, `caddy validate`)
+      # MUST inject dummy values via env first — see those scripts in
+      # package.json for the exact env-prefix used.
+      API_DOMAIN: ${API_DOMAIN:?API_DOMAIN must be set in /opt/ai-gateway/.env — see docs/server-setup.md §7}
+      GRAFANA_DOMAIN: ${GRAFANA_DOMAIN:?GRAFANA_DOMAIN must be set in /opt/ai-gateway/.env — see docs/server-setup.md §7}
+      ACME_EMAIL: ${ACME_EMAIL:?ACME_EMAIL must be set in /opt/ai-gateway/.env — used as LE registration / expiry notification address}
+      GRAFANA_ADMIN_PASSWORD_HASH: ${GRAFANA_ADMIN_PASSWORD_HASH:?GRAFANA_ADMIN_PASSWORD_HASH must be set in /opt/ai-gateway/.env — generate with `docker run --rm caddy:2.8 caddy hash-password`}
     volumes:
       - ./ops/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data
