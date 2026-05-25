@@ -1967,11 +1967,13 @@ the host (`.env`) AND as a GitHub Actions secret (CI exports it
 before ssh-running `deploy.sh`).
 
 GitHub Actions secrets required (set in repo Settings → Secrets):
-`PROD_HOST` (`deploy@<ip>`), `PROD_SSH_KEY` (private key of a
-CI-only ssh user on the host — NOT the operator's personal key),
-`GHCR_TOKEN` (GitHub PAT with `write:packages`), `PROD_API_URL`
-(passed through ssh as an env var so `deploy.sh` can do the
-post-deploy smoke).
+`PROD_HOST` (VPS public IP or hostname — NO `user@` prefix; the
+deploy workflow's appleboy/ssh-action splits username into a
+separate `username: deploy` field), `PROD_SSH_KEY` (private key
+of the CI-only `deploy` ssh user on the host — NOT the operator's
+personal key), `GHCR_TOKEN` (GitHub PAT with `write:packages`),
+`PROD_API_URL` (passed through ssh as an env var so `deploy.sh`
+can do the post-deploy smoke).
 
 **Rollback**: revert the bad commit on `main`, push, deploy fires
 automatically with the reverted code. Window ~3-5 min from "I
@@ -3005,7 +3007,7 @@ operator playbook (already shipped during D1).
   - **No tests** — pure infra config. Validation via `docker compose
     -f ... -f ... config --quiet` in CI (added in C2) + manual
     smoke during C5 first prod deploy.
-- [ ] C2: GitHub Actions workflows.
+- [x] C2: GitHub Actions workflows.
   - `.github/workflows/ci.yml`: PR-gated lint + tsc + test with
     real Postgres + Redis + CH services via the dev compose file.
     **Profile `observability` explicitly NOT started** in CI (per

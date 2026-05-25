@@ -858,7 +858,10 @@ Stage 12 ships **trunk-based CI/CD**:
   keeps the build honest if the operator's VPS is ARM (Hetzner
   CAX, Oracle Ampere, etc. — decision A in §13 architecture).
 - **Secrets needed in GitHub Actions** (Settings → Secrets and variables → Actions):
-  - `PROD_HOST` — `deploy@<server-ip>`.
+  - `PROD_HOST` — VPS public IP or hostname (NO `user@` prefix).
+    The deploy workflow's `appleboy/ssh-action` step passes
+    `host: ${{ secrets.PROD_HOST }}` and `username: deploy`
+    separately, so the secret value is the host alone.
   - `PROD_SSH_KEY` — private key of the deploy account
     (`~/.ssh/id_ed25519` of a CI-only user; not the operator's key).
   - `GHCR_TOKEN` — GitHub PAT with `write:packages` for image push.

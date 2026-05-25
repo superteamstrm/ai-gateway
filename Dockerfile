@@ -45,18 +45,28 @@ RUN pnpm install --frozen-lockfile --prod
 # --- runtime stage ---
 FROM base AS runtime
 ENV NODE_ENV=production
-# Copy installed prod deps (no dev deps — tsx is in deps now,
-# vitest / biome / typescript stay out).
-COPY --from=install /app/node_modules ./node_modules
-COPY --from=install /app/packages/shared/node_modules packages/shared/node_modules
-COPY --from=install /app/packages/core/node_modules packages/core/node_modules
-COPY --from=install /app/packages/gateway/node_modules packages/gateway/node_modules
-COPY --from=install /app/packages/worker/node_modules packages/worker/node_modules
+
+# Copy installed prod deps + source as the `node` user (UID 1000)
+# rather than root. Stage 12 C2 hardening — container processes
+# never run with root privileges, limiting blast radius if the
+# Node.js runtime hits a sandbox-escape bug. `node:22-alpine`
+# ships the `node` user out of the box; no useradd needed.
+#
+# --chown=node:node on every COPY so files are readable+executable
+# by the runtime user. Without this, COPY defaults to root:root
+# and `USER node` below cannot read /app/packages/* contents.
+COPY --from=install --chown=node:node /app/node_modules ./node_modules
+COPY --from=install --chown=node:node /app/packages/shared/node_modules packages/shared/node_modules
+COPY --from=install --chown=node:node /app/packages/core/node_modules packages/core/node_modules
+COPY --from=install --chown=node:node /app/packages/gateway/node_modules packages/gateway/node_modules
+COPY --from=install --chown=node:node /app/packages/worker/node_modules packages/worker/node_modules
 
 # Manifests + source (.ts directly executed via tsx).
-COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
-COPY packages packages
-COPY scripts scripts
+COPY --chown=node:node package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
+COPY --chown=node:node packages packages
+COPY --chown=node:node scripts scripts
+
+USER node
 
 # tini as PID 1: handles SIGTERM/SIGCHLD properly so the worker /
 # gateway processes see signals (Node doesn't reap zombies natively

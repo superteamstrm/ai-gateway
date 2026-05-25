@@ -1,0 +1,110 @@
+# Push-to-main deploy per ARCHITECTURE.md §13.4 + §14 Stage 12 C2.
+#
+# Trigger: push to `main` (i.e. PR merge — direct push requires
+# branch protection bypass, which is a separate operator action).
+#
+# Does NOT re-run tests — branch protection requires the `ci.yml`
+# workflow to pass before the PR can merge. By the time this fires,
+# we already know the code is green.
+#
+# Required secrets (Settings → Secrets and variables → Actions):
+#   - PROD_HOST              VPS public IP or hostname (NO user@ prefix)
+#   - PROD_SSH_KEY           Private key of a CI-only ssh user on the
+#                            host (NOT the operator's personal key).
+#                            See ARCHITECTURE.md §13.4 for rotation.
+#   - GHCR_TOKEN             GitHub PAT with `write:packages` scope
+#                            for pushing images to ghcr.io
+#   - PROD_API_URL           Full public health-check URL (e.g.
+#                            `https://api.example.com`, no trailing
+#                            path — deploy.sh appends /health). Used
+#                            by deploy.sh's post-deploy smoke check.
+
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+
+# Only one deploy at a time. Cancel-in-progress is OFF — if a deploy
+# is already running and a new commit lands, the new deploy queues
+# behind it (avoids two simultaneous `git reset --hard` on the host).
+concurrency:
+  group: deploy-main
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    name: Build multi-arch image + ssh-deploy to prod host
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    # Lock down the GITHUB_TOKEN's default permissions — this workflow
+    # uses an explicit PAT (GHCR_TOKEN) for ghcr pushes, so the
+    # workflow token can stay read-only.
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Setup QEMU (for arm64 cross-build)
+        # buildx needs QEMU to cross-compile linux/arm64 on an amd64
+        # runner. Without this, the arm64 platform target silently
+        # falls back to a build-fail or wrong-arch image.
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GHCR_TOKEN }}
+
+      - name: Build and push multi-arch image
+        # Two-arch build (amd64 + arm64) so the operator's VPS may be
+        # ARM (Hetzner CAX, Oracle Free Tier Ampere, AWS Graviton)
+        # — decision A (provider-agnostic) in §14 Stage 12.
+        # Image tags: `main` (floating) + `<commit-sha>` (immutable
+        # pin for rollback).
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository }}:main
+            ghcr.io/${{ github.repository }}:${{ github.sha }}
+          # Layer cache — pulls from / pushes to ghcr to speed up
+          # incremental builds. Cache layer is platform-specific;
+          # buildx handles the matrix.
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: SSH deploy
+        # appleboy/ssh-action transfers PROD_API_URL (and any other
+        # env in the `envs:` list) from the runner shell into the
+        # remote shell before running the script. deploy.sh's
+        # extraction logic prefers shell env over .env, so this
+        # provides the value without the operator having to ssh-edit
+        # .env on every deploy.
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.PROD_HOST }}
+          username: deploy
+          key: ${{ secrets.PROD_SSH_KEY }}
+          envs: PROD_API_URL,GIT_SHA
+          script: |
+            set -e
+            cd /opt/ai-gateway
+            ./ops/scripts/deploy.sh
+        env:
+          PROD_API_URL: ${{ secrets.PROD_API_URL }}
+          # Sentry uses GIT_SHA as the release identifier when set
+          # (Stage 11 C5). Passing the commit SHA lets Sentry group
+          # events by deploy.
+          GIT_SHA: ${{ github.sha }}

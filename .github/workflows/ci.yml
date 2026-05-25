@@ -1,0 +1,119 @@
+# PR-gated CI per ARCHITECTURE.md §13.4 + §14 Stage 12 C2.
+#
+# Required check on `main` (set in repo Settings → Branches → Branch
+# protection): no PR can merge unless this workflow is green.
+#
+# Out of scope (deferred to deploy.yml on push-to-main):
+#   - Building / pushing the Docker image
+#   - SSH deploy
+#   - Multi-arch buildx
+#
+# Live tests (`*.live.test.ts`) stay skipped — neither FAL_LIVE_TEST
+# nor OBSERVABILITY_LIVE_TEST is set in this workflow's env. Live
+# tests run locally / manually only (CLAUDE.md §7.1 + Stage 11 closure).
+
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+
+# A single in-flight CI run per PR — newer pushes cancel the prior run.
+# Keeps CI minutes bounded when an operator rapid-fires force-pushes.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ----------------------------------------------------------------
+  # Lint + typecheck + unit/integration tests against real
+  # Postgres / Redis / ClickHouse. The dev compose's three infra
+  # services are enough — we do NOT bring up `--profile observability`
+  # in CI (Prometheus / Grafana / Alertmanager add ~60s and 3 image
+  # pulls for zero unit-test value; the observability stack is
+  # exercised separately by the OBSERVABILITY_LIVE_TEST live e2e).
+  # ----------------------------------------------------------------
+  test:
+    name: Lint + typecheck + tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.0
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Start infra services (postgres + redis + clickhouse)
+        # `--wait` (Compose v2.x) blocks until containers are healthy
+        # or fail. Three healthchecks are already defined in the dev
+        # docker-compose.yml — no extra wait loop needed.
+        # Explicit service list (NOT --profile observability) per the
+        # CI scope note above.
+        run: docker compose up -d --wait postgres redis clickhouse
+
+      - name: Run test migrations
+        run: pnpm migrate:test:all
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Run vitest suite
+        # Live tests skip because FAL_LIVE_TEST + OBSERVABILITY_LIVE_TEST
+        # are not set. Confirmed by the `describe.skipIf(!LIVE)` gating
+        # in every *.live.test.ts file.
+        run: pnpm test
+
+  # ----------------------------------------------------------------
+  # Infrastructure-config validation — promtool rule tests,
+  # alertmanager config check, compose-prod overlay regression
+  # (catches the C1 review B-1 bug class).
+  #
+  # Runs in parallel with `test` to keep PR feedback fast. None of
+  # the three scripts need the dev infra services from the `test`
+  # job, so this job runs independently.
+  # ----------------------------------------------------------------
+  infra-validate:
+    name: Prometheus rules + Alertmanager + compose-prod overlay
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.0
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          # No install step needed — these scripts run docker, not Node.
+
+      - name: Prometheus rules — promtool check + test
+        run: pnpm test:rules
+
+      - name: Alertmanager — amtool check-config
+        run: pnpm test:alertmanager
+
+      - name: Production compose overlay regression check
+        run: pnpm test:compose-prod
+
+      - name: GitHub Actions workflow lint (actionlint)
+        run: pnpm test:workflows
