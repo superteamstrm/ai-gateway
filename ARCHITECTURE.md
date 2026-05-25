@@ -1785,42 +1785,276 @@ by the number of distinct values — pathological growth.
 
 ## 13. Деплой
 
+> **Operator playbook**: `docs/server-setup.md` is the exact-commands
+> layer that walks an operator from a fresh VPS to a running prod
+> deployment. This section is the *why* and *what*; the playbook is
+> the *how*. If they disagree, this section wins and the playbook is
+> a bug.
+
 ### 13.1 Окружение
 
-Только **prod** на старте. Hetzner Cloud, Ubuntu 24.04 LTS, CPX31 (4 vCPU, 8 GB RAM).
+Только **prod** на старте. Single VPS, provider-agnostic. Reference
+spec:
 
-Staging — позже на отдельном VPS.
+  - **CPU**: 4 vCPU
+  - **RAM**: 8 GB
+  - **Disk**: 80+ GB SSD, NVMe preferred (ClickHouse is I/O-bound)
+  - **Network**: public IPv4 (IPv6 optional)
+  - **OS**: Ubuntu 24.04 LTS (or Ubuntu 22.04 / Debian 12 if pinned)
+
+Hetzner Cloud CPX31 (€16.59/mo) is the reference plan. Operator can
+substitute any VPS that meets the spec — `docs/server-setup.md §1`
+documents both paths.
+
+Staging — позже на отдельном VPS. The Sentry + Alertmanager wires
+already distinguish staging from production via the `environment`
+external label (§11.5 routing pivot), so a future staging VPS slots
+in without code change.
 
 ### 13.2 Docker Compose
 
-Сервисы на одном хосте:
-- `gateway` × 2 (zero-downtime деплой)
-- `worker` × 1
-- `postgres` (Docker, NVMe volume)
-- `redis` (Docker)
-- `clickhouse` (Docker, NVMe volume)
-- `nginx` / `caddy` (reverse-proxy, балансирует gateway)
-- `prometheus`, `grafana`
+Two-file overlay pattern: the same `docker-compose.yml` powers dev,
+and `docker-compose.prod.yml` adds prod-only deltas. Daily ops
+chain both files explicitly.
 
-### 13.3 CI/CD
+```bash
+docker compose -f docker-compose.yml -f docker-compose.prod.yml \
+  --profile observability up -d
+```
 
-GitHub Actions:
-- push в `main` → build Docker image → push → ssh-деплой `docker compose pull && docker compose up -d`.
-- Миграции БД — отдельный шаг до старта новых контейнеров.
+Wrapped in `ops/scripts/up.sh` so operators never type the long form.
 
-### 13.4 Backup
+Services in prod (after overlay):
 
-- Postgres: `pg_dump` ежедневно → S3-совместимое хранилище (Backblaze B2 / R2 / любое), retention 30 дней.
-- ClickHouse: `BACKUP` еженедельно → туда же, retention 30 дней.
+  | Service | Replicas | Public port | Notes |
+  |---|---|---|---|
+  | `gateway` | 2 | — | Reached only via Caddy reverse proxy |
+  | `worker` | 1 | — | Singleton scheduler — running 2× would re-fire jobs |
+  | `postgres` | 1 | — | Docker volume, daily pg_dump → S3 |
+  | `redis` | 1 | — | Ephemeral — buffer + cache, no durable state |
+  | `clickhouse` | 1 | — | Docker volume, weekly BACKUP → S3 |
+  | `caddy` | 1 | 80, 443 | The only public-facing container |
+  | `prometheus` | 1 | — | Scrapes gateway + worker internally |
+  | `alertmanager` | 1 | — | PagerDuty / Slack out |
+  | `grafana` | 1 | — | Behind Caddy basic auth on `grafana.<domain>` |
 
-### 13.5 Масштабирование
+The prod overlay's job:
+
+  1. **Set `gateway: replicas: 2`** (the rolling-deploy enabler;
+     no-op today under simple recreate per §13.5, but the override
+     is in place so TODO #45 doesn't touch compose).
+  2. **Strip host port exposure** from postgres / redis / clickhouse /
+     prometheus / alertmanager / grafana — they bind to the docker
+     network only. The dev compose maps them to localhost ports for
+     `psql` / `redis-cli` ergonomics; production removes that.
+  3. **Add the `caddy` service** with the host's 80 + 443 mapped.
+     `docker-compose.yml` has no caddy because dev hits gateway
+     directly on `localhost:3000`.
+
+### 13.3 Reverse proxy — Caddy
+
+**Caddy 2.x** is the only public-facing container. Choice over nginx:
+
+  - **Automatic Let's Encrypt** — no certbot cron, no renewal alarms.
+    On boot Caddy probes ACME and issues / renews certs in-process.
+  - **Config file is one-line per route** vs. nginx's verbose
+    `server { listen 443 ssl; ... }` blocks. Less to break.
+  - **Built-in `reverse_proxy` load balancer** with active health
+    checks (`health_uri /health interval 5s`). For TODO #45 (rolling
+    deploys) this is the failover mechanism — no separate haproxy /
+    upstream-block dance.
+  - **Built-in basic auth** for ops UIs (Grafana). One line:
+    `basicauth /* { admin <bcrypt-hash> }`.
+
+Public routes:
+
+  | Hostname | Backend | Auth | Notes |
+  |---|---|---|---|
+  | `api.<domain>` | gateway1, gateway2 | per-request JWT or API key | App traffic; both replicas in rotation today, only one of them serves under simple recreate |
+  | `grafana.<domain>` | grafana | Caddy basic auth | Ops dashboard; ssh tunnel is the fallback if basic auth is mis-set |
+
+Caddy **also blocks** `/metrics` + `/v1/metrics` at the edge with
+HTTP 404. Defense in depth: the app layer keeps `/metrics`
+unauthenticated (§11.6) so Prometheus can scrape inside the docker
+network, but external scrapes from the internet are silently
+refused. Prometheus / Alertmanager themselves never have a public
+hostname — operator access goes through ssh port-forwarding (recipe
+in `docs/server-setup.md` Appendix A).
+
+`Caddyfile` lives in git at `ops/caddy/Caddyfile`. Mounted read-only
+into the caddy container. UI / API edits to caddy are not
+persisted by design — same dashboards-as-code policy as §11.4
+Grafana.
+
+### 13.4 CI/CD
+
+**Trunk-based**. Two GitHub Actions workflows.
+
+**PR workflow** (`.github/workflows/ci.yml`):
+  - Trigger: PR open / sync against any branch.
+  - Steps: checkout → `pnpm install --frozen-lockfile` → start
+    Postgres + Redis + ClickHouse via the same `docker-compose.yml`
+    → `pnpm migrate:test:all` → `pnpm lint && pnpm tsc --noEmit && pnpm test`.
+  - Required check on `main`. PR can't merge unless green.
+  - Live tests (`*.live.test.ts`) stay gated — `FAL_LIVE_TEST` and
+    `OBSERVABILITY_LIVE_TEST` are NOT set in CI; live tests run
+    locally / manually only.
+
+**Deploy workflow** (`.github/workflows/deploy.yml`):
+  - Trigger: push to `main` (i.e. PR merge).
+  - Steps: build `Dockerfile` → push image to `ghcr.io/<org>/ai-gateway`
+    tagged with both `main` and the commit SHA → ssh to prod host
+    → run `/opt/ai-gateway/ops/scripts/deploy.sh`.
+
+`deploy.sh` (lives in git, runs on host) is the single deploy
+script — manual operator-driven deploys use the same script. It:
+
+  1. `git fetch origin main && git reset --hard origin/main` —
+     sync the repo checkout on host so config files (Caddyfile,
+     compose overlays, rule files) match the deployed image.
+  2. `docker compose pull` — fetch new image.
+  3. `docker compose run --rm gateway pnpm migrate:all` —
+     migrations BEFORE app containers restart, so a failed
+     migration never starts the new code.
+  4. `docker compose up -d` — recreate gateway + worker
+     containers with the new image.
+  5. Post-deploy `curl https://api.<domain>/health` smoke; non-200
+     exits non-zero so the deploy workflow shows red.
+
+GitHub Actions secrets required (set in repo Settings → Secrets):
+`PROD_HOST` (`deploy@<ip>`), `PROD_SSH_KEY` (private key of a
+CI-only ssh user on the host — NOT the operator's personal key),
+`GHCR_TOKEN` (GitHub PAT with `write:packages`).
+
+**Rollback**: revert the bad commit on `main`, push, deploy fires
+automatically with the reverted code. Window ~3-5 min from "I
+noticed" to "previous version live again". Acceptable for pilot;
+revisit when Stage 13 graduates to multi-customer SLA.
+
+### 13.5 Deploy mechanics — simple recreate
+
+Stage 12 ships **simple recreate** (`deploy.sh` step 4 above).
+The gateway container is stopped and recreated in place — 5-10
+seconds where the old process is gone and the new one isn't yet
+listening on :3000. Caddy returns 502 to in-flight requests
+during that window.
+
+**Pilot tolerates this** because:
+
+  - Mobile clients retry queue calls transparently (the queue API
+    is idempotent by design — `/v1/queue/status` is GET, `submit`
+    is best-effort but a duplicate submit just creates two
+    request_ids which we de-dup at billing).
+  - Worker downtime is unavoidable anyway (singleton scheduler,
+    `replicas: 1`). The scheduler is back-pressure-tolerant —
+    next tick picks up where the previous one stopped.
+  - Deploy cadence is one deploy / few days, off-hours during
+    pilot.
+
+**Migrate to rolling restart** when TODO #45 triggers fire:
+sustained RPS > 5, customer-visible 502 correlated with deploy
+timestamps, or Stage 13 multi-customer SLA. Plan + script shape
+documented in TODO #45 (~50-line bash, leverages the already-
+shipped `gateway: replicas: 2` overlay + Caddy active health
+checks).
+
+**Worker singleton invariant.** `docker-compose.prod.yml` pins
+`worker: replicas: 1`. Running two workers would re-fire every
+scheduled job (poll-stale-jobs would double-poll fal, flush-stats
+would double-flush). The constraint is enforced by the compose
+file; we have no distributed lock layer. When Stage 14+ wants
+worker HA, options are (a) leader election via Redis SETNX lease,
+(b) Postgres advisory locks per job-name, (c) extract jobs to a
+proper queue (Resque / BullMQ). MVP defers all three.
+
+### 13.6 Secrets
+
+`.env` lives at `/opt/ai-gateway/.env`, edited manually by the
+operator via SSH. `chmod 600`, owned by the `deploy` user.
+
+**Why not CI-injected secrets, SOPS, Vault:**
+
+  - **CI-injected** would require CI to know prod secrets — bigger
+    blast radius if the CI account is compromised. Manual operator
+    edit keeps CI scope to *image push* + *ssh deploy trigger*; CI
+    never sees `FAL_API_KEY` or `SENTRY_DSN`.
+  - **SOPS** requires an age key on the host AND in the operator's
+    laptop, with a key rotation story. Real benefit (audit trail,
+    multi-operator) doesn't apply at single-operator pilot scale.
+    Revisit when Stage 14+ adds a second operator.
+  - **Vault** is overkill for ~6 secret keys on a single host.
+
+The trade-off: secrets are in plaintext on the host disk. Mitigated
+by (a) `chmod 600` + `deploy` user, (b) only the operator has SSH
+access, (c) `.env` is `.gitignored` (verified with `git check-ignore`).
+When Stage 14 adds a second operator OR brings up staging, revisit
+this decision.
+
+### 13.7 Backup
+
+S3-API object storage as the backup target. **Default: Backblaze
+B2** ($0.005/GB storage, no per-request egress fee for our usage
+pattern). Reference / setup walked through in
+`docs/server-setup.md §11`.
+
+  - **Postgres**: `pg_dump | gzip` daily at 03:00 UTC,
+    `rclone copy` to B2. Retention 30 days via B2 lifecycle rule.
+  - **ClickHouse**: `BACKUP DATABASE gateway TO Disk('backups', ...)`
+    weekly at 04:00 UTC Sunday, `rclone copy` to B2. Retention
+    same. Requires an S3-typed `<disk>` in CH config — added in
+    C4.
+  - **Restore drill**: monthly, by hand. Pull yesterday's pg
+    backup, restore into a scratch container, run a count(*) on
+    `projects`. A backup that hasn't been restored is wishful
+    thinking.
+
+**Alternates** (drop-in via different rclone remote — one-line
+swap in the backup scripts):
+
+  - **Cloudflare R2** — $0.015/GB but zero egress; better if
+    restore drills happen frequently.
+  - **Hetzner Storage Box** — €3/mo per 1 TB, cheapest absolute,
+    but **same-region risk** when VPS is also Hetzner (regional
+    outage takes both down).
+  - **AWS S3 / Wasabi / DigitalOcean Spaces** — same S3 shape,
+    pick on operator preference.
+
+### 13.8 Sentry + PagerDuty wire
+
+**Sentry**: single project, environment tag (`SENTRY_ENVIRONMENT`
+env) splits prod / staging. DSN goes in `.env` on the host.
+Sentry transport is conditional on `SENTRY_DSN` being non-empty
+(Stage 11 C5). `sendDefaultPii: false` is **forced in our init
+code** (`packages/core/src/observability/sentry.ts`) — the Sentry
+wizard's onboarding snippet sets it to true, which would defeat
+our `beforeSend` PII guards. Operator override of this flag via
+env is intentionally NOT supported.
+
+**PagerDuty**: placeholder until the first incident drill.
+`ops/alertmanager/routes.yaml` ships intentionally-invalid
+`STAGE12_TODO_PAGERDUTY_INTEGRATION_KEY` + Slack webhook
+placeholders (Stage 11 C14). Production Alertmanager starts up
+green but PagerDuty deliveries fail-loud on first attempt — by
+design. Operator's first task once a PagerDuty service exists is
+the sed-replace recipe in `docs/server-setup.md §13`.
+
+### 13.9 Масштабирование
 
 Код stateless. Готовы:
-- Добавить ещё VPS → балансировщик.
-- Вынести БД на отдельные машины.
-- Перенести Postgres на Ubicloud / Neon.
 
-### 13.6 Seeds
+  - Добавить ещё VPS → балансировщик (Caddy supports `reverse_proxy`
+    across multiple upstreams across hosts — same config shape,
+    different upstream addrs).
+  - Вынести БД на отдельные машины (Postgres / ClickHouse have no
+    same-host coupling).
+  - Перенести Postgres на Ubicloud / Neon. Requires the connection
+    string change in `.env` only; `pg_dump` switches from `docker
+    exec` to direct `pg_dump` against the managed endpoint.
+
+Scaling decisions revisit during Stage 13 pilot if traffic or SLA
+demands them. Pre-scaling now is premature.
+
+### 13.10 Seeds
 
 Три уровня данных, три способа загрузки:
 
@@ -2661,10 +2895,143 @@ deferred decisions, and both are explicit Stage 12 inputs rather
 than Stage 11 carry-overs.
 
 ### Этап 12: Deployment
-- [ ] GitHub Actions.
-- [ ] Production docker-compose.
-- [ ] Cloudflare DNS.
-- [ ] Smoke-тест.
+
+Lock the operational shape: ship the production compose overlay,
+CI/CD pipeline, backup scripts, and the playbook that takes an
+operator from a fresh VPS to a working prod deployment. Closes the
+PagerDuty + Sentry wiring decisions deferred from Stage 11. See
+§13.1-§13.10 for the design + `docs/server-setup.md` for the
+operator playbook (already shipped during D1).
+
+- [x] D1: docs — this commit. §13 expanded from one-paragraph
+  stub into §13.1-§13.10 with full design (environment baseline
+  switched provider-agnostic, two-file compose overlay pattern,
+  Caddy + public-route table, CI/CD trunk-based flow + GH Actions
+  secret list, simple-recreate deploy + worker singleton invariant,
+  manual `.env` rationale, B2 + alternates, Sentry/PagerDuty wire).
+  §14 Stage 12 checklist (this). Operator playbook
+  `docs/server-setup.md` shipped as 3 docs commits during D1 phase
+  (`9e2384d` baseline, `5e27b1d` deploy + CI/CD decisions,
+  `a5413e2` provider-agnostic refactor). **PAUSE after D1** —
+  scope decisions are large; verify alignment before C1.
+- [ ] C1: Production compose overlay + Caddy assets +
+  `ops/scripts/` shell wrappers.
+  - `docker-compose.prod.yml` per §13.2: `gateway: replicas: 2`,
+    strip host port mappings from DB / Redis / CH / Prometheus /
+    Alertmanager / Grafana, add `caddy` service with 80+443.
+  - `ops/caddy/Caddyfile` per §13.3: `api.<domain>` reverse_proxy
+    with active health checks, `grafana.<domain>` with basic auth,
+    `respond @metrics 404` edge block.
+  - `ops/scripts/up.sh`, `down.sh`, `deploy.sh` per §13.4 — the
+    long compose-command shorthand. Idempotent.
+  - **No tests** — pure infra config. Validation via `docker compose
+    -f ... -f ... config --quiet` in CI (added in C2) + manual
+    smoke during C5 first prod deploy.
+- [ ] C2: GitHub Actions workflows.
+  - `.github/workflows/ci.yml`: PR-gated lint + tsc + test with
+    real Postgres + Redis + CH services via the dev compose file.
+    Required check on `main`. Live tests stay skipped (env vars
+    not provided).
+  - `.github/workflows/deploy.yml`: build → push to ghcr → ssh
+    deploy. Triggered on push-to-main. Uses `PROD_HOST`,
+    `PROD_SSH_KEY`, `GHCR_TOKEN` repo secrets.
+  - `Dockerfile` review for prod readiness — multi-stage build,
+    non-root user, `pnpm prune --prod` to strip dev dependencies.
+  - **~3 smoke tests** (workflow validation via `act` or
+    dry-run): PR workflow runs vitest matrix, deploy workflow
+    builds image without pushing.
+- [ ] C3: Close TODO #6 area — `/health/ready` completeness probe.
+  Stage 11 deferred this (decision D in §11 closed-before-C1).
+  Probe DB ping + Redis PING + ClickHouse ping with per-probe
+  100ms timeout; OK = 200, ANY fail = 503 with structured body
+  listing failing dependencies. Caddy switches `health_uri` from
+  `/health` to `/health/ready` once shipped (Caddyfile edit).
+  **~6 integration tests**: all-healthy → 200, one-down per
+  dependency → 503 + correct body, timeout → 503 (not hang).
+- [ ] C4: Backup automation.
+  - `ops/scripts/backup-pg.sh` per §13.7 — pg_dump | gzip |
+    rclone copy.
+  - ClickHouse S3-typed disk config (compose overlay change +
+    CH config XML mounted as a volume).
+  - `ops/scripts/backup-ch.sh` — `clickhouse-client` BACKUP
+    command + rclone copy.
+  - cron entries documented (already in `docs/server-setup.md
+    §11.5` — verify alignment).
+  - Monthly restore-drill recipe in `docs/operator-runbook.md`
+    (new section).
+  - **No tests** — backup scripts are smoke-tested manually
+    during C5. CI-runnable test would require an actual B2 bucket
+    + credentials, deferred until pilot.
+- [ ] C5: First production deploy.
+  - Pick the domain (closes §14 open question).
+  - Operator runs through `docs/server-setup.md §1-§16` end-to-
+    end on the target VPS.
+  - C5 closure = smoke checklist (`§16`) all green: TLS cert
+    issued, `/health` returns 200, Sentry receives a synthetic
+    error, Prometheus targets show `up`, Grafana dashboards load,
+    Alertmanager loads routes, B2 backup script succeeds once
+    against a real bucket.
+  - **No code** — operator action + checklist sign-off. Output
+    is the smoke-checklist results pasted into the closure doc.
+  - **PAUSE after C5** — first prod deploy is the largest
+    integration moment in the project. Verify before C6 onboards
+    real pilot traffic.
+- [ ] C6: Pilot project onboarding doc + first prod project.
+  - `docs/operator-runbook.md` new section: "Adding a production
+    project". SQL insert into `projects` table, then `pnpm
+    create-api-key`, then hand-off the plaintext key to the
+    project operator via 1Password share (or equivalent secure
+    channel).
+  - Closes the §13.10 / §14 open item about Cleaner Pro insertion.
+  - The CLI itself already exists (Stage 8 C-step). Doc captures
+    the operator workflow + invariants (e.g. plaintext shown
+    ONCE, name uniqueness, Firebase project_id binding for
+    Firebase-auth projects).
+  - **No tests** — docs only.
+- [ ] C7: Closure docs — §14 Stage 12 marked done, Stage 12
+  closure report (what shipped, plan-vs-reality matrix, beyond-
+  plan deliverables, ready-for-Stage-13 handoff). `.env.example`
+  audit (verify all prod-needed vars are present + documented;
+  add any operator-surfaced gaps from C5). Inventory of TODOs
+  created during Stage 12 + their triggers.
+
+- **Не в Stage 12**: rolling-restart deploy (TODO #45 — triggers
+  documented), SOPS/Vault secrets (decision C in §13.6), staging
+  environment (§13.1), per-environment Sentry projects (single-
+  project + env-tag picked in D1), monitoring exposure via
+  hostname routing (operator ssh-tunnel is fine for pilot), CDN
+  / DDoS protection (Cloudflare orange-cloud — future TODO when
+  trigger fires), Postgres failover / replication (single-instance
+  on the same VPS for MVP; migrate to Ubicloud/Neon if needed —
+  §13.9).
+- **Закрытые до старта C1 решения** (these are the D1 design
+  pins; changing them after C1 requires a new D-pause):
+  - A. **Single VPS, provider-agnostic** (§13.1). Hetzner CPX31
+    is the reference plan; operator's existing VPS works if it
+    meets the spec.
+  - B. **Caddy + auto-LE** as the reverse proxy (§13.3). Not
+    nginx + certbot.
+  - C. **Cloudflare optional** — DNS may live at any provider;
+    Cloudflare is documented as 4B in the playbook, not 4A.
+  - D. **Backblaze B2 default backup target** (§13.7). R2,
+    Hetzner Storage Box, S3/Wasabi documented as alternates.
+  - E. **`.env` on host, manually edited via SSH** (§13.6). Not
+    SOPS, not Vault, not CI-injected.
+  - F. **Single Sentry project + env tag** (§13.8). Not per-env
+    projects.
+  - G. **PagerDuty placeholder** (§13.8). Operator wires real
+    integration key on first incident drill, not as part of
+    Stage 12 ship.
+  - H. **Simple recreate deploy** (§13.5). 5-10s downtime
+    accepted at pilot scale. Rolling restart deferred to TODO
+    #45 with explicit triggers.
+  - I. **Worker singleton** (`replicas: 1`, §13.5). No
+    distributed lock layer; multi-worker is Stage 14+ work.
+  - J. **PR-checks + push-to-main auto-deploy** (§13.4). Not
+    tag-gated, not manual-only.
+  - K. **/metrics blocked at edge** (Caddy `respond @metrics
+    404`). App-layer keeps `/metrics` unauthenticated so
+    Prometheus scrapes from inside the docker network.
 
 ### Этап 13: Pilot
 - [ ] Подключить Cleaner Pro.
