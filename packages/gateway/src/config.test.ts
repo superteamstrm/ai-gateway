@@ -153,5 +153,15 @@ describe('loadConfig', () => {
       const config = loadConfig({ ...VALID, GIT_SHA: 'abc1234' });
       expect(config.GIT_SHA).toBe('abc1234');
     });
+
+    // Empty string must coerce to undefined (preprocess), NOT trigger
+    // .min(1) rejection. The compose-prod overlay's GIT_SHA env-var
+    // substitutes empty string when the operator's shell doesn't set
+    // GIT_SHA (manual deploys). Without preprocess, the container
+    // crash-loops at boot. C2.2 regression test (review pass 6 B.B-1).
+    it('GIT_SHA empty string coerces to undefined, does not throw', () => {
+      const config = loadConfig({ ...VALID, GIT_SHA: '' });
+      expect(config.GIT_SHA).toBeUndefined();
+    });
   });
 });

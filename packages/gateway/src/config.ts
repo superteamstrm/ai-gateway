@@ -65,7 +65,14 @@ const ConfigSchema = z.object({
     .transform((v) => v === '1' || v === 'true'),
   SENTRY_DSN: z.string().optional(),
   SENTRY_ENVIRONMENT: z.enum(['development', 'staging', 'production', 'test']).optional(),
-  GIT_SHA: z.string().min(1).optional(),
+  // Preprocess empty-string → undefined BEFORE Zod sees the value.
+  // Compose's `${GIT_SHA:-}` substitution produces an empty string
+  // when the operator's shell doesn't set GIT_SHA (manual deploys —
+  // CI deploys always have `github.sha`). Without the preprocess,
+  // `.min(1).optional()` rejects empty string (optional() only
+  // catches undefined) → ValidationError at boot → container crash
+  // loop. C2.2 fix for review pass 6 B.B-1.
+  GIT_SHA: z.preprocess((v) => (v === '' ? undefined : v), z.string().min(1).optional()),
 });
 
 export type Config = z.infer<typeof ConfigSchema>;

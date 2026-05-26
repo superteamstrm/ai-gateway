@@ -155,7 +155,11 @@ const ConfigSchema = z.object({
     .transform((v) => v === '1' || v === 'true'),
   SENTRY_DSN: z.string().optional(),
   SENTRY_ENVIRONMENT: z.enum(['development', 'staging', 'production', 'test']).optional(),
-  GIT_SHA: z.string().min(1).optional(),
+  // Empty-string → undefined preprocess. See gateway's config.ts for
+  // the full rationale (Compose `${GIT_SHA:-}` substitution produces
+  // empty when GIT_SHA unset; `.min(1).optional()` rejects empty
+  // string → boot-time crash. C2.2 fix for review pass 6 B.B-1).
+  GIT_SHA: z.preprocess((v) => (v === '' ? undefined : v), z.string().min(1).optional()),
 });
 
 export type WorkerConfig = z.infer<typeof ConfigSchema>;

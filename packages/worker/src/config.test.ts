@@ -106,6 +106,21 @@ describe('loadWorkerConfig — defaults', () => {
       const config = loadWorkerConfig({ ...REQUIRED_ENV, SENTRY_ENVIRONMENT: 'staging' });
       expect(config.SENTRY_ENVIRONMENT).toBe('staging');
     });
+
+    it('GIT_SHA accepted when non-empty', () => {
+      const config = loadWorkerConfig({ ...REQUIRED_ENV, GIT_SHA: 'abc1234' });
+      expect(config.GIT_SHA).toBe('abc1234');
+    });
+
+    // Empty string must coerce to undefined (preprocess), NOT trigger
+    // .min(1) rejection. The compose-prod overlay's GIT_SHA env-var
+    // substitutes empty string when the operator's shell doesn't set
+    // GIT_SHA (manual deploys). Without preprocess, the worker
+    // crash-loops at boot. C2.2 regression test (review pass 6 B.B-1).
+    it('GIT_SHA empty string coerces to undefined, does not throw', () => {
+      const config = loadWorkerConfig({ ...REQUIRED_ENV, GIT_SHA: '' });
+      expect(config.GIT_SHA).toBeUndefined();
+    });
   });
 
   it('NODE_ENV defaults to development; LOG_LEVEL defaults to info', () => {

@@ -54,12 +54,15 @@ services:
       REDIS_URL: null
       CLICKHOUSE_URL: null
       # Sentry release tagging — `:-` fallback (NOT `:?`) because
-      # manual operator deploys may not set GIT_SHA and that's fine:
-      # Sentry just drops to "no release". CI deploys (deploy.yml)
-      # forward `${{ github.sha }}` so events group per commit.
-      # Without this line, Compose doesn't auto-forward shell env vars
-      # to container env — Sentry releases would never tag despite
-      # the Stage 11 C5 wiring being correct on the app side.
+      # manual operator deploys may not set GIT_SHA. Compose
+      # substitutes empty string when unset; the gateway+worker
+      # config schemas use `z.preprocess` to coerce empty → undefined
+      # BEFORE Zod validates (C2.2 fix for review-pass-6 B.B-1:
+      # `.min(1).optional()` alone would reject empty string and
+      # crash the container at boot). When undefined, Sentry init
+      # drops the `release:` field — events still flow, just not
+      # grouped per commit. CI deploys (deploy.yml) forward
+      # `${{ github.sha }}` so events DO group per commit there.
       GIT_SHA: ${GIT_SHA:-}
     # Caddy depends on this being healthy before it starts sending
     # traffic — avoids the "first 30s of post-boot 502" window.

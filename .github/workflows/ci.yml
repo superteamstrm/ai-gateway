@@ -119,9 +119,11 @@ jobs:
 
       # No actions/setup-node + no `pnpm install` — every `pnpm test:*`
       # script below shells straight out to `docker run ...` and needs
-      # only the `pnpm` binary (to read package.json) + docker on the
-      # runner (pre-installed on ubuntu-latest). Adding setup-node
-      # would burn ~10s for zero benefit (review pass 5 H-3).
+      # only `pnpm` (to read package.json scripts) + docker (to run
+      # the linters). Node 22 + docker are pre-installed on
+      # ubuntu-latest; pnpm itself is a Node script and inherits the
+      # runner's Node. Adding setup-node would burn ~10s for zero
+      # benefit (review pass 5 H-3, clarified review pass 6 B.B-4).
 
       - name: Prometheus rules — promtool check + test
         run: pnpm test:rules
