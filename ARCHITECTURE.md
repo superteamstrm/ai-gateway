@@ -3028,7 +3028,7 @@ operator playbook (already shipped during D1).
     Catches YAML structure errors + common action-misuse patterns.
     End-to-end smoke (real CI run, real deploy) deferred to C5
     first-deploy verification.
-- [ ] C3: Implement `/health/ready` completeness probe (Stage 12
+- [x] C3: Implement `/health/ready` completeness probe (Stage 12
   D1.1 deleted the Stage 11 no-op stub; this C-step is the *new*
   endpoint, not a "replace"). Closes Stage 11 deferred decision D.
   Probe DB ping + Redis PING + ClickHouse ping with per-probe

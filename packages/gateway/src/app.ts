@@ -4,6 +4,7 @@ import type {
   MetricsRecorder,
   QueueService,
   RateLimitService,
+  ReadinessProbe,
   StatsService,
   StorageProvider,
 } from '@ai-gateway/core';
@@ -110,6 +111,15 @@ export interface AppOptions {
    * env-driven from `loadConfig()`.
    */
   metricsRegistry?: MetricsRegistry;
+  /**
+   * Stage 12 C3 — readiness probe. When provided, `GET /health/ready`
+   * is registered and runs the probe per request (200 if all deps OK,
+   * 503 with diagnostic body otherwise). When omitted, /health/ready
+   * is NOT registered (Fastify returns 404). Production di.ts wires
+   * a real probe against Postgres / Redis / ClickHouse; tests can
+   * pass a stub probe that returns canned `ReadinessResult` values.
+   */
+  readinessProbe?: ReadinessProbe;
 }
 
 const defaultLoggerOptions: FastifyServerOptions['logger'] = {
@@ -124,7 +134,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
   });
 
   await app.register(errorHandlerPlugin);
-  await registerHealthRoutes(app);
+  await registerHealthRoutes(app, { readinessProbe: options.readinessProbe });
 
   // `/metrics` mounts OUTSIDE the `/v1` scope so the auth + rate-limit
   // plugins below do NOT apply (same exemption as `/health`). Stage 12

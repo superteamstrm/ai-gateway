@@ -46,6 +46,17 @@ const ConfigSchema = z.object({
   REDIS_URL: z.string().url('REDIS_URL must be a valid URL'),
 
   /**
+   * Connection string for ClickHouse. Required since Stage 12 C3
+   * for the readiness probe (`GET /health/ready`). Pre-C3 the
+   * gateway didn't need a CH client directly — stats read paths
+   * lived in `core/repositories/stats-repo` constructed in tests
+   * with an injected client. C3 adds a long-lived gateway-owned CH
+   * client used by the probe AND available for future stats route
+   * wiring.
+   */
+  CLICKHOUSE_URL: z.string().url('CLICKHOUSE_URL must be a valid URL'),
+
+  /**
    * Stage 11 observability switches.
    *
    * `PROMETHEUS_METRICS=1` swaps `createPinoMetricsRecorder` for

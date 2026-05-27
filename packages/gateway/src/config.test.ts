@@ -6,6 +6,8 @@ const VALID = {
   FAL_API_KEY: 'key-id:secret',
   POSTGRES_URL: 'postgres://gateway:gateway@localhost:5432/gateway',
   REDIS_URL: 'redis://localhost:6379/0',
+  // Stage 12 C3 — required for the readiness probe + future stats wiring.
+  CLICKHOUSE_URL: 'http://gateway:gateway@localhost:8123/gateway',
 };
 
 describe('loadConfig', () => {
@@ -32,7 +34,11 @@ describe('loadConfig', () => {
 
     it('error message identifies FAL_API_KEY as the failing field', () => {
       try {
-        loadConfig({ POSTGRES_URL: VALID.POSTGRES_URL, REDIS_URL: VALID.REDIS_URL });
+        loadConfig({
+          POSTGRES_URL: VALID.POSTGRES_URL,
+          REDIS_URL: VALID.REDIS_URL,
+          CLICKHOUSE_URL: VALID.CLICKHOUSE_URL,
+        });
         expect.fail('expected throw');
       } catch (err) {
         expect(err).toBeInstanceOf(ValidationError);
@@ -41,7 +47,7 @@ describe('loadConfig', () => {
     });
   });
 
-  describe('POSTGRES_URL / REDIS_URL (mandatory)', () => {
+  describe('POSTGRES_URL / REDIS_URL / CLICKHOUSE_URL (mandatory)', () => {
     it('rejects missing POSTGRES_URL', () => {
       const { POSTGRES_URL: _, ...rest } = VALID;
       expect(() => loadConfig(rest)).toThrow(ValidationError);
@@ -52,12 +58,21 @@ describe('loadConfig', () => {
       expect(() => loadConfig(rest)).toThrow(ValidationError);
     });
 
+    it('rejects missing CLICKHOUSE_URL', () => {
+      const { CLICKHOUSE_URL: _, ...rest } = VALID;
+      expect(() => loadConfig(rest)).toThrow(ValidationError);
+    });
+
     it('rejects POSTGRES_URL that is not a valid URL', () => {
       expect(() => loadConfig({ ...VALID, POSTGRES_URL: 'not-a-url' })).toThrow(ValidationError);
     });
 
     it('rejects REDIS_URL that is not a valid URL', () => {
       expect(() => loadConfig({ ...VALID, REDIS_URL: 'not-a-url' })).toThrow(ValidationError);
+    });
+
+    it('rejects CLICKHOUSE_URL that is not a valid URL', () => {
+      expect(() => loadConfig({ ...VALID, CLICKHOUSE_URL: 'not-a-url' })).toThrow(ValidationError);
     });
   });
 

@@ -10,10 +10,12 @@ import {
   RateLimitService,
   type SentryHandle,
   createApiKeysRepo,
+  createClickHouseClient,
   createDbClient,
   createPinoMetricsRecorder,
   createProjectsRepo,
   createPrometheusMetricsRecorder,
+  createReadinessProbe,
   createRedisClient,
   createRedisStorageTokenCache,
   createRequestsRepo,
@@ -106,6 +108,30 @@ export function buildAppFromConfig(config: Config): BuiltApp {
   // ---- 4) Infrastructure clients ------------------------------------
   const db = createDbClient({ connectionString: config.POSTGRES_URL, schema });
   const redis = createRedisClient({ url: config.REDIS_URL });
+  // Long-lived ClickHouse client. Used today by the readiness probe
+  // (Stage 12 C3); future stats route wiring will share this same
+  // connection. Closed alongside db + redis during shutdown.
+  const clickhouse = createClickHouseClient({ url: config.CLICKHOUSE_URL });
+
+  // Readiness probe — sees one canned query against each dep.
+  // `pool.query('SELECT 1')`: cheapest Postgres roundtrip; runs
+  //   against the gateway role (same role we use for business reads),
+  //   so it surfaces auth + connectivity issues both.
+  // `redis.ping()`: standard ioredis health probe.
+  // `clickhouse.client.ping()`: @clickhouse/client built-in health
+  //   probe (issues `GET /ping` to the CH HTTP endpoint).
+  // Per-probe 100ms timeout owned by createReadinessProbe.
+  const readinessProbe = createReadinessProbe({
+    postgres: async () => {
+      await db.pool.query('SELECT 1');
+    },
+    redis: async () => {
+      await redis.ping();
+    },
+    clickhouse: async () => {
+      await clickhouse.client.ping();
+    },
+  });
 
   const projectsRepo = createProjectsRepo(db);
   const apiKeysRepo = createApiKeysRepo(db);
@@ -142,6 +168,7 @@ export function buildAppFromConfig(config: Config): BuiltApp {
       lifecycle: { db, redis },
       metrics,
       metricsRegistry,
+      readinessProbe,
     },
     sentry,
     close: async () => {
@@ -171,7 +198,7 @@ export function buildAppFromConfig(config: Config): BuiltApp {
       // listener tears down (so Sentry's outbound HTTP can drain on
       // the same network).
       await sentry.close(2000);
-      await Promise.allSettled([redis.quit(), db.close()]);
+      await Promise.allSettled([redis.quit(), db.close(), clickhouse.close()]);
     },
   };
 }

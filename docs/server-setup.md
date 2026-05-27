@@ -212,7 +212,10 @@ api.<TBD>.tld {
     # Caddy still health-checks actively so a dead gateway is
     # detected within `health_interval`.
     reverse_proxy gateway:3000 {
-        health_uri /health
+        # Stage 12 C3: /health/ready probes DB + Redis + ClickHouse.
+        # Caddy pulls gateway from rotation if ANY dep is down, not
+        # just on gateway process death.
+        health_uri /health/ready
         health_interval 5s
         health_timeout 2s
         health_status 200
@@ -251,13 +254,12 @@ grafana.<TBD>.tld {
   IPs. No Caddyfile change needed to go multi-replica; only the
   deploy script changes. (Earlier drafts had `gateway1:3000
   gateway2:3000`, which would not have worked under plain Compose.)
-- `health_uri /health` (not `/health/ready`) — Stage 11 deferred the
-  full ready-check (DB + Redis + CH reachability) to Stage 12 C3.
-  Until `/health/ready` lands as a *real* probe, Caddy uses the
-  lightweight `/health`. Stage 12 D1.1 explicitly **deleted** the
-  Stage 11 stub that returned `{status:'ready'}` regardless of DB
-  state — that stub was a silent fallback per CLAUDE.md §5.3.
-  Switch this line to `/health/ready` only after C3 ships.
+- `health_uri /health/ready` — Stage 12 C3 ships the real readiness
+  probe (DB + Redis + ClickHouse reachability, 100ms per-dep
+  timeout). Caddy pulls gateway out of rotation if any dep is down,
+  not just on gateway process death. The lightweight `/health`
+  liveness route still exists for less-strict callers (e.g. uptime
+  pingers that don't need to know about DB outages).
 - `respond @metrics 404` blocks `/metrics` at the edge. Defense in
   depth — the app doesn't auth `/metrics` (§11.6) but the edge does.
 

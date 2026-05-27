@@ -68,8 +68,13 @@ services:
     # traffic — avoids the "first 30s of post-boot 502" window.
     # node:22-alpine includes busybox `wget`; if the Dockerfile ever
     # switches base, this command needs to follow.
+    #
+    # /health/ready (Stage 12 C3) — Compose considers the container
+    # healthy only when DB + Redis + ClickHouse all respond. Matches
+    # what Caddy itself checks (Caddyfile health_uri), so dependency
+    # ordering reflects reality. start_period: 30s covers boot grace.
     healthcheck:
-      test: ['CMD', 'wget', '--no-verbose', '--tries=1', '--spider', 'http://127.0.0.1:3000/health']
+      test: ['CMD', 'wget', '--no-verbose', '--tries=1', '--spider', 'http://127.0.0.1:3000/health/ready']
       interval: 5s
       timeout: 3s
       retries: 10

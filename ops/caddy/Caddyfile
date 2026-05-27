@@ -54,7 +54,15 @@
 	# TODO #45 the second replica keeps serving while the first
 	# recycles.
 	reverse_proxy gateway:3000 {
-		health_uri /health
+		# /health/ready (Stage 12 C3) — Caddy pulls gateway out of
+		# rotation if ANY of Postgres / Redis / ClickHouse is down,
+		# not just if the gateway process is alive (/health). With a
+		# single upstream today, "unhealthy" → 502 to clients; once
+		# TODO #45 lands rolling deploys, the second replica keeps
+		# serving while the unhealthy one recycles. health_timeout 2s
+		# is comfortably > the readiness probe's 100ms per-dep
+		# timeout (worst-case 300ms parallel).
+		health_uri /health/ready
 		health_interval 5s
 		health_timeout 2s
 		health_status 200
