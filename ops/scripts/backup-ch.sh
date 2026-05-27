@@ -39,13 +39,18 @@ cd /opt/ai-gateway
 	exit 1
 }
 
-# Grep-extract per C1.1 B-2 (no `source .env`).
+# Grep-extract per C1.1 B-2 (no `source .env`). `|| true` at the
+# tail is load-bearing: under `set -euo pipefail`, an absent key
+# makes grep exit 1 → pipefail kills the script SILENTLY before
+# the caller's `:?` env-guard fires (C4.1 review pass 9 C-1).
+# With `|| true`, an absent key returns empty string and the
+# caller's `:?` reports it with an actionable message.
 extract_env() {
 	local key="$1"
 	grep -E "^${key}=" .env | tail -n1 | cut -d= -f2- \
 		| sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
 		      -e 's/^"//' -e 's/"$//' \
-		      -e "s/^'//" -e "s/'\$//"
+		      -e "s/^'//" -e "s/'\$//" || true
 }
 
 B2_BACKUP_BUCKET=$(extract_env B2_BACKUP_BUCKET)
@@ -62,13 +67,21 @@ STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 # Full S3 URL — CH builds the path itself. B2's S3-compat endpoint
 # uses the pattern `<endpoint>/<bucket>/<key>` (NOT the AWS
 # region-scoped `<bucket>.s3.<region>.amazonaws.com` form).
-S3_URL="${B2_ENDPOINT%/}/${B2_BACKUP_BUCKET}/clickhouse/gateway-${STAMP}.zip"
+# Object name `ch-${STAMP}.zip` mirrors `pg-${STAMP}.sql.gz` —
+# tech-name consistency makes `rclone ls` output scannable.
+S3_URL="${B2_ENDPOINT%/}/${B2_BACKUP_BUCKET}/clickhouse/ch-${STAMP}.zip"
 
 echo "[backup-ch] BACKUP DATABASE gateway → ${S3_URL}"
 
 # Heredoc piped via stdin — keeps secrets off the command line.
 # `docker exec -i` is required for stdin to reach the container.
-docker exec -i ai-gateway-clickhouse clickhouse-client <<SQL
+# Explicit 600s receive/send timeouts: default is 300s which is too
+# tight for ~2 GB transfer on a 100 Mbit upstream. 600s is comfortably
+# > p95 backup time. CLAUDE.md §10.3 spirit — every external call
+# has a transport-level cap to prevent cron-stuck jobs (C4.1 review
+# pass 9 H-4).
+docker exec -i ai-gateway-clickhouse clickhouse-client \
+	--receive_timeout 600 --send_timeout 600 <<SQL
 BACKUP DATABASE gateway
 TO S3('${S3_URL}', '${B2_ACCESS_KEY_ID}', '${B2_APPLICATION_KEY}')
 SQL

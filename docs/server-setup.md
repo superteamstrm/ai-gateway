@@ -643,10 +643,22 @@ rclone copy "b2:ai-gateway-backups/postgres/pg-YYYYMMDDTHHMMSSZ.sql.gz" /tmp/
 
 # Restore into a scratch container.
 docker run -d --name scratch-pg -e POSTGRES_PASSWORD=scratch postgres:16-alpine
-sleep 5
+
+# Poll until pg accepts connections — first boot ~3-8s, fixed
+# `sleep 5` was tight under load (mirrors C4.1 H-1 fix for CH).
+for i in $(seq 1 30); do
+  docker exec scratch-pg pg_isready -U postgres >/dev/null 2>&1 && break
+  sleep 1
+done
+
+# Restore. `--no-owner` in backup-pg.sh means no ALTER OWNER lines,
+# so the drill no longer emits `ERROR: role "gateway" does not
+# exist` (C4.1 review pass 9 C-2). Restores into the `postgres`
+# default DB; tables land in `public` schema there.
 gunzip -c /tmp/pg-*.sql.gz | docker exec -i scratch-pg psql -U postgres
 
-# Sanity query.
+# Sanity query — `projects` is the smallest required table, so a
+# non-zero count means the dump roundtripped a real dataset.
 docker exec scratch-pg psql -U postgres -c "SELECT count(*) FROM projects;"
 
 # Cleanup.
@@ -664,11 +676,18 @@ B2_ENDPOINT=$(grep -E '^B2_ENDPOINT=' /opt/ai-gateway/.env | tail -n1 | cut -d= 
 B2_BACKUP_BUCKET=$(grep -E '^B2_BACKUP_BUCKET=' /opt/ai-gateway/.env | tail -n1 | cut -d= -f2-)
 B2_ACCESS_KEY_ID=$(grep -E '^B2_ACCESS_KEY_ID=' /opt/ai-gateway/.env | tail -n1 | cut -d= -f2-)
 B2_APPLICATION_KEY=$(grep -E '^B2_APPLICATION_KEY=' /opt/ai-gateway/.env | tail -n1 | cut -d= -f2-)
-BACKUP_FILE=gateway-YYYYMMDDTHHMMSSZ.zip   # ← pick a known good
+BACKUP_FILE=ch-YYYYMMDDTHHMMSSZ.zip   # ← pick a known good
 
 # Spin up a scratch ClickHouse.
 docker run -d --name scratch-ch clickhouse/clickhouse-server:24-alpine
-sleep 10
+
+# Poll until CH accepts queries — first boot is 8-15s on commodity
+# hardware; fixed `sleep 10` was too tight per C4.1 review pass 9 H-1.
+# 30 attempts × 1s = 30s budget covers worst-case cold start.
+for i in $(seq 1 30); do
+  docker exec scratch-ch clickhouse-client --query 'SELECT 1' >/dev/null 2>&1 && break
+  sleep 1
+done
 
 # Restore from S3 — symmetric with the BACKUP TO S3 in backup-ch.sh.
 docker exec -i scratch-ch clickhouse-client <<SQL

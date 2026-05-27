@@ -34,11 +34,17 @@ cd /opt/ai-gateway
 	exit 1
 }
 
-# Grep-extract per C1.1 B-2 (no `source .env`).
+# Grep-extract per C1.1 B-2 (no `source .env`). The `|| true` at
+# the tail is load-bearing: under `set -euo pipefail`, an absent
+# key makes grep exit 1 → pipefail propagates → command
+# substitution returns non-zero → script exits silently BEFORE the
+# `:?` env-guard fires (C4.1 review pass 9 C-1). With `|| true`,
+# the pipeline returns empty string on miss and the `:?` reports
+# the missing var with an actionable message.
 B2_BACKUP_BUCKET=$(grep -E '^B2_BACKUP_BUCKET=' .env | tail -n1 | cut -d= -f2- \
 	| sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
 	      -e 's/^"//' -e 's/"$//' \
-	      -e "s/^'//" -e "s/'\$//")
+	      -e "s/^'//" -e "s/'\$//" || true)
 : "${B2_BACKUP_BUCKET:?must be set in /opt/ai-gateway/.env (e.g. ai-gateway-backups)}"
 
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
@@ -51,7 +57,14 @@ echo "[backup-pg] streaming pg_dump → gzip → ${DEST}"
 # silently swallowed by rclone's success exit. POSIX gives
 # `set -o pipefail` first-class status under `set -eo pipefail`
 # (already in `set -euo pipefail` above).
-docker exec ai-gateway-postgres pg_dump -U gateway gateway \
+# `--no-owner` omits `ALTER TABLE ... OWNER TO gateway` lines. The
+# monthly restore drill (docs/server-setup.md §11.6) restores into a
+# scratch postgres container that has NO `gateway` role, so the
+# OWNER lines would emit `ERROR: role "gateway" does not exist`
+# during restore — a false-positive that operators misread as drill
+# failure (C4.1 review pass 9 C-2). Ownership is recreated by
+# migrations anyway when we restore into the real prod role.
+docker exec ai-gateway-postgres pg_dump --no-owner -U gateway gateway \
 	| gzip -c \
 	| rclone rcat "$DEST"
 

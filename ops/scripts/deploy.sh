@@ -63,10 +63,16 @@ if [[ -z "${PROD_API_URL:-}" ]]; then
 	# trailing space in .env would otherwise burn 60s of retries
 	# against `https://api.example.com   /health` and the trailing
 	# whitespace is easy to miss in terminal output (C1.1 review M-1).
+	# `|| true` at the tail is load-bearing: under `set -euo pipefail`,
+	# an absent `PROD_API_URL=` line makes grep exit 1 → pipefail kills
+	# the script SILENTLY before the `:?` env-guard below fires (C4.1
+	# review pass 9 C-1, also caught in backup-pg.sh / backup-ch.sh).
+	# With `|| true`, the absent-key case returns empty string and the
+	# `:?` reports it with an actionable message.
 	PROD_API_URL=$(grep -E '^PROD_API_URL=' .env | tail -n1 | cut -d= -f2- \
 		| sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
 		      -e 's/^"//' -e 's/"$//' \
-		      -e "s/^'//" -e "s/'\$//")
+		      -e "s/^'//" -e "s/'\$//" || true)
 	export PROD_API_URL
 fi
 
