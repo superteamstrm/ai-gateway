@@ -1103,7 +1103,7 @@ should bring it back into scope.
   this is operationally invisible — the cost-of-fix > cost-of-
   current-state until traffic grows or SLA tightens.
 
-## #46 ClickHouse backup strategy — pick ONE of `BACKUP TO S3` direct vs `clickhouse-backup` CLI
+## #46 [DONE C4] ClickHouse backup strategy — picked (a) `BACKUP TO S3` direct
 
 - **Now**: Stage 12 D1.1 narrows §13.7 + `docs/server-setup.md §11.4`
   to "pick one" but does NOT pick. C4 in §14 Stage 12 ships the
@@ -1133,6 +1133,18 @@ should bring it back into scope.
     pulling it as a sidecar is low-risk.
 - **Current impact**: zero pre-pilot (no backups running). Becomes
   blocking when C4 lands.
+- **Resolution (Stage 12 C4)**: picked **(a) `BACKUP TO S3` direct**
+  rather than the original recommendation (b). Two reasons changed
+  the call:
+  - At pilot scale (~2 GB/mo CH growth), the "clearer error
+    attribution" benefit of (b) is theoretical — both dump and
+    upload land in the same operator's debugging session anyway.
+  - The "single failure surface" of (a) ALSO simplifies
+    operational reasoning. CH server logs are the canonical place
+    to look on backup failure, no separate `clickhouse-backup`
+    process to track.
+  Shipped in `ops/scripts/backup-ch.sh`. Heredoc-piped query keeps
+  B2 credentials off `ps aux`. §13.7 documents the rationale.
 
 ## #47 Cloudflare orange-cloud proxy + origin-cert + Real IP
 

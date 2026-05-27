@@ -2050,11 +2050,24 @@ pattern). Reference / setup walked through in
     streamed direct to B2 (no `/tmp` staging — multi-GB dumps would
     exhaust the 8 GB box's tmpfs). Retention 30 days via B2
     lifecycle rule.
-  - **ClickHouse**: C4 picks ONE of two approaches and ships only
-    that one (the original draft mixed both, see TODO #46):
-    either (a) `BACKUP TO S3(...)` direct, no rclone copy, or
-    (b) `clickhouse-backup` CLI tool that handles both the dump
-    and the S3 upload. Weekly at 04:00 UTC Sunday. Retention same.
+  - **ClickHouse**: C4 picks **option (a) `BACKUP TO S3(...)` direct**
+    (closes TODO #46). CH writes the .zip artifact straight to B2 via
+    a per-statement S3 URL + B2 credentials — no rclone, no local
+    staging on the host. Weekly at 04:00 UTC Sunday. Retention 30
+    days via B2 lifecycle rule.
+    Rationale:
+    - Native CH feature; no extra binary (`clickhouse-backup` CLI)
+      to install + maintain inside or alongside the CH container.
+    - Single failure surface: dump + upload errors land in CH
+      server logs, not split across two tooling layers.
+    - Pilot scale (~2 GB/month CH growth) doesn't need
+      `clickhouse-backup`'s incremental / differential support;
+      weekly full snapshot is fine.
+    - Credentials passed via heredoc-piped query (not command-line
+      args) so they don't appear in `ps aux` output. They DO land
+      in CH's query log if `query_log` is enabled — acceptable for
+      pilot (operator-only host access; query log not externally
+      shipped).
   - **Restore drill**: monthly, by hand. Pull yesterday's pg
     backup, restore into a scratch container, run a count(*) on
     `projects`. A backup that hasn't been restored is wishful
@@ -3039,7 +3052,7 @@ operator playbook (already shipped during D1).
   `service_healthy` dependency has something to wait on).
   **~6 integration tests**: all-healthy → 200, one-down per
   dependency → 503 + correct body, timeout → 503 (not hang).
-- [ ] C4: Backup automation.
+- [x] C4: Backup automation.
   - `ops/scripts/backup-pg.sh` per §13.7 — `pg_dump | gzip |
     rclone rcat` (streaming, no `/tmp` staging — avoids OOM on
     multi-GB dumps against tmpfs).

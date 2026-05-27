@@ -540,6 +540,38 @@ not user-facing data loss.
 
 ---
 
+## Monthly backup restore drill
+
+A backup that has not been restored is wishful thinking. Run BOTH
+the Postgres + ClickHouse restore drills on the 1st of every
+month. Log the result here (one line: date + Pg-OK/Pg-FAIL +
+CH-OK/CH-FAIL + restored-row-counts).
+
+Recipes live in `docs/server-setup.md §11.6`:
+
+  - **Postgres**: pull yesterday's `pg-YYYYMMDDTHHMMSSZ.sql.gz`
+    via rclone, restore into a scratch `postgres:16-alpine`
+    container, assert `SELECT count(*) FROM projects > 0`.
+  - **ClickHouse**: spin up a scratch `clickhouse-server:24-alpine`,
+    `RESTORE DATABASE gateway FROM S3(...)` directly (symmetric
+    with `BACKUP TO S3` per Stage 12 C4 / TODO #46), assert
+    `SELECT count(*) FROM gateway.request_events > 0`.
+
+**Trigger to escalate**:
+  - Restore fails → investigate immediately. Backups may have
+    been corrupted (silent rclone error, B2 retention misfire,
+    pg_dump truncation). Roll forward from the next-oldest known-
+    good snapshot AND open an incident for the corrupted chain.
+  - `request_events` row count drops vs. last month's drill (with
+    similar traffic) → silent data loss in the backup pipeline.
+    Same escalation path.
+
+**Operator drill log** (oldest at top — append-only):
+
+| Date (UTC) | Pg result | CH result | Pg rows (projects) | CH rows (request_events) | Notes |
+|---|---|---|---|---|---|
+| _first entry will land on the 1st of the month after pilot launch_ | | | | | |
+
 ## Cross-references
 
 - `ARCHITECTURE.md` §8.1 — pricing manual workflow design

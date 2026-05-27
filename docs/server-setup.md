@@ -572,45 +572,48 @@ rclone lsd b2:
 
 ### 11.3 Daily Postgres backup
 
-`/opt/ai-gateway/ops/scripts/backup-pg.sh`:
+Stage 12 C4 shipped this as the canonical artifact at
+`ops/scripts/backup-pg.sh` (referenced from cron in §11.5). Read
+the file in git for the live source. Outline:
 
-```bash
-#!/usr/bin/env bash
-set -euo pipefail
+  - Pre-condition: `[[ -f /opt/ai-gateway/.env ]]` — fail-loud if
+    missing.
+  - Grep-extract `B2_BACKUP_BUCKET` from `.env` (NOT `source .env`
+    — would mangle bcrypt hashes in other vars per C1.1 B-2).
+  - `pg_dump | gzip | rclone rcat b2:${BUCKET}/postgres/pg-${STAMP}.sql.gz`
+    — STREAMING. No `/tmp` staging (the 8 GB box's tmpfs cap would
+    OOM on multi-GB dumps).
+  - `set -o pipefail` propagates pg_dump errors so rclone-success
+    doesn't mask a failed dump.
 
-STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-TMP=/tmp/pg-${STAMP}.sql.gz
-
-docker exec ai-gateway-postgres pg_dump -U gateway gateway \
-  | gzip -c \
-  > "$TMP"
-
-rclone copy "$TMP" "b2:ai-gateway-backups/postgres/" --progress
-rm "$TMP"
-
-# B2 lifecycle rule (§11.1) handles 30-day retention automatically.
-# If lifecycle is unset, uncomment:
-# rclone delete --min-age 30d "b2:ai-gateway-backups/postgres/"
-```
-
-Make executable: `chmod +x /opt/ai-gateway/ops/scripts/backup-pg.sh`.
+B2 lifecycle rule (§11.1) handles 30-day retention automatically.
 
 ### 11.4 Weekly ClickHouse backup
 
-Similar shape, using ClickHouse's `BACKUP` command pointed at an
-S3-typed disk. Detailed config is out of scope for this playbook
-(see ClickHouse `BACKUP` docs); MVP path is `clickhouse-backup`
-CLI tool for simplicity:
+Stage 12 C4 picks **option (a) `BACKUP TO S3(...)` direct** —
+ClickHouse writes the .zip artifact straight to B2 via the per-
+statement S3 URL + credentials. No rclone, no local staging.
+Decision rationale + alternatives evaluated in
+`ARCHITECTURE.md §13.7` (closes TODO #46).
 
-```bash
-# Inside the ClickHouse container, or via a sidecar.
-docker exec ai-gateway-clickhouse \
-  clickhouse-client --query "BACKUP DATABASE gateway TO Disk('backups', 'gateway-$(date +%Y%m%d).zip')"
-rclone copy /var/lib/clickhouse/backups/ b2:ai-gateway-backups/clickhouse/
-```
+Canonical artifact: `ops/scripts/backup-ch.sh`. Outline:
 
-(Wire the s3-typed disk in CH config first — see TODO #46 for the
-detailed compose-overlay change.)
+  - Pre-condition + grep-extract: `B2_BACKUP_BUCKET`, `B2_ENDPOINT`,
+    `B2_ACCESS_KEY_ID`, `B2_APPLICATION_KEY` from `.env`.
+  - Compose the full S3 URL:
+    `${B2_ENDPOINT}/${B2_BACKUP_BUCKET}/clickhouse/gateway-${STAMP}.zip`.
+  - Issue `BACKUP DATABASE gateway TO S3(...)` via
+    **stdin heredoc** to `clickhouse-client` — keeps credentials
+    off `ps aux` output. They DO appear in CH's `query_log` if
+    enabled — acceptable for pilot (operator-only host access;
+    query log not externally shipped).
+
+No staging on the host, so no `/var/lib/clickhouse/backups/`
+volume needed and no CH config XML to maintain. The trade-off vs
+option (b) `clickhouse-backup` CLI: less clear error attribution
+between "dump failed" and "upload failed" (both surface in CH
+server logs as one BACKUP statement failure). Pilot scale
+(~2 GB/month CH growth) doesn't need (b)'s incremental support.
 
 ### 11.5 Cron wiring
 
@@ -627,6 +630,12 @@ crontab -e
 ```
 
 ### 11.6 Monthly restore drill
+
+A backup that hasn't been restored is wishful thinking — run both
+drills below on the 1st of every month and log the result in the
+operator runbook.
+
+**Postgres restore drill:**
 
 ```bash
 # Pull yesterday's backup back down.
@@ -645,8 +654,37 @@ docker rm -f scratch-pg
 rm /tmp/pg-*.sql.gz
 ```
 
-A backup that hasn't been restored is wishful thinking — run this
-drill on the 1st of every month and log the result.
+**ClickHouse restore drill** (Stage 12 C4 adds this — Option-(a)
+`BACKUP TO S3` is symmetric with `RESTORE FROM S3`, no local
+artifact to copy):
+
+```bash
+# Read B2 credentials from .env. NOT `source` (per C1.1 B-2).
+B2_ENDPOINT=$(grep -E '^B2_ENDPOINT=' /opt/ai-gateway/.env | tail -n1 | cut -d= -f2-)
+B2_BACKUP_BUCKET=$(grep -E '^B2_BACKUP_BUCKET=' /opt/ai-gateway/.env | tail -n1 | cut -d= -f2-)
+B2_ACCESS_KEY_ID=$(grep -E '^B2_ACCESS_KEY_ID=' /opt/ai-gateway/.env | tail -n1 | cut -d= -f2-)
+B2_APPLICATION_KEY=$(grep -E '^B2_APPLICATION_KEY=' /opt/ai-gateway/.env | tail -n1 | cut -d= -f2-)
+BACKUP_FILE=gateway-YYYYMMDDTHHMMSSZ.zip   # ← pick a known good
+
+# Spin up a scratch ClickHouse.
+docker run -d --name scratch-ch clickhouse/clickhouse-server:24-alpine
+sleep 10
+
+# Restore from S3 — symmetric with the BACKUP TO S3 in backup-ch.sh.
+docker exec -i scratch-ch clickhouse-client <<SQL
+RESTORE DATABASE gateway
+FROM S3('${B2_ENDPOINT}/${B2_BACKUP_BUCKET}/clickhouse/${BACKUP_FILE}',
+        '${B2_ACCESS_KEY_ID}', '${B2_APPLICATION_KEY}')
+SQL
+
+# Sanity query — request_events is the largest table; count > 0
+# means the BACKUP roundtripped a real dataset.
+docker exec scratch-ch clickhouse-client --query \
+  "SELECT count(*) FROM gateway.request_events"
+
+# Cleanup.
+docker rm -f scratch-ch
+```
 
 ### 11.7 Alternate backup targets
 
