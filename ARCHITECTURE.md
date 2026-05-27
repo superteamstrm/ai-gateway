@@ -3087,7 +3087,7 @@ operator playbook (already shipped during D1).
   - **PAUSE after C5** — first prod deploy is the largest
     integration moment in the project. Verify before C6 onboards
     real pilot traffic.
-- [ ] C6: Pilot project onboarding doc + first prod project.
+- [x] C6: Pilot project onboarding doc + first prod project.
   - `docs/operator-runbook.md` new section: "Adding a production
     project". SQL insert into `projects` table, then `pnpm
     create-api-key`, then hand-off the plaintext key to the

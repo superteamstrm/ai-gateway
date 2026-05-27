@@ -968,9 +968,12 @@ If any step fails, STOP and investigate — do NOT proceed.
 - [ ] Alertmanager UI loads (only reachable via ssh tunnel until §13
       wires the receivers).
 - [ ] Backup script: run once by hand, verify R2 has the file.
-- [ ] First real project + API key created via
-      `docker compose run --rm gateway pnpm create-api-key`.
-      **Save the plaintext key from stdout — it is the ONE-TIME view.**
+- [ ] First real project + API key created — follow the full
+      onboarding recipe in `docs/operator-runbook.md` →
+      "Adding a production project". Two-step (SQL insert into
+      `projects` table + `pnpm create-api-key`); operator-runbook
+      also covers the secure-share hand-off recipe + project
+      shapes (Firebase-backed mobile vs. API-key-only backend).
 
 ---
 

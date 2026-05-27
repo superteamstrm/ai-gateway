@@ -10,6 +10,218 @@ Stage 10+; until then everything here is CLI + SQL.
 
 ---
 
+## Adding a production project (one-time per project)
+
+Stage 12 C6 documents how to onboard a new app/backend onto the
+gateway. Both shapes live in `projects` table (single source of
+truth); auth method is determined by whether `firebase_aud` is
+set:
+
+  - **Firebase-backed mobile** (e.g. Cleaner Pro pilot): set
+    `firebase_aud` to the Firebase project's JWT audience. The
+    gateway validates incoming JWTs against this claim; no API
+    key needed for the mobile clients.
+  - **Backend service** (server-to-server): leave `firebase_aud`
+    NULL. The service authenticates with an `agw_live_*` API
+    key created in step 2 below.
+
+A project can have BOTH — Firebase JWTs from the mobile clients
++ API key for the project's own backend cron jobs / admin scripts.
+Both auth paths land in the same `projects` row.
+
+### Pre-conditions
+
+- Prod stack is up (`docker compose ps` shows all services
+  healthy). If not, see `docs/server-setup.md §1-§16`.
+- Operator has SSH access to the prod host as the `deploy` user.
+- For Firebase-backed projects: the Firebase project ID is known
+  (the operator team gets it from the app team — it's the value
+  Firebase prints as "Project ID" in the console URL).
+
+### Step 1: Insert the `projects` row
+
+SSH to the prod host, then enter the postgres container:
+
+```bash
+ssh deploy@<server-ip>
+docker exec -it ai-gateway-postgres psql -U gateway -d gateway
+```
+
+For a Firebase-backed mobile project:
+
+```sql
+INSERT INTO projects (name, firebase_aud, status, rate_limit_rpm, notes)
+VALUES (
+  'cleaner-pro-prod',                      -- Project name (operator convention: kebab-case, env-suffixed)
+  'cleaner-pro-firebase-id',               -- Firebase project_id (becomes JWT `aud` claim)
+  'active',                                -- 'active' | 'disabled' — 'disabled' blocks all auth
+  60,                                      -- per-minute rate limit (NULL = system default)
+  'Pilot mobile app — onboarded YYYY-MM-DD by <operator>'
+)
+RETURNING id;
+```
+
+For a backend service (API-key-only):
+
+```sql
+INSERT INTO projects (name, firebase_aud, status, rate_limit_rpm, notes)
+VALUES (
+  'cleaner-pro-backend-prod',              -- distinct name from the mobile project even if same product
+  NULL,                                    -- NULL → no Firebase JWT path; API key only
+  'active',
+  300,                                     -- backend services usually need higher RPM than mobile
+  'Cron + admin scripts; key rotated quarterly'
+)
+RETURNING id;
+```
+
+The `RETURNING id` prints the UUID of the new row — **copy this
+UUID**; step 2 needs it. Then exit psql:
+
+```sql
+\q
+```
+
+### Step 2: Create the API key
+
+Run inside a one-shot gateway container — this picks up the
+docker-network DNS so `postgres:5432` / `redis:6379` resolve to
+the live services (the `.env`'s prod URLs use those hostnames):
+
+```bash
+cd /opt/ai-gateway
+docker compose -f docker-compose.yml -f docker-compose.prod.yml \
+  run --rm gateway pnpm create-api-key \
+    --project-id <UUID-from-step-1> \
+    --label 'mobile-app-v1' \
+    --env live
+```
+
+Running `pnpm create-api-key` directly on the HOST shell would
+fail because the host can't resolve `postgres` / `redis` — only
+the docker network can. The `run --rm gateway` form spins up a
+short-lived gateway container that exits after the CLI finishes.
+The prod overlay's env-null pattern (§13.2 ARCHITECTURE.md gotcha)
+ensures the operator's `.env` URLs win over the dev compose's
+hardcoded credentials.
+
+`--env live` produces an `agw_live_*` key (32 chars base62 after
+the prefix). `--env test` produces `agw_test_*` — use ONLY for
+non-prod tooling (the prefix isn't a security boundary; it's a
+"what is this for" hint).
+
+Output looks like:
+
+```
+API key created.
+
+  id:       <uuid>
+  prefix:   agw_live_AbCd1234EfGh5678
+  label:    mobile-app-v1
+  project:  <project-uuid>
+
+Plaintext (shown ONCE — store immediately):
+
+  agw_live_AbCd1234EfGh5678IjKl9012MnOp3456
+```
+
+**The plaintext is shown EXACTLY ONCE.** The database stores only
+a hash (per `ARCHITECTURE.md §2.4`). If you scroll past the
+output OR your terminal flushes the scrollback, you cannot
+recover the key — you'd need to create a new one and
+re-distribute. Operator workflow:
+
+1. Immediately copy the plaintext line.
+2. Paste into 1Password (or your team's password manager) as a
+   new item titled `<project-name>-api-key`. Include the
+   prefix in the title for searchability.
+3. Hand off to the project operator via the password manager's
+   **secure share** feature (1Password's "Share via link" with
+   24-hour expiry + view-once limit is the standard recipe).
+4. Verify the recipient can read it. Once confirmed, the share
+   link auto-expires.
+
+### Step 3 (Firebase-backed projects only): wire the mobile app
+
+The mobile app obtains a Firebase ID token via the Firebase
+client SDK (existing app code; no gateway-specific step here)
+and sends it on every request as `Authorization: Bearer <token>`.
+
+The gateway:
+1. Validates RS256 signature against Google's JWKS endpoint.
+2. Checks `aud` claim matches the `firebase_aud` we stored in
+   step 1.
+3. Caches the validation result in Redis until `exp`.
+
+No mobile-side onboarding needed beyond setting the gateway URL
+in the app's config.
+
+### Invariants
+
+- **Plaintext shown ONCE.** Don't email, Slack-DM, or paste in
+  a shared doc. Lost → create new key.
+- **`projects.name` is operator-convention-unique** — there's no
+  DB unique constraint (Stage 8 punt; would block "rename a
+  project without dropping its history"), but two projects
+  sharing a name confuses every operator who looks at logs.
+  Convention: kebab-case + environment suffix (`cleaner-pro-prod`,
+  `cleaner-pro-staging`).
+- **`projects.firebase_aud` IS unique** (DB-enforced — see
+  `packages/core/src/db/schema/projects.ts:9`). Two projects
+  can't claim the same Firebase audience.
+- **Status `disabled` blocks ALL auth** for that project (both
+  Firebase JWT and API key paths). Use to immediately revoke a
+  compromised project without deleting history.
+- **`fal_api_key` per-project override** is optional. NULL
+  means the project uses the global `FAL_API_KEY` from `.env`.
+  Set per-project only when the operator team has a specific
+  reason (separate fal-side billing visibility, dedicated rate
+  pool, etc.).
+- **`rate_limit_rpm`**: NULL falls back to `RATE_LIMIT_DEFAULT_RPM`
+  env (see `.env.example`). Mobile pilot defaults ~60; backend
+  services often need 200-500. Adjust after first week of
+  observed traffic via Grafana's "RPS by project" panel.
+
+### Common scenarios
+
+- **Pilot launch (Cleaner Pro mobile)**: one project row with
+  `firebase_aud` set, one API key for the backend cron jobs.
+  RPM: 60 (mobile only).
+- **Multiple keys per project**: same `--project-id`, different
+  `--label`. Each key independently revocable. Common pattern:
+  one key per deploy environment (`backend-prod`, `backend-canary`).
+- **Key rotation**: create new key with new label
+  (`mobile-app-v2`), hand off to project team, wait for traffic
+  to migrate (~24 hours), then delete the old key row via
+  `DELETE FROM api_keys WHERE id = <old-uuid>` (the gateway
+  caches validity in Redis for 60 s, so propagation is bounded
+  by that).
+
+### Disabling a project
+
+To immediately stop all traffic for a project (compromise, pilot
+end, contract dispute):
+
+```sql
+UPDATE projects SET status = 'disabled' WHERE id = '<project-uuid>';
+```
+
+The gateway's auth caches (Redis, TTL to JWT exp / 60s for API
+keys) propagate the disable within at most 60 seconds. For
+faster propagation, `redis-cli FLUSHDB` (nuclear — clears every
+auth cache, causes a thundering-herd against Postgres for a few
+seconds).
+
+### Cross-references
+
+- `ARCHITECTURE.md §2.4` — API key hashing + cache design.
+- `ARCHITECTURE.md §13.10` — seeds (why prod projects are
+  manual SQL, not seeded via `seed-dev.ts`).
+- `scripts/create-api-key.ts` — CLI source.
+- `packages/core/src/db/schema/projects.ts` — table schema.
+
+---
+
 ## Pricing maintenance (monthly cadence)
 
 Stage 9 shipped `pricing` data as **operator-curated manual
