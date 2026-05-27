@@ -601,7 +601,9 @@ Canonical artifact: `ops/scripts/backup-ch.sh`. Outline:
   - Pre-condition + grep-extract: `B2_BACKUP_BUCKET`, `B2_ENDPOINT`,
     `B2_ACCESS_KEY_ID`, `B2_APPLICATION_KEY` from `.env`.
   - Compose the full S3 URL:
-    `${B2_ENDPOINT}/${B2_BACKUP_BUCKET}/clickhouse/gateway-${STAMP}.zip`.
+    `${B2_ENDPOINT}/${B2_BACKUP_BUCKET}/clickhouse/ch-${STAMP}.zip`
+    (object name `ch-…` mirrors pg's `pg-…` per C4.1 H-3 — tech-name
+    consistency makes `rclone ls` output scannable).
   - Issue `BACKUP DATABASE gateway TO S3(...)` via
     **stdin heredoc** to `clickhouse-client` — keeps credentials
     off `ps aux` output. They DO appear in CH's `query_log` if
