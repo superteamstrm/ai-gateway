@@ -116,3 +116,46 @@ async function runWithTimeout(probe: ProbeFn, timeoutMs: number): Promise<void> 
 function outcome(result: PromiseSettledResult<void>): CheckOutcome {
   return result.status === 'fulfilled' ? 'ok' : 'fail';
 }
+
+// ---- Per-driver probe-fn builders ---------------------------------------
+//
+// These exist because the underlying drivers have inconsistent "is this
+// connection healthy?" APIs:
+//   - pg.Pool#query throws on failure (canonical Node async).
+//   - ioredis Client#ping throws on failure (canonical Node async).
+//   - @clickhouse/client Client#ping does NOT throw — it returns
+//     `{ success: true } | { success: false; error: Error }`.
+//
+// Each builder normalizes its driver's idiom to a ProbeFn (throws on
+// failure, resolves on success). They live in core because they're tested
+// here AND used by di.ts at the gateway layer — keeping them in core
+// prevents the "operator forgets to check `.success`" foot-gun (Stage 12
+// C3.1 review pass 7 B-1: the inline `await client.ping()` in di.ts
+// silently passed regardless of CH health). New per-driver wrappers
+// belong in this file too.
+
+/**
+ * Subset of `@clickhouse/client`'s ClickHouseClient surface that the
+ * readiness probe needs. Avoids importing the full client type into
+ * core just for the probe.
+ */
+export interface ClickHousePingClient {
+  ping(): Promise<{ success: true } | { success: false; error: Error }>;
+}
+
+/**
+ * Build a ProbeFn that probes a ClickHouse client. Unwraps the
+ * discriminated-union return of `client.ping()` — on `{success: false}`
+ * it throws the embedded `error` so the readiness probe orchestrator
+ * sees a normal rejection.
+ *
+ * Without this wrapper, callers writing `async () => { await client.ping(); }`
+ * silently treat a failed CH as ok (the await resolves either way) —
+ * exactly the bug review pass 7 caught in the C3 ship.
+ */
+export function clickhouseProbe(client: ClickHousePingClient): ProbeFn {
+  return async () => {
+    const result = await client.ping();
+    if (!result.success) throw result.error;
+  };
+}

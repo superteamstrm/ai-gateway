@@ -9,6 +9,7 @@ import {
   QueueService,
   RateLimitService,
   type SentryHandle,
+  clickhouseProbe,
   createApiKeysRepo,
   createClickHouseClient,
   createDbClient,
@@ -113,13 +114,17 @@ export function buildAppFromConfig(config: Config): BuiltApp {
   // connection. Closed alongside db + redis during shutdown.
   const clickhouse = createClickHouseClient({ url: config.CLICKHOUSE_URL });
 
-  // Readiness probe — sees one canned query against each dep.
+  // Readiness probe — one canned query against each dep.
   // `pool.query('SELECT 1')`: cheapest Postgres roundtrip; runs
   //   against the gateway role (same role we use for business reads),
   //   so it surfaces auth + connectivity issues both.
-  // `redis.ping()`: standard ioredis health probe.
-  // `clickhouse.client.ping()`: @clickhouse/client built-in health
-  //   probe (issues `GET /ping` to the CH HTTP endpoint).
+  // `redis.ping()`: standard ioredis health probe — throws on failure.
+  // `clickhouseProbe`: wraps the @clickhouse/client `Client#ping()`
+  //   which returns `{success, error}` (discriminated union) instead
+  //   of throwing. The helper unwraps the union and throws on
+  //   `success: false`. C3.1 fix for review pass 7 B-1 — the previous
+  //   inline `await client.ping()` silently passed regardless of CH
+  //   health because the await resolved either way.
   // Per-probe 100ms timeout owned by createReadinessProbe.
   const readinessProbe = createReadinessProbe({
     postgres: async () => {
@@ -128,9 +133,7 @@ export function buildAppFromConfig(config: Config): BuiltApp {
     redis: async () => {
       await redis.ping();
     },
-    clickhouse: async () => {
-      await clickhouse.client.ping();
-    },
+    clickhouse: clickhouseProbe(clickhouse.client),
   });
 
   const projectsRepo = createProjectsRepo(db);
@@ -165,7 +168,7 @@ export function buildAppFromConfig(config: Config): BuiltApp {
       queueService,
       rateLimitService,
       storage: { provider: storageProvider, defaultFalApiKey: config.FAL_API_KEY },
-      lifecycle: { db, redis },
+      lifecycle: { db, redis, clickhouse },
       metrics,
       metricsRegistry,
       readinessProbe,

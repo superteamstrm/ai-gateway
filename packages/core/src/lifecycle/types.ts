@@ -26,6 +26,17 @@ export interface ShutdownLifecycle {
   readonly db?: { close(): Promise<void> };
   /** Redis client. `quit()` sends QUIT and closes cleanly. */
   readonly redis?: { quit(): Promise<unknown> };
+  /**
+   * ClickHouse client. `close()` closes the HTTP keep-alive pool.
+   * Added in Stage 12 C3.1 — gateway constructs a long-lived CH
+   * client for the readiness probe, and the leak path was:
+   * `built.close()` runs ONLY on startup failure, so SIGTERM
+   * shutdown via Fastify onClose never closed CH connections.
+   * The worker doesn't populate this slot today (its CH usage is
+   * via statsWriter), but the shared shape allows future worker-
+   * side wiring without re-plumbing.
+   */
+  readonly clickhouse?: { close(): Promise<void> };
   /** Drains stats:buffer before shutdown. Internal sub-timeout (default 5s). */
   readonly statsWriter?: Pick<ClickHouseStatsWriter, 'drainOnce'>;
 }

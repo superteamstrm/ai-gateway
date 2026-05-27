@@ -237,8 +237,10 @@ api.<TBD>.tld {
 # Grafana behind Caddy basic auth, separate hostname so app and ops
 # traffic are visually separated in logs.
 grafana.<TBD>.tld {
-    basicauth /* {
+    basic_auth /* {
         # Generate with: caddy hash-password
+        # (Directive renamed from `basicauth` in Caddy 2.7 — shipped
+        # Caddyfile pins basic_auth; doc sample updated to match.)
         admin <bcrypt-hash-from-caddy-hash-password>
     }
     reverse_proxy grafana:3000
@@ -442,7 +444,7 @@ services:
       REDIS_URL: null
       CLICKHOUSE_URL: null
     healthcheck:
-      test: ['CMD', 'wget', '--no-verbose', '--tries=1', '--spider', 'http://127.0.0.1:3000/health']
+      test: ['CMD', 'wget', '--no-verbose', '--tries=1', '--spider', 'http://127.0.0.1:3000/health/ready']
       interval: 5s
       timeout: 3s
       retries: 10

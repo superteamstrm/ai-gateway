@@ -1,8 +1,9 @@
 export type { LogFn, Logger } from './logger.js';
 export * from './metrics/index.js';
-export { createReadinessProbe } from './readiness-probe.js';
+export { clickhouseProbe, createReadinessProbe } from './readiness-probe.js';
 export type {
   CheckOutcome,
+  ClickHousePingClient,
   ProbeFn,
   ReadinessProbe,
   ReadinessProbeDeps,

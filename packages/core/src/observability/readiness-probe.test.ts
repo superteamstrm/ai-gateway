@@ -9,7 +9,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { createReadinessProbe } from './readiness-probe.js';
+import { type ClickHousePingClient, clickhouseProbe, createReadinessProbe } from './readiness-probe.js';
 
 describe('createReadinessProbe', () => {
   it('returns ready=true when all three probes resolve', async () => {
@@ -132,6 +132,54 @@ describe('createReadinessProbe', () => {
       postgres: 'fail',
       redis: 'fail',
       clickhouse: 'ok',
+    });
+  });
+
+  // ---- C3.1 regression pin: clickhouseProbe -----------------------
+  //
+  // `@clickhouse/client` returns a discriminated-union from ping()
+  // instead of throwing. The naive wiring `async () => { await
+  // client.ping(); }` silently treats a failed CH as ok. C3 shipped
+  // with that bug; review pass 7 caught it. These tests pin the
+  // wrapper's success-check semantics.
+
+  describe('clickhouseProbe', () => {
+    it('resolves when client.ping() returns { success: true }', async () => {
+      const client: ClickHousePingClient = {
+        ping: async () => ({ success: true }),
+      };
+      const probe = clickhouseProbe(client);
+
+      await expect(probe()).resolves.toBeUndefined();
+    });
+
+    it('throws the embedded error when client.ping() returns { success: false }', async () => {
+      const error = new Error('connection refused');
+      const client: ClickHousePingClient = {
+        ping: async () => ({ success: false, error }),
+      };
+      const probe = clickhouseProbe(client);
+
+      await expect(probe()).rejects.toBe(error);
+    });
+
+    it('aggregates correctly via createReadinessProbe when CH probe-fn rejects', async () => {
+      // Integration of clickhouseProbe + createReadinessProbe — the
+      // di.ts wiring path. Fails the same way the route would in
+      // production when CH is down.
+      const client: ClickHousePingClient = {
+        ping: async () => ({ success: false, error: new Error('ECONNREFUSED') }),
+      };
+      const probe = createReadinessProbe({
+        postgres: async () => {},
+        redis: async () => {},
+        clickhouse: clickhouseProbe(client),
+      });
+
+      const result = await probe.check();
+
+      expect(result.ready).toBe(false);
+      expect(result.checks.clickhouse).toBe('fail');
     });
   });
 

@@ -60,6 +60,25 @@ export function registerShutdownHooks(
     });
   }
 
+  if (lifecycle.clickhouse) {
+    // Registered after db so LIFO ordering closes CH BEFORE db. The two
+    // are independent (CH is operationally separate from Postgres in our
+    // stack), but ordering "CH first" matches the alphabetical order
+    // operators see in shutdown logs + leaves db.close last as the most
+    // critical pool-drain.
+    const clickhouse = lifecycle.clickhouse;
+    app.addHook('onClose', async (instance) => {
+      try {
+        await clickhouse.close();
+      } catch (err) {
+        instance.log.error(
+          { err, source: 'shutdown.clickhouse' },
+          'clickhouse.close() failed',
+        );
+      }
+    });
+  }
+
   if (lifecycle.redis) {
     const redis = lifecycle.redis;
     app.addHook('onClose', async (instance) => {
