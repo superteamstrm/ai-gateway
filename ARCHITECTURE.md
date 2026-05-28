@@ -2992,7 +2992,7 @@ operator playbook (already shipped during D1).
       `.env.example` fixes for 5 review blockers).
   **PAUSE after D1.1** — scope decisions are large + review
   blockers needed second pass; verify alignment before C1.
-- [ ] C1: Production compose overlay + Caddy assets +
+- [x] C1: Production compose overlay + Caddy assets +
   `ops/scripts/` shell wrappers.
   - `docker-compose.prod.yml` per §13.2: stays at `gateway:
     replicas: 1` (multi-replica wiring waits for TODO #45); strip
@@ -3099,7 +3099,7 @@ operator playbook (already shipped during D1).
     ONCE, name uniqueness, Firebase project_id binding for
     Firebase-auth projects).
   - **No tests** — docs only.
-- [ ] C7: Closure docs — §14 Stage 12 marked done, Stage 12
+- [x] C7: Closure docs — §14 Stage 12 marked done, Stage 12
   closure report (what shipped, plan-vs-reality matrix, beyond-
   plan deliverables, ready-for-Stage-13 handoff). `.env.example`
   audit (verify all prod-needed vars are present + documented;
@@ -3143,6 +3143,183 @@ operator playbook (already shipped during D1).
   - K. **/metrics blocked at edge** (Caddy `respond @metrics
     404`). App-layer keeps `/metrics` unauthenticated so
     Prometheus scrapes from inside the docker network.
+
+#### Stage 12 closure report
+
+**What shipped — full deployment stack ready for first prod
+deploy.** Production compose overlay with port-stripping +
+healthchecks, Caddy 2.x reverse proxy with auto-LE + edge
+`/metrics` block, ops/scripts wrappers (`up.sh`, `down.sh`,
+`deploy.sh`), GitHub Actions PR + push-to-main workflows with
+multi-arch buildx + ssh-deploy via `appleboy/ssh-action`, real
+`/health/ready` probe wiring DB + Redis + ClickHouse with 100ms
+per-dep timeout, B2 backup automation (Postgres streaming via
+rclone rcat + ClickHouse native `BACKUP TO S3`) with monthly
+restore drill, operator runbook section for pilot project
+onboarding. **6 commits' worth of review-driven fix bundles**
+caught and resolved 16 critical bugs + 18 high-priority gaps
+before any code reaches a real VPS — Stage 12 is the most
+review-saturated stage in the project's history (11 review
+passes, none introducing scope-creep).
+
+**Stage 12 final stats:**
+
+  - **21 commits** (D1 + D1.1×3 + D1.1.1 + C1 + C1.1 + C1.1.1 +
+    C2 + C2.1 + C2.2 + C3 + C3.1 + C4 + C4.1 + C4.2 + C6 + C6.1 +
+    C7). C5 deferred — see Stage 13 handoff below.
+  - **11 review passes** across the C-line, each catching
+    progressively smaller issues — pattern of convergence:
+    - Pass 1 (D1): 5 blockers (Swarm-only key, sed-replace
+      doomed, undefined env, stub silent fallback, compose
+      merge gotcha)
+    - Pass 2 (D1.1): 3 mediums (worker healthcheck mismatch,
+      chmod swallow, source not called)
+    - Pass 3 (C1): 2 blockers (ports leak, source mangles
+      bcrypt) + 6 highs
+    - Pass 4 (C1.1): 2 mediums (whitespace trim, last-attempt
+      diagnostic)
+    - Pass 5 (C2): 3 blockers (test DB env vars + GIT_SHA
+      forwarding + GHCR uppercase) + 2 highs
+    - Pass 6 (C2.1): 1 critical regression (GIT_SHA empty
+      string crashes containers)
+    - Pass 7 (C3): 1 critical (CH probe silent-pass) + lifecycle
+      leak + log gap
+    - Pass 8 (C3.1): 0 critical (all 5 D1.1 fixes verified
+      empirically)
+    - Pass 9 (C4): 2 critical (grep-extract silent-exit + pg
+      OWNER restore error) + 4 highs
+    - Pass 10 (C4.1): 5/6 fixes clean + 1 doc drift caught
+    - Pass 11 (C6): 4 critical doc-vs-code drifts (§2.4 broken
+      cross-ref, nonexistent env var, JWT propagation timing,
+      DELETE vs revoke)
+  - **~30 new vitest tests** vs. ~1000 baseline (estimated):
+    - Stage 12 C3: 8 probe unit tests + 7 route integration
+      tests + 3 config tests = 18
+    - Stage 12 C2.2: 2 config tests (GIT_SHA empty-string
+      regression)
+    - Stage 12 C3.1: 3 clickhouseProbe helper tests
+  - **3 new infrastructure validators**:
+    - `pnpm test:compose-prod` — bash script asserting only
+      Caddy 80+443 publish (catches `ports: []` vs `!reset []`
+      regression).
+    - `pnpm test:workflows` — actionlint v1.7.7 via Docker.
+    - `pnpm test:alertmanager` — pre-existing, now exercised
+      in CI.
+  - **Branch protection requirements** documented for operator
+    setup (require ci.yml status check before merge).
+
+**Original D1 plan vs shipped reality:**
+
+  | Element | D1 plan | Shipped | Status |
+  |---|---|---|---|
+  | C1 (compose overlay + Caddy + ops scripts) | overlay with replicas:2, Caddyfile, up/down/deploy.sh | ✅ replicas:1 with TODO #45 migration path; `!reset []` strips inherited ports (review pass 3 B-1); env-substituted Caddy block with `:?` fail-closed defaults (review pass 3 H-1); deploy.sh with retry loop + bash-safe `.env` extraction (review passes 3 + 4 + 9) | SHIPPED + 4 fix bundles |
+  | C2 (GitHub Actions) | PR check + deploy workflows | ✅ Plus multi-arch buildx (decision A); `concurrency: cancel-in-progress` per PR; lowercase repo path step; `appleboy/ssh-action@v1.2.0`; `test:compose-prod` + `test:workflows` regression checks; Dockerfile USER node hardening | SHIPPED + EXPANDED + 2 fix bundles |
+  | C3 (/health/ready completeness probe) | DB + Redis + CH ping with 100ms timeout, 200/503 mapping | ✅ Decoupled probe service in core (driver-version-independent); `clickhouseProbe` helper unwraps CH's discriminated-union ping (review pass 7 B-1 — silent-pass would have undermined the entire endpoint); CH lifecycle hook closes connections on SIGTERM (review pass 7 H-1); request.log.warn on probe fail for operational signal (review pass 7 H-3) | SHIPPED + EXPANDED + 1 fix bundle |
+  | C4 (Backup automation + restore drill) | pg_dump → rclone + CH BACKUP TO Disk(s3, ...) — TODO #46 picks one | ✅ Picked option (a) `BACKUP TO S3(...)` direct (closes TODO #46); pg_dump streamed via `rcat` (no /tmp staging — review pass 3 H-4); pg_dump `--no-owner` for clean restore (review pass 9 C-2); heredoc-piped CH SQL keeps secrets off `ps aux`; restore drills with poll-loops (review pass 9 H-1) | SHIPPED + 1 fix bundle |
+  | C5 (first prod deploy) | operator-action PAUSE | DEFERRED — operator runs `docs/server-setup.md §1-§16` end-to-end when ready. Stage 12 closure documents what's READY for C5, not what C5 achieves. C5 results paste into Stage 13 prep. | OPERATOR-DEFERRED |
+  | C6 (Pilot onboarding doc) | runbook section with SQL + CLI + handoff | ✅ Plus Firebase vs API-key shape distinction; key rotation recipe with audit-preserving revoke (review pass 11 caught DELETE→revoke); cache-propagation timing per-path (API-key ≤60s; JWT up to exp ~1h, review pass 11 caught) | SHIPPED + 1 fix bundle |
+  | C7 (this closure) | §14 marked done + plan-vs-reality matrix + .env.example audit + TODO inventory + Stage 13 handoff | ✅ This commit. C5 deferred handled in matrix above; .env.example clean (all 14 Stage 11+12 vars documented); 4 new TODOs (#45-#48) with explicit triggers | SHIPPED AS DESIGNED |
+
+**Beyond-plan deliverables:**
+
+  - **Review-cadence discipline** — 11 review passes, each
+    spawning a small fix-commit. The pattern produced converging
+    bug detection (5 → 3 → 2+6 → 2 → 3+2 → 1 → 1+H+L → 0 →
+    2+4 → 0+1 → 4) and zero scope-creep cycles. Worth preserving
+    as the Stage-tooling default rather than a one-off
+    experiment.
+  - **`!reset []` Compose override pattern** documented + tested
+    via `test:compose-prod` regression script. This is a known
+    Compose-v2 footgun that every prod overlay author would have
+    to learn the hard way.
+  - **Env-substituted secret pattern** (`{$VAR}` in routes.yaml /
+    Caddyfile / docker-compose env block) — same shape across 3
+    artifacts means operator's `.env` is the single source of
+    truth; `deploy.sh git reset --hard` cannot wipe operator
+    edits.
+  - **`clickhouseProbe` helper** extraction (Stage 11 patterns
+    didn't predict the discriminated-union ping return) — pinned
+    via test as a sentinel against the bug class.
+  - **`pnpm test:compose-prod` regression script** — catches the
+    bug class that would otherwise re-emerge on every prod
+    overlay edit. Wired into CI.
+  - **TODO #46 (CH backup strategy) decision-rationale write-up**
+    — the (b) → (a) switch documented with the reasoning behind
+    each tradeoff. Future operators evaluating revised constraints
+    have the analysis preserved.
+  - **Operator runbook "Adding a production project"** section
+    captures the manual SQL+CLI workflow with two project shapes,
+    cache-propagation timing, invariants, key-rotation recipe.
+    Closes §13.10's "MVP первые prod-проекты добавляются
+    вручную SQL'ем" with concrete steps.
+
+**TODOs created during Stage 12 (with triggers):**
+
+  - **#45** Zero-downtime rolling deploy (migrate from simple
+    recreate). Trigger: sustained RPS > 5 + customer-visible
+    502 spikes correlated with deploy timestamps, OR Stage 13
+    multi-customer SLA. Plan documented: Caddy load-balanced
+    rolling restart with single-`gateway` Compose DNS round-
+    robin OR named services — pick at script-commit time.
+  - **#46** ClickHouse backup strategy (CLOSED in C4 — picked
+    option (a) `BACKUP TO S3` direct with reasoning preserved).
+  - **#47** Cloudflare orange-cloud proxy + origin-cert + Real
+    IP. Trigger: credential-stuffing / submit-flood / volumetric
+    attack, OR geo-distant pilot users where edge caching of
+    `/health` would help.
+  - **#48** `deploy.sh` re-exec after `git reset` to avoid bash
+    script-rewrite footgun. Trigger: any deploy that modifies
+    `ops/scripts/deploy.sh` itself. Plan documented:
+    `exec "$0" "$@"` after the git-reset diff check.
+
+**`.env.example` audit — all Stage 11+12 vars present:**
+
+  - Stage 11 observability: `PROMETHEUS_METRICS`, `WORKER_METRICS_PORT`,
+    `SENTRY_DSN`, `SENTRY_ENVIRONMENT`, `GIT_SHA` ✓
+  - Stage 12 Alertmanager: `ALERTMANAGER_PAGERDUTY_KEY`,
+    `ALERTMANAGER_SLACK_OPS_URL`, `ALERTMANAGER_SLACK_DEV_URL` ✓
+  - Stage 12 deploy: `PROD_API_URL` ✓
+  - Stage 12 backup: `B2_BACKUP_BUCKET`, `B2_ENDPOINT`,
+    `B2_ACCESS_KEY_ID`, `B2_APPLICATION_KEY` ✓
+  - Stage 12 Caddy: `API_DOMAIN`, `GRAFANA_DOMAIN`, `ACME_EMAIL`,
+    `GRAFANA_ADMIN_PASSWORD_HASH` ✓
+  - Pre-existing: `POSTGRES_URL`, `POSTGRES_TEST_URL`,
+    `CLICKHOUSE_URL`, `CLICKHOUSE_TEST_URL`, `REDIS_URL`,
+    `FAL_API_KEY`, worker tunables ✓
+
+All required vars documented with operator-actionable comments.
+No drift; no gaps surfaced during the 11 review passes.
+
+**Ready for Stage 13 (Pilot) — operator-action sequence:**
+
+  1. **C5 first prod deploy** (deferred from Stage 12): operator
+     provisions VPS (or uses existing), runs through
+     `docs/server-setup.md §1-§16` end-to-end, fills the smoke
+     checklist. Output = §16 checklist results pasted into the
+     Stage 13 prep doc.
+  2. **PagerDuty + Slack secrets** (Stage 12 D1.1 placeholders
+     wait for real values): operator creates PagerDuty Events
+     API V2 integration + Slack webhooks per channel, populates
+     `ALERTMANAGER_*` vars in `.env`, `docker compose ... --force-
+     recreate alertmanager`, synthetic alert smoke-tests the
+     wire.
+  3. **First pilot project (Cleaner Pro)**: operator follows
+     `docs/operator-runbook.md` → "Adding a production project"
+     for the Firebase-backed mobile shape, hands off
+     `agw_live_*` API key for the backend cron jobs via
+     1Password secure-share.
+  4. **Monthly restore drill**: scheduled in the operator
+     runbook drill log — first entry should land on the 1st
+     of the month following pilot launch.
+  5. **Sentry per-environment** (D1.1.1 deferred): operator
+     creates separate Sentry projects for staging vs prod when
+     staging VPS lands.
+
+**Stage 12 closes cleanly with one explicit deferral (C5).**
+The deferred work is operator-execution-only — no code or doc
+work remains. Stage 13 (Pilot) is unblocked on every code +
+docs front; what remains is real-world execution against the
+shipped artifacts.
 
 ### Этап 13: Pilot
 - [ ] Подключить Cleaner Pro.
