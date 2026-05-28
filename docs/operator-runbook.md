@@ -126,8 +126,8 @@ Plaintext (shown ONCE — store immediately):
 ```
 
 **The plaintext is shown EXACTLY ONCE.** The database stores only
-a hash (per `ARCHITECTURE.md §2.4`). If you scroll past the
-output OR your terminal flushes the scrollback, you cannot
+a SHA-256 hash (per `ARCHITECTURE.md §7.2`). If you scroll past
+the output OR your terminal flushes the scrollback, you cannot
 recover the key — you'd need to create a new one and
 re-distribute. Operator workflow:
 
@@ -170,17 +170,25 @@ in the app's config.
   `packages/core/src/db/schema/projects.ts:9`). Two projects
   can't claim the same Firebase audience.
 - **Status `disabled` blocks ALL auth** for that project (both
-  Firebase JWT and API key paths). Use to immediately revoke a
-  compromised project without deleting history.
+  Firebase JWT and API key paths) on the DB-lookup path. Live
+  requests continue to be served from the auth caches until the
+  cached entries expire — see "Disabling a project" below for
+  the cache-propagation semantics (API-key ≤ 60 s, JWT up to
+  the token's `exp`). Use `FLUSHDB` if you need an immediate
+  hard cut.
 - **`fal_api_key` per-project override** is optional. NULL
   means the project uses the global `FAL_API_KEY` from `.env`.
   Set per-project only when the operator team has a specific
   reason (separate fal-side billing visibility, dedicated rate
   pool, etc.).
-- **`rate_limit_rpm`**: NULL falls back to `RATE_LIMIT_DEFAULT_RPM`
-  env (see `.env.example`). Mobile pilot defaults ~60; backend
-  services often need 200-500. Adjust after first week of
-  observed traffic via Grafana's "RPS by project" panel.
+- **`rate_limit_rpm`**: NULL falls back to a hardcoded service
+  default of **60 RPM** (see `DEFAULT_RPM` in
+  `packages/core/src/auth/rate-limit-service.ts`). There is no
+  env override on this knob yet — Stage 12 may wire one (see
+  the `RateLimitService.defaultRpm` doc-comment). Mobile pilot
+  is usually fine on the default; backend services often need
+  200-500 — set the per-project value here. Adjust after first
+  week of observed traffic via Grafana's "RPS by project" panel.
 
 ### Common scenarios
 
@@ -192,10 +200,14 @@ in the app's config.
   one key per deploy environment (`backend-prod`, `backend-canary`).
 - **Key rotation**: create new key with new label
   (`mobile-app-v2`), hand off to project team, wait for traffic
-  to migrate (~24 hours), then delete the old key row via
-  `DELETE FROM api_keys WHERE id = <old-uuid>` (the gateway
-  caches validity in Redis for 60 s, so propagation is bounded
-  by that).
+  to migrate (~24 hours), then **revoke** the old key row via
+  `UPDATE api_keys SET revoked_at = NOW() WHERE id = '<old-uuid>'`
+  (matches `ApiKeysRepo.revoke()` + `ARCHITECTURE.md §7.3` — the
+  row is kept for audit; the active-key lookup filters
+  `revoked_at IS NULL`). DO NOT `DELETE` — you'd lose the
+  historical record of which key was used when. The gateway
+  caches validity in Redis for 60 s, so revoke propagation is
+  bounded by that.
 
 ### Disabling a project
 
@@ -206,15 +218,34 @@ end, contract dispute):
 UPDATE projects SET status = 'disabled' WHERE id = '<project-uuid>';
 ```
 
-The gateway's auth caches (Redis, TTL to JWT exp / 60s for API
-keys) propagate the disable within at most 60 seconds. For
-faster propagation, `redis-cli FLUSHDB` (nuclear — clears every
-auth cache, causes a thundering-herd against Postgres for a few
-seconds).
+The gateway's auth caches propagate the disable on different
+timelines depending on the auth path:
+
+- **API-key path** — `apikey:{hash}` Redis entries have a 60 s
+  TTL (`ApiKeyService.cacheTtlSec` default), so revoke takes
+  effect within at most ~60 s. Acceptable for most
+  disable-an-API-key-only scenarios.
+- **Firebase JWT path** — `jwt:{hash}` entries are cached
+  until the JWT's own `exp` claim (Firebase ID tokens are 1 h
+  by default — see `jwt-service.ts: ttlSec = expSec - now`).
+  A disabled project can therefore continue to serve
+  JWT-authenticated requests for **up to ~1 hour** unless the
+  cache is purged. For pilot-end this is fine; for a
+  compromise scenario it is NOT — use the nuclear option
+  below.
+
+For a hard, immediate cut on both paths, `redis-cli FLUSHDB`
+(nuclear — clears every auth cache + every rate-limit window +
+every other Redis-stored bit; causes a thundering-herd against
+Postgres + the JWKS endpoint for a few seconds as every active
+client re-validates from scratch).
 
 ### Cross-references
 
-- `ARCHITECTURE.md §2.4` — API key hashing + cache design.
+- `ARCHITECTURE.md §7.2` — API-key format, hashing (SHA-256),
+  60 s Redis cache, lookup query.
+- `ARCHITECTURE.md §7.3` — Управление API-ключами (CLI + revoke
+  via `revoked_at`).
 - `ARCHITECTURE.md §13.10` — seeds (why prod projects are
   manual SQL, not seeded via `seed-dev.ts`).
 - `scripts/create-api-key.ts` — CLI source.
