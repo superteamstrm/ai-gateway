@@ -3164,9 +3164,11 @@ passes, none introducing scope-creep).
 
 **Stage 12 final stats:**
 
-  - **21 commits** (D1 + D1.1×3 + D1.1.1 + C1 + C1.1 + C1.1.1 +
+  - **22 commits** (D1×4 + D1.1×3 + D1.1.1 + C1 + C1.1 + C1.1.1 +
     C2 + C2.1 + C2.2 + C3 + C3.1 + C4 + C4.1 + C4.2 + C6 + C6.1 +
-    C7). C5 deferred — see Stage 13 handoff below.
+    C7). D1 phase shipped as 4 commits (`9e2384d`, `5e27b1d`,
+    `a5413e2`, `f225520`) per the D1 checkbox enumeration. C5
+    deferred — see Stage 13 handoff below.
   - **11 review passes** across the C-line, each catching
     progressively smaller issues — pattern of convergence:
     - Pass 1 (D1): 5 blockers (Swarm-only key, sed-replace
@@ -3184,15 +3186,18 @@ passes, none introducing scope-creep).
       string crashes containers)
     - Pass 7 (C3): 1 critical (CH probe silent-pass) + lifecycle
       leak + log gap
-    - Pass 8 (C3.1): 0 critical (all 5 D1.1 fixes verified
-      empirically)
+    - Pass 8 (C3.1): 0 critical — all 4 C3.1 fixes (CH probe
+      helper, lifecycle hook, route log.warn, doc drifts)
+      verified empirically against `@clickhouse/client` source +
+      ShutdownLifecycle wiring
     - Pass 9 (C4): 2 critical (grep-extract silent-exit + pg
       OWNER restore error) + 4 highs
     - Pass 10 (C4.1): 5/6 fixes clean + 1 doc drift caught
     - Pass 11 (C6): 4 critical doc-vs-code drifts (§2.4 broken
       cross-ref, nonexistent env var, JWT propagation timing,
       DELETE vs revoke)
-  - **~30 new vitest tests** vs. ~1000 baseline (estimated):
+  - **~23 new vitest tests** vs. ~1000 baseline (exact count
+    via `pnpm test` at end-of-session):
     - Stage 12 C3: 8 probe unit tests + 7 route integration
       tests + 3 config tests = 18
     - Stage 12 C2.2: 2 config tests (GIT_SHA empty-string
@@ -3212,13 +3217,13 @@ passes, none introducing scope-creep).
 
   | Element | D1 plan | Shipped | Status |
   |---|---|---|---|
-  | C1 (compose overlay + Caddy + ops scripts) | overlay with replicas:2, Caddyfile, up/down/deploy.sh | ✅ replicas:1 with TODO #45 migration path; `!reset []` strips inherited ports (review pass 3 B-1); env-substituted Caddy block with `:?` fail-closed defaults (review pass 3 H-1); deploy.sh with retry loop + bash-safe `.env` extraction (review passes 3 + 4 + 9) | SHIPPED + 4 fix bundles |
+  | C1 (compose overlay + Caddy + ops scripts) | overlay with replicas:2, Caddyfile, up/down/deploy.sh | ✅ replicas:1 with TODO #45 migration path; `!reset []` strips inherited ports (review pass 3 B-1); env-substituted Caddy block with `:?` fail-closed defaults (review pass 3 H-1); deploy.sh with retry loop + bash-safe `.env` extraction (review passes 3 + 4 + 9) | SHIPPED + 2 fix bundles (C1.1 + C1.1.1) covering 4 distinct fixes |
   | C2 (GitHub Actions) | PR check + deploy workflows | ✅ Plus multi-arch buildx (decision A); `concurrency: cancel-in-progress` per PR; lowercase repo path step; `appleboy/ssh-action@v1.2.0`; `test:compose-prod` + `test:workflows` regression checks; Dockerfile USER node hardening | SHIPPED + EXPANDED + 2 fix bundles |
   | C3 (/health/ready completeness probe) | DB + Redis + CH ping with 100ms timeout, 200/503 mapping | ✅ Decoupled probe service in core (driver-version-independent); `clickhouseProbe` helper unwraps CH's discriminated-union ping (review pass 7 B-1 — silent-pass would have undermined the entire endpoint); CH lifecycle hook closes connections on SIGTERM (review pass 7 H-1); request.log.warn on probe fail for operational signal (review pass 7 H-3) | SHIPPED + EXPANDED + 1 fix bundle |
-  | C4 (Backup automation + restore drill) | pg_dump → rclone + CH BACKUP TO Disk(s3, ...) — TODO #46 picks one | ✅ Picked option (a) `BACKUP TO S3(...)` direct (closes TODO #46); pg_dump streamed via `rcat` (no /tmp staging — review pass 3 H-4); pg_dump `--no-owner` for clean restore (review pass 9 C-2); heredoc-piped CH SQL keeps secrets off `ps aux`; restore drills with poll-loops (review pass 9 H-1) | SHIPPED + 1 fix bundle |
+  | C4 (Backup automation + restore drill) | pg_dump → rclone + CH BACKUP TO Disk(s3, ...) — TODO #46 picks one | ✅ Picked option (a) `BACKUP TO S3(...)` direct (closes TODO #46); pg_dump streamed via `rcat` (no /tmp staging — review pass 3 H-4); pg_dump `--no-owner` for clean restore (review pass 9 C-2); heredoc-piped CH SQL keeps secrets off `ps aux`; restore drills with poll-loops (review pass 9 H-1); §11.4 doc-naming drift closed in C4.2 (review pass 10) | SHIPPED + 2 fix bundles |
   | C5 (first prod deploy) | operator-action PAUSE | DEFERRED — operator runs `docs/server-setup.md §1-§16` end-to-end when ready. Stage 12 closure documents what's READY for C5, not what C5 achieves. C5 results paste into Stage 13 prep. | OPERATOR-DEFERRED |
   | C6 (Pilot onboarding doc) | runbook section with SQL + CLI + handoff | ✅ Plus Firebase vs API-key shape distinction; key rotation recipe with audit-preserving revoke (review pass 11 caught DELETE→revoke); cache-propagation timing per-path (API-key ≤60s; JWT up to exp ~1h, review pass 11 caught) | SHIPPED + 1 fix bundle |
-  | C7 (this closure) | §14 marked done + plan-vs-reality matrix + .env.example audit + TODO inventory + Stage 13 handoff | ✅ This commit. C5 deferred handled in matrix above; .env.example clean (all 14 Stage 11+12 vars documented); 4 new TODOs (#45-#48) with explicit triggers | SHIPPED AS DESIGNED |
+  | C7 (this closure) | §14 marked done + plan-vs-reality matrix + .env.example audit + TODO inventory + Stage 13 handoff | ✅ This commit. C5 deferred handled in matrix above; .env.example clean (17 Stage 11+12 vars documented (5 obs + 3 alertmanager + 1 deploy + 4 backup + 4 Caddy)); 4 new TODOs (#45-#48) with explicit triggers | SHIPPED AS DESIGNED |
 
 **Beyond-plan deliverables:**
 
