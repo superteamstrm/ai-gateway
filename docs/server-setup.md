@@ -327,6 +327,20 @@ ALERTMANAGER_SLACK_DEV_URL=
 #   PROD_API_URL=https://api.example.com
 PROD_API_URL=
 
+# Reverse proxy + dashboards (Caddy + Grafana). ALL REQUIRED — the
+# prod overlay fail-closes (${VAR:?...}), so the FIRST `compose up`
+# (§8/§9) aborts with a pointed error if any is unset. See §5 + §10.
+API_DOMAIN=api.<TBD>.tld
+GRAFANA_DOMAIN=grafana.<TBD>.tld
+ACME_EMAIL=ops@<TBD>.tld
+# Caddy basic-auth hash gating Grafana at the edge.
+# Generate: docker run --rm caddy:2.8 caddy hash-password
+GRAFANA_ADMIN_PASSWORD_HASH=<bcrypt-hash>
+# Grafana's OWN admin login password — distinct from the Caddy hash
+# above. The prod overlay sets GF_SECURITY_ADMIN_PASSWORD from this and
+# disables anonymous Viewer (dev defaults to admin/admin + anon).
+GRAFANA_ADMIN_PASSWORD=<strong-unique-password>
+
 # Worker tunables — leave defaults unless investigating
 ```
 
@@ -401,6 +415,10 @@ We don't edit `docker-compose.yml` (the dev file). We add an overlay:
 > `docker-compose.prod.yml`. Always copy from there rather than
 > from the snippet below; the snippet is illustrative + may drift.
 > Reviewer-caught-and-fixed-in-C1.1 footguns are marked inline.
+>
+> **Note:** every prod service carries `restart: unless-stopped`
+> (self-heal on crash / host reboot) — shown on `grafana` + `caddy`
+> below, applied to all services in the canonical file.
 
 ```yaml
 # Capped JSON log driver — without this Docker's default driver
@@ -476,6 +494,14 @@ services:
     # Reached via Caddy basic auth. No direct host port.
     ports: !reset []
     logging: *default-logging
+    restart: unless-stopped
+    # Lock down the dev defaults (admin/admin + anonymous Viewer): the
+    # operator-set login password is REQUIRED (fail-closed) and
+    # anonymous access is off. Distinct from the Caddy basic-auth hash
+    # below — this is Grafana's own admin login.
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?GRAFANA_ADMIN_PASSWORD must be set in /opt/ai-gateway/.env — Grafana admin login (not the Caddy hash)}
+      GF_AUTH_ANONYMOUS_ENABLED: 'false'
 
   caddy:
     image: caddy:2.8
