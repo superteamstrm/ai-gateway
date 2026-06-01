@@ -109,8 +109,8 @@ export const METRIC_SCHEMA: Readonly<Record<string, MetricSpec>> = {
   },
   gateway_upload_total: {
     type: 'counter',
-    help: 'Image-upload outcomes per (provider, status). status ∈ {success, fail, rejected}.',
-    labelNames: ['provider', 'status'],
+    help: 'Image-upload outcomes per (provider, status, auth_source). status ∈ {success, fail, rejected}.',
+    labelNames: ['provider', 'status', 'auth_source'],
   },
   gateway_stats_requests_total: {
     type: 'counter',
@@ -403,6 +403,17 @@ export function createPrometheusMetricsRecorder(
         return;
       }
       const spec = METRIC_SCHEMA[name];
+      if (spec === undefined) {
+        // Unreachable in practice — reaching here means the metric was
+        // registered (counters/histograms maps built from METRIC_SCHEMA),
+        // so the schema entry exists. Guard satisfies noUncheckedIndexedAccess
+        // without a non-null assertion, and fails safe if the two ever drift.
+        logger?.warn(
+          { metric: name },
+          'metrics: registered metric has no schema spec — emission dropped',
+        );
+        return;
+      }
       const validated = validateLabels(name, labels, spec.labelNames, logger);
       if (validated === null) return;
       if (Object.keys(validated).length === 0) {
@@ -428,6 +439,17 @@ export function createPrometheusMetricsRecorder(
         return;
       }
       const spec = METRIC_SCHEMA[name];
+      if (spec === undefined) {
+        // Unreachable in practice — reaching here means the metric was
+        // registered (counters/histograms maps built from METRIC_SCHEMA),
+        // so the schema entry exists. Guard satisfies noUncheckedIndexedAccess
+        // without a non-null assertion, and fails safe if the two ever drift.
+        logger?.warn(
+          { metric: name },
+          'metrics: registered metric has no schema spec — emission dropped',
+        );
+        return;
+      }
       const validated = validateLabels(name, labels, spec.labelNames, logger);
       if (validated === null) return;
       if (Object.keys(validated).length === 0) {

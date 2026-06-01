@@ -192,6 +192,26 @@ describe('createPrometheusMetricsRecorder', () => {
         'gateway_requests_total{provider="fal",status="completed",auth_source="api_key"} 1',
       );
     });
+
+    it('gateway_upload_total accepts the auth_source label (schema/emit parity)', async () => {
+      // Regression pin: the upload route emits {provider, status,
+      // auth_source}; the schema MUST declare all three or the real
+      // recorder silently drops every upload-outcome emission. A mock
+      // recorder (as upload.test uses) can't catch this drift — only
+      // the real registry can.
+      const { recorder, registry } = freshBundle();
+
+      recorder.inc('gateway_upload_total', {
+        provider: 'fal',
+        status: 'success',
+        auth_source: 'jwt',
+      });
+
+      const text = await registry.metrics();
+      expect(text).toContain(
+        'gateway_upload_total{provider="fal",status="success",auth_source="jwt"} 1',
+      );
+    });
   });
 
   describe('type-mismatch protection', () => {
