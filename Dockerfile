@@ -28,7 +28,17 @@
 FROM node:22-alpine AS base
 WORKDIR /app
 RUN apk add --no-cache tini
-RUN corepack enable && corepack prepare pnpm@9.15.0 --activate
+# Shared, world-readable corepack home so the runtime `node` user reuses
+# the pnpm fetched at build time instead of re-downloading on first
+# `pnpm` call. That first-call download also fires an interactive y/n
+# prompt which hangs detached containers (`compose up -d`) and CI
+# deploys (no TTY to answer). ENV persists into the install + runtime
+# stages; prompt disabled as a belt-and-suspenders.
+ENV COREPACK_HOME=/usr/local/share/corepack \
+    COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+RUN corepack enable \
+    && corepack prepare pnpm@9.15.0 --activate \
+    && chmod -R a+rX "$COREPACK_HOME"
 
 # --- install stage ---
 # Layer caching: deps first, source last. Lockfile + manifests
@@ -60,11 +70,22 @@ COPY --from=install --chown=node:node /app/packages/shared/node_modules packages
 COPY --from=install --chown=node:node /app/packages/core/node_modules packages/core/node_modules
 COPY --from=install --chown=node:node /app/packages/gateway/node_modules packages/gateway/node_modules
 COPY --from=install --chown=node:node /app/packages/worker/node_modules packages/worker/node_modules
+# scripts/ is a workspace package too — its node_modules (incl. its tsx
+# bin) is needed for `pnpm migrate:clickhouse` + every operator CLI
+# (sync-pricing-from-csv, reconcile-enter-manual, create-api-key,
+# seed-dev), which run as `pnpm --filter @ai-gateway/scripts ...`.
+COPY --from=install --chown=node:node /app/scripts/node_modules scripts/node_modules
 
 # Manifests + source (.ts directly executed via tsx).
 COPY --chown=node:node package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
 COPY --chown=node:node packages packages
 COPY --chown=node:node scripts scripts
+# Migration files — `pnpm migrate:all` (deploy.sh step 7 + first boot)
+# resolves migrations/postgres (Drizzle journal + SQL) and
+# migrations/clickhouse relative to the repo root INSIDE the image.
+# Without this COPY the container migrate fails with
+# "Can't find meta/_journal.json".
+COPY --chown=node:node migrations migrations
 
 USER node
 
