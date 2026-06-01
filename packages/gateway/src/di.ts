@@ -25,6 +25,7 @@ import {
   schema,
 } from '@ai-gateway/core';
 import { systemClock } from '@ai-gateway/shared';
+import type { FastifyBaseLogger } from 'fastify';
 import { multistream, pino } from 'pino';
 import type { AppOptions } from './app.js';
 import { defaultLogSerializers } from './app.js';
@@ -163,7 +164,13 @@ export function buildAppFromConfig(config: Config): BuiltApp {
 
   return {
     appOptions: {
-      logger,
+      // `buildGatewayLogger` always returns a constructed pino instance,
+      // so it goes to Fastify's `loggerInstance` (not the `logger`
+      // config option) per Fastify 5's split. The runtime value IS a
+      // real pino instance (a FastifyBaseLogger); the project's narrow
+      // `Logger` type just omits `silent`/`level`, so we re-launder it
+      // the same way `buildGatewayLogger` constructs it.
+      loggerInstance: logger as unknown as FastifyBaseLogger,
       authServices: { jwtService, apiKeyService },
       queueService,
       rateLimitService,
@@ -172,6 +179,11 @@ export function buildAppFromConfig(config: Config): BuiltApp {
       metrics,
       metricsRegistry,
       readinessProbe,
+      // Flush queued Sentry events on steady-state SIGTERM via an
+      // onClose hook (lifecycle.ts). `built.close` below only runs on
+      // startup failure, so without this a normal deploy never
+      // flushed Sentry.
+      sentry,
     },
     sentry,
     close: async () => {
@@ -185,13 +197,11 @@ export function buildAppFromConfig(config: Config): BuiltApp {
       // — `main()` invokes it from the `app.listen` catch block. The
       // happy-path shutdown (SIGTERM during steady-state) is driven by
       // Fastify's `app.close()` → onClose hook chain wired in
-      // `registerShutdownHooks` (lifecycle.ts). To attach Sentry to
-      // THAT chain too, the next iteration should add an onClose hook
-      // that awaits `sentry.close(2000)`. Left as a follow-up since
-      // Stage 11's only Sentry-emitting path during steady-state is
-      // route 5xx → AppError, and Fastify drains in-flight requests
-      // before onClose fires — the Sentry queue is small by the time
-      // shutdown begins.
+      // `registerShutdownHooks` (lifecycle.ts), which now ALSO flushes
+      // Sentry (an onClose hook awaiting `sentry.close(2000)`, ordered
+      // right after the stats drain). This `built.close` path stays as
+      // the startup-failure flush (before `app` is listening, no
+      // onClose chain runs yet).
       //
       // WORKER (in `gracefulShutdown` in `index.ts`): the worker has
       // no Fastify lifecycle, so its main() wires shutdown directly

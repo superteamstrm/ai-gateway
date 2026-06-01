@@ -5,12 +5,17 @@ import type {
   QueueService,
   RateLimitService,
   ReadinessProbe,
+  SentryHandle,
   StatsService,
   StorageProvider,
 } from '@ai-gateway/core';
 import { noopMetricsRecorder } from '@ai-gateway/core';
 import type { MetricsRegistry } from '@ai-gateway/core';
-import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastify';
+import Fastify, {
+  type FastifyBaseLogger,
+  type FastifyInstance,
+  type FastifyServerOptions,
+} from 'fastify';
 import { type SerializerFn, stdSerializers } from 'pino';
 import { type ShutdownLifecycle, registerShutdownHooks } from './lifecycle.js';
 import { authPlugin } from './plugins/auth.js';
@@ -55,6 +60,14 @@ export interface AuthServices {
 
 export interface AppOptions {
   logger?: FastifyServerOptions['logger'];
+  /**
+   * Pre-built logger instance (e.g. pino with a Sentry multistream).
+   * Fastify 5 takes an instance via `loggerInstance` — distinct from
+   * the `logger` config option. `di.ts` passes the gateway's
+   * constructed pino here; tests/default use the `logger` config.
+   * Mutually exclusive with `logger` (Fastify rejects both).
+   */
+  loggerInstance?: FastifyBaseLogger;
   bodyLimit?: FastifyServerOptions['bodyLimit'];
   /**
    * When provided, the gateway mounts an auth-protected /v1 scope. Omitted in
@@ -103,6 +116,11 @@ export interface AppOptions {
   /** Sub-timeout for the statsWriter drain hook (ms). Default 5000. */
   shutdownDrainTimeoutMs?: number;
   /**
+   * Sentry handle. When provided alongside `lifecycle`, a shutdown
+   * hook flushes queued error events on SIGTERM (see `lifecycle.ts`).
+   */
+  sentry?: SentryHandle;
+  /**
    * Prometheus registry. When provided, the gateway exposes
    * `GET /metrics` outside the `/v1` scope (same exemption pattern as
    * `/health`). Omitted = no `/metrics` route — the existing test
@@ -128,8 +146,14 @@ const defaultLoggerOptions: FastifyServerOptions['logger'] = {
 };
 
 export async function buildApp(options: AppOptions = {}): Promise<FastifyInstance> {
+  // Fastify 5 separates logger CONFIG (`logger`) from a pre-built
+  // instance (`loggerInstance`) and rejects both at once. The gateway's
+  // di passes a constructed pino instance (Sentry multistream); tests +
+  // the default use a config object.
   const app: FastifyInstance = Fastify({
-    logger: options.logger ?? defaultLoggerOptions,
+    ...(options.loggerInstance
+      ? { loggerInstance: options.loggerInstance }
+      : { logger: options.logger ?? defaultLoggerOptions }),
     bodyLimit: options.bodyLimit ?? 1_048_576,
   });
 
@@ -199,6 +223,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
       lifecycle: options.lifecycle,
       metrics: options.metrics ?? noopMetricsRecorder,
       drainTimeoutMs: options.shutdownDrainTimeoutMs,
+      sentry: options.sentry,
     });
   }
 
