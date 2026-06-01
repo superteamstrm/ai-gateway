@@ -11,8 +11,13 @@ groups:
     interval: 30s
     rules:
       - alert: gateway_high_error_rate
+        # Numerator counts BOTH terminal error statuses: `failed`
+        # (5xx) and `timeout` (504). A fal-timeout storm is just as
+        # customer-facing as a failure storm, so excluding `timeout`
+        # left a real outage class un-paged. The terminal enum is
+        # {completed, failed, timeout}.
         expr: |
-          (sum(rate(gateway_requests_total{status="failed"}[5m])) or vector(0))
+          (sum(rate(gateway_requests_total{status=~"failed|timeout"}[5m])) or vector(0))
             / (sum(rate(gateway_requests_total[5m])) > 0) > 0.05
         for: 5m
         labels:
@@ -20,7 +25,7 @@ groups:
           service: gateway
         annotations:
           summary: "Gateway error rate above 5%"
-          description: "Sum of failed terminal transitions over the last 5m is more than 5% of all terminal transitions. §11.5 critical alert."
+          description: "Sum of failed + timeout terminal transitions over the last 5m is more than 5% of all terminal transitions (both are customer-facing: failed=5xx, timeout=504). §11.5 critical alert."
           runbook: "docs/operator-runbook.md#errors"
 
       - alert: gateway_p95_latency_high

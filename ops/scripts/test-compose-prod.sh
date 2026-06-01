@@ -24,6 +24,9 @@ export ACME_EMAIL=test@invalid
 # shellcheck disable=SC2089
 # Valid-shape bcrypt — Caddy's basic_auth parser checks the hash format.
 export GRAFANA_ADMIN_PASSWORD_HASH='$2a$14$Gjs5jEYkr3oAQddKnyPi3eb23F6BN49IE.qtlyYqopkVgiJUTEEv2'
+# Grafana admin login password (distinct from the Caddy basic_auth
+# hash above) — the prod overlay guards it with `:?`.
+export GRAFANA_ADMIN_PASSWORD=dummy-grafana-admin-pw
 
 CONFIG=$(docker compose \
 	-f docker-compose.yml \

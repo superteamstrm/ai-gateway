@@ -48,7 +48,30 @@ tests:
               alertname: gateway_high_error_rate
             exp_annotations:
               summary: 'Gateway error rate above 5%'
-              description: 'Sum of failed terminal transitions over the last 5m is more than 5% of all terminal transitions. §11.5 critical alert.'
+              description: 'Sum of failed + timeout terminal transitions over the last 5m is more than 5% of all terminal transitions (both are customer-facing: failed=5xx, timeout=504). §11.5 critical alert.'
+              runbook: 'docs/operator-runbook.md#errors'
+
+  - name: gateway_high_error_rate fires on a timeout storm (timeout counts as error)
+    interval: 1m
+    input_series:
+      # 10% timeout ratio, zero `failed` — pins that `timeout` is in
+      # the numerator now. Before the fix this stayed silent and a
+      # 504 storm went un-paged.
+      - series: 'gateway_requests_total{status="timeout"}'
+        values: '0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15'
+      - series: 'gateway_requests_total{status="ok"}'
+        values: '0 9 18 27 36 45 54 63 72 81 90 99 108 117 126 135'
+    alert_rule_test:
+      - eval_time: 11m
+        alertname: gateway_high_error_rate
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              service: gateway
+              alertname: gateway_high_error_rate
+            exp_annotations:
+              summary: 'Gateway error rate above 5%'
+              description: 'Sum of failed + timeout terminal transitions over the last 5m is more than 5% of all terminal transitions (both are customer-facing: failed=5xx, timeout=504). §11.5 critical alert.'
               runbook: 'docs/operator-runbook.md#errors'
 
   - name: gateway_high_error_rate stays silent when ratio below threshold

@@ -24,14 +24,22 @@ services:
     # exposure that dev needs for `psql` ergonomics.
     ports: !reset []
     logging: *default-logging
+    # Self-heal on crash + auto-start on host reboot. The dev
+    # compose sets no restart policy (a crashed dev container should
+    # stay down for inspection); prod wants the opposite — only Caddy
+    # carried a policy before, so a reboot left the whole stack down
+    # until a manual `up.sh` (review fix).
+    restart: unless-stopped
 
   redis:
     ports: !reset []
     logging: *default-logging
+    restart: unless-stopped
 
   clickhouse:
     ports: !reset []
     logging: *default-logging
+    restart: unless-stopped
 
   gateway:
     # Single replica for entire Stage 12. TODO #45 (rolling deploy)
@@ -43,6 +51,7 @@ services:
     # collide on the second container.
     ports: !reset []
     logging: *default-logging
+    restart: unless-stopped
     # Override the dev compose's hardcoded POSTGRES_URL / REDIS_URL /
     # CLICKHOUSE_URL so the operator's .env values win on prod.
     # Compose merge semantics: `environment:` overrides `env_file:`,
@@ -93,6 +102,7 @@ services:
     # or extraction to a proper queue).
     ports: !reset []
     logging: *default-logging
+    restart: unless-stopped
     # Same env null-out as gateway, same rationale.
     environment:
       POSTGRES_URL: null
@@ -104,14 +114,26 @@ services:
   prometheus:
     ports: !reset []
     logging: *default-logging
+    restart: unless-stopped
 
   alertmanager:
     ports: !reset []
     logging: *default-logging
+    restart: unless-stopped
 
   grafana:
     ports: !reset []
     logging: *default-logging
+    restart: unless-stopped
+    # Harden the dev defaults for prod. The dev compose ships
+    # GF_SECURITY_ADMIN_PASSWORD=admin + anonymous Viewer enabled
+    # (fine behind a laptop, dangerous in prod where only Caddy's
+    # basic_auth gated it — and that hash is consumed by Caddy, never
+    # by Grafana). Override with a real operator-set password and
+    # disable anonymous access entirely (review fix).
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?GRAFANA_ADMIN_PASSWORD must be set in /opt/ai-gateway/.env — the Grafana admin login password (distinct from GRAFANA_ADMIN_PASSWORD_HASH, which is Caddy basic_auth)}
+      GF_AUTH_ANONYMOUS_ENABLED: 'false'
 
   # ---------------------------------------------------------------
   # Caddy — the only public-facing container. Routes:
