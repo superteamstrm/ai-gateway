@@ -25,7 +25,9 @@ export type { ProjectsRepo, ProjectsRepoDbClient } from './projects-repo.js';
 export { createRequestsRepo } from './requests-repo.js';
 export { STATS_TERMINAL_STATUSES, createStatsRepo } from './stats-repo.js';
 export type {
+  AggregateBillableTotalsInput,
   AggregateByPeriodInput,
+  BillableTotals,
   StatsRepo,
   StatsRepoOptions,
   StatsRow,

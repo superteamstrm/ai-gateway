@@ -4,6 +4,7 @@ import {
   createBillingReconciliationRepo,
   createClickHouseClient,
   createDbClient,
+  createStatsRepo,
   schema,
 } from '@ai-gateway/core';
 import { Decimal } from 'decimal.js';
@@ -155,11 +156,16 @@ function validateArgs(positionals: string[], noteFlag: string | undefined): Vali
     process.stderr.write('Error: fal_billed_usd argument is missing\n');
     return null;
   }
-  let falBilled: Decimal;
+  // `new Decimal` throws on non-numeric input; 'Infinity'/'NaN'
+  // parse without throwing but fail `isFinite()`. Handle both
+  // without a bare `throw new Error` (CLAUDE.md §5.2).
+  let falBilled: Decimal | null = null;
   try {
     falBilled = new Decimal(falBilledRaw);
-    if (!falBilled.isFinite()) throw new Error('not finite');
   } catch {
+    falBilled = null;
+  }
+  if (falBilled === null || !falBilled.isFinite()) {
     process.stderr.write(
       `Error: fal_billed_usd '${falBilledRaw}' is not a valid number (use a plain decimal like '1234.56', no '$' or commas)\n`,
     );
@@ -224,9 +230,10 @@ async function main(): Promise<number> {
   const db = createDbClient({ connectionString: postgresUrl, schema });
   const clickhouse = createClickHouseClient({ url: clickhouseUrl });
   const billingReconciliationRepo = createBillingReconciliationRepo(db);
+  const statsRepo = createStatsRepo({ clickhouse: clickhouse.client });
 
   const job = new ReconcileFromManualEntryJob({
-    clickhouse: clickhouse.client,
+    statsRepo,
     billingReconciliationRepo,
     cliVersion: CLI_VERSION,
   });

@@ -8,6 +8,7 @@ import { billingReconciliation } from '../db/schema/billing-reconciliation.js';
 import { requests } from '../db/schema/requests.js';
 import { type TestDbClient, connectTestDb, truncateAllTables } from '../db/testing.js';
 import { createBillingReconciliationRepo } from '../repositories/billing-reconciliation-repo.js';
+import { createStatsRepo } from '../repositories/stats-repo.js';
 import { ReconcileFromManualEntryJob } from './reconcile-from-manual-entry-job.js';
 
 const CLICKHOUSE_TEST_URL = process.env.CLICKHOUSE_TEST_URL;
@@ -133,7 +134,7 @@ describe.skipIf(skip)('ReconcileFromManualEntryJob (integration)', () => {
     metrics = makeMetrics();
     logger = makeLogger();
     job = new ReconcileFromManualEntryJob({
-      clickhouse: ch.client,
+      statsRepo: createStatsRepo({ clickhouse: ch.client }),
       billingReconciliationRepo: createBillingReconciliationRepo(db),
       logger,
       metrics,
@@ -335,7 +336,9 @@ describe.skipIf(skip)('ReconcileFromManualEntryJob (integration)', () => {
         }),
       } as unknown as typeof ch.client;
       const failJob = new ReconcileFromManualEntryJob({
-        clickhouse: throwingCh,
+        // Repo wraps the throwing CH client → ProviderError → the
+        // job's catch returns status='fail'.
+        statsRepo: createStatsRepo({ clickhouse: throwingCh }),
         billingReconciliationRepo: createBillingReconciliationRepo(db),
         logger,
         metrics,

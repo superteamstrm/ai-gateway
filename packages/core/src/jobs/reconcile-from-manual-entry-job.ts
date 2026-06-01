@@ -1,4 +1,3 @@
-import type { ClickHouseClient } from '@clickhouse/client';
 import { Decimal } from 'decimal.js';
 import type { Logger } from '../observability/logger.js';
 import { noopMetricsRecorder } from '../observability/metrics/noop.js';
@@ -9,6 +8,7 @@ import type {
   BillingReconciliationRepo,
   DriftLevel,
 } from '../repositories/billing-reconciliation-repo.js';
+import type { StatsRepo } from '../repositories/stats-repo.js';
 import type { JobResult } from './types.js';
 
 /**
@@ -27,7 +27,7 @@ const DEFAULT_DRIFT_WARN_PERCENT = 1;
 const DEFAULT_DRIFT_ERROR_PERCENT = 5;
 
 export interface ReconcileFromManualEntryJobOptions {
-  readonly clickhouse: ClickHouseClient;
+  readonly statsRepo: StatsRepo;
   readonly billingReconciliationRepo: BillingReconciliationRepo;
   readonly logger?: Logger;
   readonly metrics?: MetricsRecorder;
@@ -87,7 +87,11 @@ interface JobDetails {
  * with input arguments, doesn't fit the scheduled `{ name, run() }`
  * shape. Returns a `JobResult`-shaped value for consistency.
  *
- * ## ClickHouse aggregate (load-bearing SQL)
+ * ## ClickHouse aggregate (StatsRepo.aggregateBillableTotals)
+ *
+ * The SQL lives in `StatsRepo` (CLAUDE.md §3.2 — no SQL outside
+ * repositories), which also owns the per-call timeout + Zod
+ * validation. Shape reproduced here for reference:
  *
  * ```sql
  * SELECT sum(cost_usd) AS total_cost_usd, count() AS event_count
@@ -166,7 +170,7 @@ interface JobDetails {
  * atomic operation; either it works or it doesn't.
  */
 export class ReconcileFromManualEntryJob {
-  private readonly clickhouse: ClickHouseClient;
+  private readonly statsRepo: StatsRepo;
   private readonly billingReconciliationRepo: BillingReconciliationRepo;
   private readonly logger: Logger | undefined;
   private readonly metrics: MetricsRecorder;
@@ -175,7 +179,7 @@ export class ReconcileFromManualEntryJob {
   private readonly cliVersion: string | undefined;
 
   constructor(options: ReconcileFromManualEntryJobOptions) {
-    this.clickhouse = options.clickhouse;
+    this.statsRepo = options.statsRepo;
     this.billingReconciliationRepo = options.billingReconciliationRepo;
     this.logger = options.logger;
     this.metrics = options.metrics ?? noopMetricsRecorder;
@@ -185,41 +189,28 @@ export class ReconcileFromManualEntryJob {
   }
 
   async run(input: ReconcileFromManualEntryInput): Promise<JobResult & { details: JobDetails }> {
-    const startDate = `${input.periodDate} 00:00:00.000`;
-    const endDate = `${nextUtcDay(input.periodDate)} 00:00:00.000`;
+    // Half-open UTC calendar-day window:
+    // [periodDate 00:00:00.000Z, nextDay 00:00:00.000Z). StatsRepo
+    // formats these for ClickHouse's DateTime64(3) binding (same
+    // round-trip the stats writer uses).
+    const startDate = new Date(`${input.periodDate}T00:00:00.000Z`);
+    const endDate = new Date(`${nextUtcDay(input.periodDate)}T00:00:00.000Z`);
     const falBilled = new Decimal(input.falBilledUsd);
 
-    // ClickHouse aggregate. ts comparisons use the
-    // String overload of >= / < which CH parses against the
-    // DateTime64(3) column natively (no explicit toDateTime64).
+    // Billable aggregate via StatsRepo — the repo owns the SQL
+    // (CLAUDE.md §3.2: no SQL outside repositories), the per-call
+    // 10s timeout (§10.3), and Zod validation of the response. A
+    // hung query or a malformed/garbage row therefore surfaces as
+    // ProviderError (caught below → status='fail') and can never be
+    // persisted as a real drift figure. (Inline SQL here previously
+    // bypassed the timeout, the validation, and used an unchecked
+    // parseInt that could persist NaN.)
     let gatewayRecorded: Decimal;
     let eventCount: number;
     try {
-      const rs = await this.clickhouse.query({
-        query: `
-          SELECT
-            toString(coalesce(sum(cost_usd), toDecimal128(0, 6))) AS total_cost_usd,
-            count() AS event_count
-          FROM request_events
-          WHERE ts >= {startDate:DateTime64(3)}
-            AND ts <  {endDate:DateTime64(3)}
-            AND status IN ('completed', 'failed', 'timeout')
-        `,
-        query_params: { startDate, endDate },
-        format: 'JSONEachRow',
-      });
-      const rows = (await rs.json()) as Array<{
-        total_cost_usd: string;
-        event_count: string;
-      }>;
-      const row = rows[0];
-      if (!row) {
-        // CH always returns 1 row for SUM() — empty result is a
-        // protocol-level issue, surface as fail.
-        throw new Error('ClickHouse returned no rows for SUM aggregate');
-      }
-      gatewayRecorded = new Decimal(row.total_cost_usd);
-      eventCount = Number.parseInt(row.event_count, 10);
+      const totals = await this.statsRepo.aggregateBillableTotals({ startDate, endDate });
+      gatewayRecorded = new Decimal(totals.totalCostUsd);
+      eventCount = totals.eventCount;
     } catch (err) {
       this.logger?.error(
         {

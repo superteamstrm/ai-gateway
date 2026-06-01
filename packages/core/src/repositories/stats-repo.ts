@@ -61,6 +61,28 @@ const StatsResponseSchema = z
   })
   .passthrough();
 
+/**
+ * One-row aggregate of total billable cost over a UTC window
+ * across ALL projects — the input to daily billing reconciliation
+ * (§8.4). ClickHouse serializes `count()` (UInt64) as a string and
+ * `toString(sum)` as a plain decimal string, so we coerce the
+ * count and pin the cost to a finite decimal string. The regex
+ * guarantees `new Decimal(totalCostUsd)` cannot throw and a
+ * malformed row can never be persisted as a real drift figure.
+ */
+const BillableTotalsRowSchema = z
+  .object({
+    total_cost_usd: z.string().regex(/^-?\d+(\.\d+)?$/, 'not a plain decimal string'),
+    event_count: z.coerce.number().int().nonnegative(),
+  })
+  .strict();
+
+const BillableTotalsResponseSchema = z
+  .object({
+    data: z.array(BillableTotalsRowSchema),
+  })
+  .passthrough();
+
 export interface AggregateByPeriodInput {
   readonly projectId: ProjectId;
   /** UTC start, inclusive. */
@@ -80,6 +102,30 @@ export interface AggregateByPeriodInput {
    * fires first aborts the underlying CH query.
    */
   readonly signal?: AbortSignal;
+}
+
+export interface AggregateBillableTotalsInput {
+  /** UTC start, inclusive. */
+  readonly startDate: Date;
+  /** UTC end, exclusive. Half-open window per §8.4. */
+  readonly endDate: Date;
+  /**
+   * Optional outer AbortSignal (shutdown / cancellation). Composed
+   * with the per-call 10s timeout via `AbortSignal.any`.
+   */
+  readonly signal?: AbortSignal;
+}
+
+export interface BillableTotals {
+  /**
+   * `sum(cost_usd)` over billable rows as a finite decimal string;
+   * `'0'` when the window has no billable events. Validated to a
+   * plain decimal so callers can `new Decimal(totalCostUsd)`
+   * without a guard.
+   */
+  readonly totalCostUsd: string;
+  /** Count of billable (terminal) events in the window. */
+  readonly eventCount: number;
 }
 
 const DEFAULT_LIMIT = 1000;
@@ -143,6 +189,23 @@ export interface StatsRepo {
    * an empty array; no special "no events" handler needed.
    */
   aggregateByPeriod(input: AggregateByPeriodInput): Promise<readonly StatsRow[]>;
+
+  /**
+   * Aggregates total billable cost + event count across ALL
+   * projects for the given UTC window, filtered to terminal
+   * (billable) statuses. Powers the operator billing-reconcile
+   * CLI (§8.4): the gateway-recorded total it returns is compared
+   * against the operator-entered fal invoice figure to compute
+   * drift.
+   *
+   * Same hardening as `aggregateByPeriod`: per-call 10s
+   * `AbortSignal.timeout` composed with the optional outer signal,
+   * CH errors + schema drift wrapped in `ProviderError` (cause
+   * preserved), Zod-validated response. CH always returns exactly
+   * one row for this aggregate; an empty `data` array is a
+   * protocol anomaly surfaced as `ProviderError`.
+   */
+  aggregateBillableTotals(input: AggregateBillableTotalsInput): Promise<BillableTotals>;
 }
 
 export interface StatsRepoOptions {
@@ -236,6 +299,72 @@ export function createStatsRepo(options: StatsRepoOptions): StatsRepo {
         });
       }
       return parsed.data.data;
+    },
+
+    async aggregateBillableTotals(input) {
+      if (input.endDate.getTime() <= input.startDate.getTime()) {
+        throw new ValidationError(
+          `StatsRepo.aggregateBillableTotals: endDate must be after startDate (got start=${input.startDate.toISOString()}, end=${input.endDate.toISOString()})`,
+        );
+      }
+
+      // Per-call 10s timeout composed with the optional outer
+      // signal — whichever fires first aborts the CH query.
+      const timeoutSignal = AbortSignal.timeout(QUERY_TIMEOUT_MS);
+      const abortSignal = input.signal
+        ? AbortSignal.any([input.signal, timeoutSignal])
+        : timeoutSignal;
+
+      const startStr = toClickHouseTimestamp(input.startDate);
+      const endStr = toClickHouseTimestamp(input.endDate);
+
+      if (abortSignal.aborted) {
+        throw new ProviderError('StatsRepo.aggregateBillableTotals: aborted before query started', {
+          cause: abortSignal.reason,
+        });
+      }
+
+      let rs: Awaited<ReturnType<typeof ch.query>>;
+      try {
+        rs = await ch.query({
+          query: `
+            SELECT
+              toString(coalesce(sum(cost_usd), toDecimal128(0, 6))) AS total_cost_usd,
+              count() AS event_count
+            FROM request_events
+            WHERE ts >= {startDate:DateTime64(3)}
+              AND ts <  {endDate:DateTime64(3)}
+              AND status IN ('completed', 'failed', 'timeout')
+          `,
+          query_params: { startDate: startStr, endDate: endStr },
+          format: 'JSON',
+          abort_signal: abortSignal,
+        });
+      } catch (err) {
+        throw new ProviderError('StatsRepo.aggregateBillableTotals: ClickHouse query failed', {
+          cause: err,
+        });
+      }
+
+      const json = (await rs.json()) as unknown;
+      const parsed = BillableTotalsResponseSchema.safeParse(json);
+      if (!parsed.success) {
+        throw new ProviderError(
+          'StatsRepo.aggregateBillableTotals: malformed ClickHouse response',
+          {
+            cause: parsed.error,
+          },
+        );
+      }
+      const row = parsed.data.data[0];
+      if (!row) {
+        // CH always returns exactly one row for a SUM aggregate;
+        // an empty data array is a protocol-level anomaly.
+        throw new ProviderError(
+          'StatsRepo.aggregateBillableTotals: ClickHouse returned no rows for SUM aggregate',
+        );
+      }
+      return { totalCostUsd: row.total_cost_usd, eventCount: row.event_count };
     },
   };
 }
