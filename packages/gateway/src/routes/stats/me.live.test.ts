@@ -82,7 +82,7 @@ function buildEventRow(over: {
   status?: string;
   model?: string;
 }): Record<string, unknown> {
-  const costUsd: string | null = 'cost_usd' in over ? over.cost_usd ?? null : '0.0250';
+  const costUsd: string | null = 'cost_usd' in over ? (over.cost_usd ?? null) : '0.0250';
   return {
     ts: over.ts.replace('T', ' ').replace(/Z$/, ''),
     project_id: PROJECT_ID,
@@ -273,8 +273,7 @@ describeFn('/v1/stats/me (live, FAL_LIVE_TEST=1, real CH + Redis)', () => {
     // counter; the route ALWAYS fires regardless of cache outcome.
     expect(
       metrics.inc.mock.calls.filter(
-        (call) =>
-          call[0] === 'gateway_stats_requests_total' && call[1]?.period === '24h',
+        (call) => call[0] === 'gateway_stats_requests_total' && call[1]?.period === '24h',
       ).length,
     ).toBe(2);
   }, 30_000);

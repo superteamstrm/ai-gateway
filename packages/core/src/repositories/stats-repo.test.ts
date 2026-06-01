@@ -28,7 +28,7 @@ interface EventOverrides {
 }
 
 function buildEventRow(overrides: EventOverrides): Record<string, unknown> {
-  const costUsd: string | null = 'cost_usd' in overrides ? overrides.cost_usd ?? null : '0.025';
+  const costUsd: string | null = 'cost_usd' in overrides ? (overrides.cost_usd ?? null) : '0.025';
   return {
     ts: overrides.ts.replace('T', ' ').replace(/Z$/, ''),
     project_id: overrides.project_id ?? '11111111-1111-1111-1111-111111111111',
@@ -53,10 +53,7 @@ function buildEventRow(overrides: EventOverrides): Record<string, unknown> {
   };
 }
 
-async function insertEvents(
-  ch: ClickHouseConnection,
-  rows: EventOverrides[],
-): Promise<void> {
+async function insertEvents(ch: ClickHouseConnection, rows: EventOverrides[]): Promise<void> {
   if (rows.length === 0) return;
   await ch.client.insert({
     table: 'request_events',

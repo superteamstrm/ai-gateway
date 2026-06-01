@@ -114,7 +114,7 @@ function multipartBody(
     body: Buffer | string;
   }>,
 ): { contentType: string; body: Buffer } {
-  const boundary = '----TestBoundary' + Math.random().toString(36).slice(2);
+  const boundary = `----TestBoundary${Math.random().toString(36).slice(2)}`;
   const sections: Buffer[] = [];
   for (const p of parts) {
     let header = `--${boundary}\r\nContent-Disposition: form-data; name="${p.name}"`;

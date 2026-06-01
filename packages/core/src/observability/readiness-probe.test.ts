@@ -9,7 +9,11 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { type ClickHousePingClient, clickhouseProbe, createReadinessProbe } from './readiness-probe.js';
+import {
+  type ClickHousePingClient,
+  clickhouseProbe,
+  createReadinessProbe,
+} from './readiness-probe.js';
 
 describe('createReadinessProbe', () => {
   it('returns ready=true when all three probes resolve', async () => {

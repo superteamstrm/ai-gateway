@@ -50,10 +50,7 @@ export class RateLimitError extends AppError {
   readonly code = 'RATE_LIMIT';
   readonly retryAfterSec?: number;
 
-  constructor(
-    message: string,
-    options?: { cause?: unknown; retryAfterSec?: number },
-  ) {
+  constructor(message: string, options?: { cause?: unknown; retryAfterSec?: number }) {
     super(message, options);
     this.retryAfterSec = options?.retryAfterSec;
   }

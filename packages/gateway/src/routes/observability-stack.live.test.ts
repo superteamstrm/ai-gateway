@@ -109,7 +109,9 @@ describe.skipIf(!LIVE)('Stage 11 C15: observability stack live', () => {
         };
       };
 
-      const targets = await fetchJson<TargetsResponse>(`${PROMETHEUS_URL}/api/v1/targets?state=active`);
+      const targets = await fetchJson<TargetsResponse>(
+        `${PROMETHEUS_URL}/api/v1/targets?state=active`,
+      );
       const byJob = new Map(targets.data.activeTargets.map((t) => [t.labels.job, t.health]));
 
       expect(byJob.get('gateway')).toBe('up');
@@ -147,9 +149,7 @@ describe.skipIf(!LIVE)('Stage 11 C15: observability stack live', () => {
         data: { groups: Array<{ rules: Array<{ name: string; health: string }> }> };
       };
       const rules = await fetchJson<RulesResponse>(`${PROMETHEUS_URL}/api/v1/rules`);
-      const broken = rules.data.groups
-        .flatMap((g) => g.rules)
-        .filter((r) => r.health === 'err');
+      const broken = rules.data.groups.flatMap((g) => g.rules).filter((r) => r.health === 'err');
       expect(broken).toEqual([]);
     });
   });
@@ -240,7 +240,9 @@ describe.skipIf(!LIVE)('Stage 11 C15: observability stack live', () => {
       let foundActive = false;
       for (let attempt = 0; attempt < 10; attempt += 1) {
         type ActiveAlerts = Array<{ labels: { alertname?: string } }>;
-        const active = await fetchJson<ActiveAlerts>(`${ALERTMANAGER_URL}/api/v2/alerts?active=true`);
+        const active = await fetchJson<ActiveAlerts>(
+          `${ALERTMANAGER_URL}/api/v2/alerts?active=true`,
+        );
         if (active.some((a) => a.labels.alertname === 'observability_stack_e2e_synthetic')) {
           foundActive = true;
           break;

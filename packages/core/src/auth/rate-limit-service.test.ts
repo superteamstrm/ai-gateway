@@ -86,12 +86,10 @@ describe('RATE_LIMIT_LUA_SCRIPT — snapshot', () => {
 
 describe('RateLimitService.consume — semantics', () => {
   let redis: RedisClient;
-  let logger: ReturnType<typeof makeLogger>;
 
   beforeEach(async () => {
     redis = new (RedisMock as unknown as new () => RedisClient)();
     await redis.flushall();
-    logger = makeLogger();
   });
 
   afterEach(async () => {
