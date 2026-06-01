@@ -385,6 +385,52 @@ histogram_quantile(0.95,
 
 SLO target per §6.6: < 500 ms p99 once dashboards are wired up.
 
+### Per-project usage & spend (operator — ClickHouse, not Prometheus)
+
+`/v1/stats/me` (above) is **self-service** — each project reads its own
+numbers with its own key. The **operator** cross-project view ("which
+project made how many requests and spent how much") is NOT in
+Prometheus: `project_id` is deliberately kept out of metric labels
+(cardinality, §11.7), so it lives only in ClickHouse `request_events`.
+
+> `cost_usd` is OUR estimate from the `pricing` table (operator CSV
+> import), stamped per request — fal returns no per-request cost. Rows
+> are `is_unpriced=1` / `cost_usd=NULL` until pricing is loaded
+> (`pnpm sync:pricing-from-csv`). fal's real invoice is reconciled
+> GLOBALLY via `pnpm reconcile:enter-manual`, not per project.
+
+#### Operator query (clickhouse-client)
+
+```bash
+docker exec -it ai-gateway-clickhouse clickhouse-client \
+  --user gateway --password gateway -d gateway --query "
+SELECT any(project_name) AS project, project_id,
+       count()                      AS requests,
+       countIf(status='completed')  AS completed,
+       countIf(status='failed')     AS failed,
+       countIf(status='timeout')    AS timeout,
+       sum(cost_usd)                AS spend_usd,
+       countIf(is_unpriced=1)       AS unpriced
+FROM request_events
+WHERE ts >= now() - INTERVAL 30 DAY
+GROUP BY project_id
+ORDER BY spend_usd DESC NULLS LAST
+FORMAT PrettyCompact"
+```
+
+#### Grafana dashboard
+
+`ops/grafana/dashboards/projects-usage.json` ("Projects — usage &
+spend") renders the same data as a per-project table + over-time
+charts. It uses a **ClickHouse datasource**
+(`ops/grafana/provisioning/datasources/clickhouse.yaml`, uid
+`ai-gateway-ch`) — distinct from the Prometheus datasource the other
+five boards use — via the `grafana-clickhouse-datasource` plugin
+(installed through `GF_INSTALL_PLUGINS` on the grafana service). Bring
+it up with `--profile observability`; the window is the dashboard time
+picker. (Prod: swap the hardcoded dev creds in the datasource yaml for
+env interpolation — see its header.)
+
 ### Billing pricing (Stage 9 — CSV import + manual reconciliation)
 
 Operator-facing financial-ops board. Recipes split into three

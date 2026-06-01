@@ -1,0 +1,125 @@
+{
+  "uid": "projects-usage",
+  "title": "Projects — usage & spend",
+  "tags": ["ai-gateway", "projects", "operator"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "1m",
+  "time": { "from": "now-30d", "to": "now" },
+  "templating": { "list": [] },
+  "annotations": { "list": [] },
+  "links": [
+    {
+      "title": "Billing & pricing",
+      "url": "/d/billing-pricing",
+      "type": "link",
+      "icon": "external link",
+      "targetBlank": false
+    }
+  ],
+  "panels": [
+    {
+      "id": 1,
+      "type": "text",
+      "title": "About `spend_usd`",
+      "gridPos": { "h": 3, "w": 24, "x": 0, "y": 0 },
+      "options": {
+        "mode": "markdown",
+        "content": "`spend_usd` is **our estimate** from the `pricing` table (operator CSV import via `pnpm sync:pricing-from-csv`), stamped per request — **NOT** a charge returned by fal (fal exposes no per-request cost). If pricing isn't loaded, `cost_usd` is NULL and rows show up under `unpriced`. fal's real invoice is reconciled **globally** via `pnpm reconcile:enter-manual`. Range = the dashboard time picker (top-right)."
+      }
+    },
+    {
+      "id": 2,
+      "type": "table",
+      "title": "Per-project usage & spend (selected range)",
+      "description": "One row per project over the selected time range: total requests, terminal-status counts, estimated spend, and how many requests were unpriced.",
+      "gridPos": { "h": 11, "w": 24, "x": 0, "y": 3 },
+      "datasource": { "type": "grafana-clickhouse-datasource", "uid": "ai-gateway-ch" },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "grafana-clickhouse-datasource", "uid": "ai-gateway-ch" },
+          "editorType": "sql",
+          "queryType": "table",
+          "format": 1,
+          "rawSql": "SELECT any(project_name) AS project, project_id, count() AS requests, countIf(status = 'completed') AS completed, countIf(status = 'failed') AS failed, countIf(status = 'timeout') AS timeout, round(sum(cost_usd), 4) AS spend_usd, countIf(is_unpriced = 1) AS unpriced FROM request_events WHERE $__timeFilter(ts) GROUP BY project_id ORDER BY requests DESC"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "custom": { "align": "auto", "filterable": true } },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "spend_usd" },
+            "properties": [
+              { "id": "unit", "value": "currencyUSD" },
+              { "id": "decimals", "value": 4 }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "failed" },
+            "properties": [
+              {
+                "id": "custom.cellOptions",
+                "value": { "type": "color-text" }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [{ "color": "text", "value": null }, { "color": "orange", "value": 1 }]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "sortBy": [{ "displayName": "requests", "desc": true }]
+      }
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Requests over time (by project)",
+      "description": "Request count bucketed over the range, one series per project.",
+      "gridPos": { "h": 9, "w": 12, "x": 0, "y": 14 },
+      "datasource": { "type": "grafana-clickhouse-datasource", "uid": "ai-gateway-ch" },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "grafana-clickhouse-datasource", "uid": "ai-gateway-ch" },
+          "editorType": "sql",
+          "queryType": "timeseries",
+          "format": 0,
+          "rawSql": "SELECT $__timeInterval(ts) AS time, project_name AS project, count() AS requests FROM request_events WHERE $__timeFilter(ts) GROUP BY time, project ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "short", "custom": { "drawStyle": "bars", "fillOpacity": 40 } }
+      }
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Estimated spend over time (by project)",
+      "description": "Sum of our estimated cost_usd bucketed over the range, one series per project. Empty if pricing isn't loaded.",
+      "gridPos": { "h": 9, "w": 12, "x": 12, "y": 14 },
+      "datasource": { "type": "grafana-clickhouse-datasource", "uid": "ai-gateway-ch" },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "grafana-clickhouse-datasource", "uid": "ai-gateway-ch" },
+          "editorType": "sql",
+          "queryType": "timeseries",
+          "format": 0,
+          "rawSql": "SELECT $__timeInterval(ts) AS time, project_name AS project, round(sum(cost_usd), 6) AS spend_usd FROM request_events WHERE $__timeFilter(ts) GROUP BY time, project ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "currencyUSD", "custom": { "drawStyle": "line", "fillOpacity": 10 } }
+      }
+    }
+  ]
+}

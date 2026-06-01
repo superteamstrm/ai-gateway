@@ -191,6 +191,10 @@ services:
       GF_SECURITY_ADMIN_PASSWORD: admin
       GF_AUTH_ANONYMOUS_ENABLED: 'true'
       GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      # ClickHouse datasource plugin for the per-project usage/spend
+      # dashboard (projects-usage.json). Installed at container boot
+      # (needs outbound network to grafana.com on first start).
+      GF_INSTALL_PLUGINS: grafana-clickhouse-datasource
     volumes:
       # File-based provisioning — dashboards + datasource live in git
       # under ops/grafana/, mounted read-only here. UI edits are not
