@@ -19,8 +19,8 @@ AI Gateway — единый прокси-сервер для AI-запросов
 - **Два механизма авторизации**: Firebase JWT для мобилок, API-ключи `agw_live_*` для бэкендов. Маршрутизация по префиксу токена.
 - **Прозрачное проксирование**: клиент указывает `provider`, `model`, `input` — мы передаём `input` в fal.ai как есть. Не валидируем содержимое `input`.
 - **Только queue API** fal.ai. Никакого sync-режима.
-- **Pricing синхронизируется автоматически** из fal Pricing API.
-- **Биллинг сверяется** с fal Usage API ежедневно.
+- **Pricing — operator-curated CSV-импорт** (`pnpm sync:pricing-from-csv`), НЕ автосинк: fal не экспонирует Pricing API (Stage 9 C4 discovery, TODO #40).
+- **Биллинг — ручная сверка оператором** через CLI (`pnpm reconcile:enter-manual`) против ClickHouse-агрегата; не daily и не через fal Usage API (которого нет).
 - **Загрузка изображений** идёт через fal storage (HTTP API). У нас своего хранилища нет.
 - **Только HTTP к fal.** Никаких SDK / клиентов fal (`@fal-ai/client`). Всё через нативный `fetch`.
 
@@ -242,7 +242,7 @@ Firebase JWT валидируется **с проверкой RS256** через
 
 ### 8.6 Body limits
 
-- `/v1/images/upload` — 25 MB
+- `/v1/images/upload` — 20 MB
 - Остальные — 1 MB
 
 ### 8.7 CORS

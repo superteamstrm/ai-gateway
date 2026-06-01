@@ -43,18 +43,23 @@ pnpm test                 # full sweep
 pnpm test:watch           # interactive
 
 # Operator workflows — see docs/operator-runbook.md for full steps.
-pnpm sync:pricing-from-csv <path-to-csv>     # Stage 9 pricing import
-# pnpm reconcile:enter-manual <YYYY-MM-DD> <fal-billed-usd>   # Stage 9 C7 (TBD)
+pnpm sync:pricing-from-csv <path-to-csv>                    # pricing import (Stage 9)
+pnpm reconcile:enter-manual <YYYY-MM-DD> <fal-billed-usd>   # billing reconcile (Stage 9 C7)
 ```
 
 ## Stages shipped
 
-- Stages 0–8: scaffolding through worker basics (flush-stats,
-  poll-stale-jobs). See `ARCHITECTURE.md` §14 checklist.
-- Stage 9 (in progress): pivoted to operator-curated manual
-  workflow after C4 discovery proved fal doesn't publicly
-  expose pricing/usage APIs. See
-  `docs/integration-lessons.md` Lesson 5 + `TODO.md` #40.
+- **Stages 0–12 shipped**: scaffolding → auth → pricing/ClickHouse
+  → fal provider → queue → image upload → rate limiting → worker
+  → manual pricing/billing workflow (Stage 9 pivot) → stats API
+  → observability → deployment. See `ARCHITECTURE.md` §14 for the
+  per-stage checklists + closure reports.
+- Stage 9 pivoted to an operator-curated manual workflow after
+  C4 discovery proved fal doesn't publicly expose pricing/usage
+  APIs. See `docs/integration-lessons.md` Lesson 5 + `TODO.md` #40.
+- **Current frontier**: Stage 12 C5 (first production deploy —
+  operator action per `docs/server-setup.md`) + Stage 13 (Pilot:
+  connect Cleaner Pro, observe, gradual rollout).
 
 ## Contributing
 

@@ -36,10 +36,13 @@ export const driftLevel = pgEnum('drift_level', ['silent', 'moderate', 'signific
  * Per-day billing reconciliation row. One row per UTC calendar day
  * (`period_date` UNIQUE — see ARCHITECTURE.md §8.4 decision G).
  *
- * Written by the `reconcile-fal-usage` worker job once daily; can
- * be safely re-run (manual operator trigger, retry after fix) — the
- * `upsertByPeriod` repo method uses `INSERT ... ON CONFLICT
- * (period_date) DO UPDATE` to make re-runs idempotent.
+ * Written by `ReconcileFromManualEntryJob` via the operator CLI
+ * (`pnpm reconcile:enter-manual`) — NOT a scheduled daily job (Stage 9
+ * pivot: fal exposes no Usage API, TODO #40). Can be safely re-run
+ * (operator correction, retry after fix) — the `upsertByPeriod` repo
+ * method uses `INSERT ... ON CONFLICT (period_date) DO UPDATE` to make
+ * re-runs idempotent, preserving the prior snapshot in
+ * `details.history[]`.
  *
  * ## Columns
  *
@@ -55,11 +58,12 @@ export const driftLevel = pgEnum('drift_level', ['silent', 'moderate', 'signific
  *   interpreted as the operator's local timezone, but in this
  *   schema it is ALWAYS UTC. Sources of truth that observe this
  *   invariant:
- *     1. `ReconcileFalUsageJob` (Stage 9 C7) computes the date
- *        from `new Date().toISOString().slice(0, 10)` after
- *        subtracting one day — pure UTC, no local-time path.
- *     2. fal Account API `start_date` / `end_date` parameters are
- *        UTC by API contract (verified at C4 real curl).
+ *     1. `ReconcileFromManualEntryJob` (Stage 9 C7) takes the
+ *        operator-supplied `YYYY-MM-DD` and builds a half-open UTC
+ *        window via `nextUtcDay` — pure UTC, no local-time path.
+ *     2. The ClickHouse aggregate (`StatsRepo.aggregateBillableTotals`)
+ *        binds those boundaries as `DateTime64(3)`; the `ts` column
+ *        is UTC, so the comparison is UTC-on-UTC.
  *     3. `docs/operator-runbook.md` (Stage 9 C6) explicit "always
  *        use UTC" warning for manual SQL inserts.
  *   A future migration or operator SQL that interprets the
@@ -75,7 +79,7 @@ export const driftLevel = pgEnum('drift_level', ['silent', 'moderate', 'signific
  * - `fal_billed_usd` / `gateway_recorded_usd` (NUMERIC(14,4)): money.
  *   Precision 14, scale 4 — covers up to ~10B USD per day with
  *   ten-thousandths-of-a-cent precision. Drift computation in
- *   Decimal.js (see `decimal.js` import path in ReconcileFalUsageJob)
+ *   Decimal.js (see the `decimal.js` import in ReconcileFromManualEntryJob)
  *   never touches JS floats.
  *
  *   **Precision asymmetry vs `pricing.unit_price_usd` (intentional)**:

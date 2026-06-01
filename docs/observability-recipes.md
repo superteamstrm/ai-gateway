@@ -438,10 +438,10 @@ sum by (level) (increase(worker_reconcile_drift_total[30d]))
 
 `level ∈ {silent, moderate, significant}`. Interpretation:
 
-  - **silent**: drift within tolerance (<2%). Background hum;
+  - **silent**: drift within tolerance (<1%). Background hum;
     high count means our cost estimate tracks fal's invoice
     closely.
-  - **moderate**: 2–5% drift. Investigate per-row before next
+  - **moderate**: 1–5% drift. Investigate per-row before next
     reconciliation cycle.
   - **significant**: >5% drift. Operator MUST investigate
     before approving the next monthly close. Alert wired in

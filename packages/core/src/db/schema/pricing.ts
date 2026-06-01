@@ -10,7 +10,9 @@ import { index, numeric, pgTable, text, timestamp, unique, uuid } from 'drizzle-
  * NOT on `(provider, model, effective_from)` as it was pre-Stage 9.
  * `source` distinguishes two coexisting rows:
  *
- *   - `source = 'auto'`   — last value written by `sync-fal-pricing`
+ *   - `source = 'auto'`   — last value written by the CSV import
+ *                           (`SyncFalPricingFromCsvJob` /
+ *                           `pnpm sync:pricing-from-csv`)
  *   - `source = 'manual'` — operator override (added via direct SQL,
  *                           see `docs/operator-runbook.md`)
  *
@@ -26,15 +28,16 @@ import { index, numeric, pgTable, text, timestamp, unique, uuid } from 'drizzle-
  *
  * Pre-Stage 9 the UNIQUE was on `(provider, model, effective_from)`,
  * which let multiple auto rows coexist as a price history. That's
- * gone — `sync-fal-pricing` UPSERTs the auto row in place when fal
- * changes a price (see ARCHITECTURE.md §8.1). Historical pricing is
- * available via:
+ * gone — the CSV import (`SyncFalPricingFromCsvJob`, via the repo's
+ * `upsertAutoRow`) UPSERTs the auto row in place when the operator
+ * imports a new price (see ARCHITECTURE.md §8.1). Historical pricing
+ * is available via:
  *
  *   - `request_events.cost_usd` in ClickHouse (each request stamps
  *     its cost at time of recording)
- *   - `billing_reconciliation` daily-aggregate rows (Stage 9 C2)
- *   - operator-facing log lines (`event: 'pricing_drift_*'`) from
- *     SyncFalPricingJob
+ *   - `billing_reconciliation` daily rows (Stage 9 C2)
+ *   - per-row CSV-import outcomes logged by `SyncFalPricingFromCsvJob`
+ *     (`inserted` / `updated` / `unchanged` / `row_rejected`)
  *
  * Per-row pricing-version archaeology is intentionally NOT
  * preserved — the simpler invariant (one auto + at most one manual)
@@ -95,7 +98,7 @@ export const pricing = pgTable(
      * rewrite the index ON expression and the findActive ORDER BY
      * to use an explicit CASE: `ORDER BY CASE source WHEN 'manual'
      * THEN 0 WHEN 'auto' THEN 1 ELSE 2 END ASC` (tracked in
-     * TODO #38). The lexicographic shortcut is a Stage-9
+     * TODO #39). The lexicographic shortcut is a Stage-9
      * pragmatism, not a robust invariant.
      */
     source: text('source', { enum: ['auto', 'manual'] })

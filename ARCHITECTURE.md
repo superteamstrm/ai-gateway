@@ -141,21 +141,19 @@ pnpm workspaces. Пакеты в `packages/`.
 │   │   └── src/
 │   │       ├── services/       # бизнес-логика (JWT, API-key, pricing, ...)
 │   │       ├── repositories/   # доступ к Postgres/ClickHouse
-│   │       └── providers/      # клиенты внешних провайдеров (fal.ai HTTP)
+│   │       ├── providers/      # клиенты внешних провайдеров (fal.ai HTTP)
+│   │       └── jobs/           # worker-job'ы + Scheduler (flush-stats, poll-stale-jobs, reconcile-from-manual, sync-fal-pricing-from-csv)
 │   ├── gateway/                # тонкий HTTP-слой
 │   │   └── src/
 │   │       ├── routes/         # тонкие handlers (≤30 строк)
 │   │       ├── plugins/        # auth, rate-limit, error
 │   │       └── config.ts       # env-парсинг через Zod
-│   └── worker/                 # тонкий фоновый слой
+│   └── worker/                 # тонкий фоновый слой (job-логика и Scheduler живут в core/src/jobs/)
 │       └── src/
-│           ├── index.ts        # entry point, инициализация зависимостей
-│           ├── scheduler.ts    # cron-планировщик
-│           └── jobs/
-│               ├── flush-stats.ts
-│               ├── poll-stale-jobs.ts
-│               ├── sync-fal-pricing.ts
-│               └── reconcile-fal-usage.ts
+│           ├── index.ts        # entry point + graceful shutdown
+│           ├── config.ts       # env-парсинг через Zod
+│           ├── di.ts           # composition root (wires core jobs + Scheduler)
+│           └── metrics-server.ts  # /metrics side-port (Stage 11)
 │
 ├── migrations/
 │   ├── postgres/
@@ -163,12 +161,17 @@ pnpm workspaces. Пакеты в `packages/`.
 │
 ├── scripts/                    # операционные скрипты (CLI, миграции CH)
 │   ├── create-api-key.ts
+│   ├── seed-dev.ts
+│   ├── sync-pricing-from-csv.ts
+│   ├── reconcile-enter-manual.ts
 │   └── migrate-clickhouse.ts
 │
 └── ops/
     ├── grafana/
     ├── prometheus/
-    └── nginx/
+    ├── alertmanager/
+    ├── caddy/                  # reverse proxy (Caddy + auto-LE), НЕ nginx
+    └── scripts/                # up / down / deploy / backup-*
 ```
 
 ### 4.1 Иерархия пакетов
@@ -250,7 +253,7 @@ CREATE INDEX idx_api_keys_project ON api_keys(project_id);
 
 #### `pricing` — цены моделей
 
-Заполняется автоматически воркером `sync-fal-pricing`.
+Заполняется оператором через CSV-импорт (`pnpm sync:pricing-from-csv`, Stage 9). Колонка `source`: `'auto'` (строки из CSV-импорта) vs `'manual'` (ручной override, который импорт никогда не трогает). Автосинк из fal Pricing API отложен — fal его не экспонирует (TODO #40).
 
 ```sql
 CREATE TABLE pricing (
@@ -301,19 +304,25 @@ CREATE INDEX idx_requests_external_id ON requests(external_id);
 - `provider_metadata` — JSONB-карман для всего, что специфично провайдеру и не нужно типизированно (логи, queue_position, и т.п. при добавлении Replicate / других provider'ов). На MVP пустой объект.
 - `metric_emitted_at` — NULL до первого emit, NOW() после. Защита от двойного emit между `/v1/queue/status` route'ом и Stage 8 sweeper'ом. Single-writer pattern через atomic `UPDATE ... WHERE metric_emitted_at IS NULL RETURNING id` (см. §11.2).
 
-#### `billing_reconciliation` — результат сверки с fal Usage API
+#### `billing_reconciliation` — результат ручной сверки (operator CLI) с ClickHouse-агрегатом
+
+Заполняется оператором через `pnpm reconcile:enter-manual` (Stage 9 — fal не экспонирует Usage API). Shape соответствует миграции `0003`:
 
 ```sql
+CREATE TYPE drift_level AS ENUM ('silent', 'moderate', 'significant', 'critical');
+
 CREATE TABLE billing_reconciliation (
-  id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  date            DATE NOT NULL UNIQUE,
-  our_cost_usd    NUMERIC(12, 4) NOT NULL,
-  fal_cost_usd    NUMERIC(12, 4) NOT NULL,
-  delta_usd       NUMERIC(12, 4) NOT NULL,
-  delta_percent   NUMERIC(6, 3) NOT NULL,
-  reconciled_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  details         JSONB
+  id                   UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  period_date          DATE NOT NULL UNIQUE,
+  fal_billed_usd       NUMERIC(14, 4) NOT NULL,   -- fal invoice total, введён оператором
+  gateway_recorded_usd NUMERIC(14, 4) NOT NULL,   -- ClickHouse-агрегат нашей записанной стоимости
+  drift_percent        NUMERIC(8, 4),             -- NULL когда fal_billed=0, а gateway>0
+  drift_level          drift_level NOT NULL,        -- silent | moderate | significant ('critical' зарезервирован, reconcile использует 3 уровня)
+  orphan_count         INTEGER NOT NULL DEFAULT 0,
+  details              JSONB NOT NULL DEFAULT '{}', -- { source, entered_at, cli_version?, operator_note?, history?[] }
+  created_at           TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+-- NB: updated_at пока нет (TODO #35).
 ```
 
 ### 5.2 ClickHouse (аналитика)
@@ -714,7 +723,7 @@ GET /health/ready  # readiness
    - Кэшируем результат в Redis с TTL = (`exp` - now).
 6. Прикрепляем `AuthenticatedContext { project, source: 'jwt', user_id: token.sub }`.
 
-JWKS endpoint: `https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com`.
+JWKS endpoint: `https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com` (JWK-формат, который ожидает `jose.createRemoteJWKSet`). **НЕ** `/robot/v1/metadata/x509/...` — тот возвращает x509-сертификаты другой формы и даёт `JWKSInvalid` на каждой проверке (Stage 2 баг; anti-regression комментарий зафиксирован в `jwt-service.ts`).
 Кэш JWKS — **только in-memory** внутри `jose.createRemoteJWKSet` (один инстанс на процесс, TTL по `Cache-Control` ответа Google). В Redis JWKS **не кладём** — это публичные ключи, расходы на распределённый кэш не оправданы, а инвалидация по `kid` уже встроена в jose.
 
 Redis для JWT используется ровно одной строкой кэша: `jwt:{sha256(token)}` — это результат полной валидации (`AuthenticatedContext` или маркер "невалиден"), а не сами ключи.
@@ -746,7 +755,7 @@ Redis для JWT используется ровно одной строкой �
    ```
    - Нет — `401`.
    - Кэшируем 60s.
-5. Асинхронно обновляем `last_used_at` (через очередь).
+5. Асинхронно обновляем `last_used_at` (через очередь). **MVP-статус**: `ApiKeyService.markUsed` существует, но ещё не вызывается из hot-path, поэтому `last_used_at` пока НЕ заполняется (TODO: async-обновление вне hot-path — `markUsed` синхронный, см. TODO.md).
 6. Прикрепляем `AuthenticatedContext { project, source: 'api_key', key_id }`.
 
 ### 7.3 Управление API-ключами
@@ -1765,7 +1774,7 @@ by the number of distinct values — pathological growth.
 - `projects.fal_api_key` (override) — plain text в Postgres на старте. TODO: pgcrypto когда появится первый override.
 - Наши API-ключи — только хэши в БД. Полный ключ виден владельцу один раз.
 - SQL — параметризованные.
-- Body limit: 25 MB на upload, 1 MB на остальные.
+- Body limit: 20 MB на upload, 1 MB на остальные.
 - `@fastify/helmet` для security-заголовков.
 - CORS:
   - Для мобилок не нужен.
@@ -3353,7 +3362,7 @@ shipped artifacts.
 |---|---|---|
 | 1 | `aud` в Firebase JWT | Каждое приложение в своём Firebase-проекте, `aud` = Firebase project ID. |
 | 2 | API-ключи fal.ai | `FAL_API_KEY` — **mandatory env var** (без него процесс не стартует). Поле `projects.fal_api_key` — опциональный per-project override; разрешает onboarding нового проекта без admin-вмешательства. Route resolves `apiKey = project.fal_api_key ?? config.FAL_API_KEY`. |
-| 3 | Pricing | Автосинхронизация из fal Pricing API ежедневно. Ручной override через `source='manual'`. |
+| 3 | Pricing | Operator-curated ручной CSV-импорт (`pnpm sync:pricing-from-csv`); override через `source='manual'`. Автосинк из fal Pricing API отложен — fal его не экспонирует (Stage 9 C4, TODO #40). См. §8.1. |
 | 4 | Аутентификация | Два механизма: Firebase JWT для мобилок, наши API-ключи (`agw_live_*`) для бэкендов. Маршрутизация по префиксу токена. |
 | 5 | Firebase App Check | Отложено. Решение позже. |
 | 6 | Sentry проекты | Один общий для gateway + worker. |
