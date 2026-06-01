@@ -1206,3 +1206,48 @@ should bring it back into scope.
 - **Current impact**: nil under simple-recreate cadence (deploys
   rarely touch the script). Becomes loud the first time someone
   changes deploy.sh itself.
+
+## #49 Manual operator-push deploy (build-on-server, no GitHub/ghcr)
+
+- **Now**: the only wired deploy path is push-to-`main` → GitHub
+  Actions (`deploy.yml`) builds a multi-arch image → pushes to
+  `ghcr.io` → ssh to the host → `deploy.sh` runs `git reset --hard
+  origin/main` + `docker compose pull` (the ghcr image). So both the
+  source AND the image route through GitHub. Fine for the trunk-based
+  default, but couples every deploy to GitHub + ghcr availability +
+  CI minutes.
+- **Trigger**: operator wants to deploy WITHOUT GitHub in the loop —
+  push their local tree straight to the box and have it build there.
+  Reasons: full control over deploy timing (decoupled from merge),
+  a GitHub/ghcr outage, no-CI-minutes / air-gapped preference, or
+  iterating on the host before a change is merge-ready.
+- **Plan** (two flavors, additive — do NOT remove the GitHub path):
+  - **A. Manual trigger, same GitHub source (smallest):** add
+    `workflow_dispatch:` to `deploy.yml` (operator clicks "Run
+    workflow"), OR just ssh in and run `./ops/scripts/deploy.sh`
+    yourself — it's already the same script CI runs. Still pulls
+    source/image from GitHub/ghcr; only the *trigger* is manual.
+  - **B. Operator git-push, build on the host (no GitHub at all):**
+    - Bare repo on the host: `git init --bare /opt/ai-gateway.git`
+      with a `post-receive` hook that
+      `git --work-tree=/opt/ai-gateway --git-dir=/opt/ai-gateway.git
+      checkout -f main` then runs a new `ops/scripts/deploy-local.sh`.
+    - Operator side: `git remote add prod
+      deploy@<host>:/opt/ai-gateway.git` then `git push prod main`.
+    - `deploy-local.sh` = `deploy.sh` MINUS the `git fetch/reset
+      origin/main` (code arrives via the push) and with `docker
+      compose build` instead of `compose pull` (build the image on
+      the host from the pushed source). Keep the `.env` precondition,
+      `migrate:all`-before-restart, `up -d`, and the health-retry
+      loop unchanged.
+    - Rollback: `git push prod <old-sha>:main` (or checkout the old
+      sha on the host + rebuild) — no ghcr image history to pull from.
+  - **Tradeoffs of B**: the build runs on the (small) VPS → slower +
+    needs build RAM/deps in the image stage; single-arch (host arch
+    only — fine for one box); no ghcr image registry for audit/
+    rollback. In exchange: zero GitHub/ghcr dependency and the
+    operator owns deploy timing end-to-end.
+  - **Unchanged either way**: prod overlay, Caddy, `.env` contract,
+    migrate-before-restart, simple-recreate (decision H).
+- **Current impact**: nil — push-to-main covers the pilot. This is an
+  opt-in alternative; `docs/server-setup.md §15` points here.

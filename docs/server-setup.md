@@ -971,6 +971,15 @@ the failure mode auto-deploy specifically prevents. The deploy script
 itself is the same script either way — auto vs manual only differs
 in who triggers it.
 
+**Alternative — operator-push deploy (no GitHub/ghcr):** if you'd
+rather push your local tree straight to the host and build the image
+THERE instead of routing source + image through GitHub + ghcr, that's
+a deferred opt-in, not wired today. Design in `TODO.md #49`: a bare
+repo on the host (`/opt/ai-gateway.git`) with a `post-receive` hook
+running a `deploy-local.sh` that builds on the box (`compose build`
+instead of `compose pull`) and skips the `git reset origin/main`. The
+push-to-main CI path above stays the default.
+
 ---
 
 ## 16. First-deploy smoke checklist
