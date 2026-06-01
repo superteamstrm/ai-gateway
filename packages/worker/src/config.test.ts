@@ -55,6 +55,9 @@ describe('loadWorkerConfig — defaults', () => {
     const config = loadWorkerConfig(REQUIRED_ENV);
     expect(config.WORKER_FLUSH_STATS_INTERVAL_MS).toBe(WORKER_DEFAULTS.flushStatsIntervalMs);
     expect(config.WORKER_FLUSH_STATS_MAX_ITERATIONS).toBe(WORKER_DEFAULTS.flushStatsMaxIterations);
+    expect(config.WORKER_FLUSH_STATS_WALL_TIME_BUDGET_MS).toBe(
+      WORKER_DEFAULTS.flushStatsWallTimeBudgetMs,
+    );
     expect(config.WORKER_POLL_STALE_INTERVAL_MS).toBe(WORKER_DEFAULTS.pollStaleIntervalMs);
     expect(config.WORKER_POLL_STALE_THRESHOLD_MS).toBe(WORKER_DEFAULTS.pollStaleStaleThresholdMs);
     expect(config.WORKER_POLL_STALE_REPOLL_MS).toBe(WORKER_DEFAULTS.pollStaleRePollThresholdMs);

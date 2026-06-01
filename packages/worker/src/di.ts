@@ -144,7 +144,7 @@ export function buildWorkerDeps(config: WorkerConfig): WorkerDeps {
   const flushStatsJob = new FlushStatsJob({
     writer: statsWriter,
     logger,
-    wallTimeBudgetMs: config.WORKER_FLUSH_STATS_INTERVAL_MS,
+    wallTimeBudgetMs: config.WORKER_FLUSH_STATS_WALL_TIME_BUDGET_MS,
     maxIterations: config.WORKER_FLUSH_STATS_MAX_ITERATIONS,
   });
 

@@ -66,6 +66,21 @@ const ConfigSchema = z.object({
     .int()
     .positive()
     .default(WORKER_DEFAULTS.flushStatsMaxIterations),
+  /**
+   * Wall-clock cap (ms) on a SINGLE flush-stats tick's drain loop.
+   * Distinct from `WORKER_FLUSH_STATS_INTERVAL_MS` (the scheduler
+   * cadence): the budget bounds how long one tick may drain a
+   * backlog before yielding, so a stuck/large buffer can't block
+   * graceful shutdown. Default 30s per `FlushStatsJob` JSDoc — must
+   * be >= the interval to be meaningful. Previously this knob did
+   * not exist and the job was wired to the 5s interval, silently
+   * capping the documented 30s budget (review fix).
+   */
+  WORKER_FLUSH_STATS_WALL_TIME_BUDGET_MS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(WORKER_DEFAULTS.flushStatsWallTimeBudgetMs),
 
   /**
    * Interval between poll-stale-jobs ticks (ms). Default 5 minutes —
