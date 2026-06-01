@@ -167,7 +167,13 @@ export async function retryFetch(opts: RetryFetchOptions): Promise<Response> {
         });
         return response;
       }
-      // Retryable response (5xx etc).
+      // Retryable response (5xx etc). Release the PREVIOUS discarded
+      // response's body back to the undici socket pool before we
+      // overwrite it — an unconsumed body keeps the socket checked
+      // out, so a sustained 5xx storm would exhaust the pool. The
+      // final response we actually return is never drained (we only
+      // drain the one being replaced).
+      drainResponseBody(lastResponse);
       lastResponse = response;
       lastError = undefined;
       opts.onAttempt?.({
@@ -181,6 +187,9 @@ export async function retryFetch(opts: RetryFetchOptions): Promise<Response> {
       if (!opts.isRetryableError(err)) {
         throw err;
       }
+      // A prior retryable 5xx response we kept in lastResponse is now
+      // superseded by an error attempt — drain it too.
+      drainResponseBody(lastResponse);
       lastResponse = undefined;
       lastError = err;
       opts.onAttempt?.({
@@ -199,6 +208,22 @@ export async function retryFetch(opts: RetryFetchOptions): Promise<Response> {
 
   if (lastResponse) return lastResponse;
   throw lastError;
+}
+
+/**
+ * Cancels an unconsumed response body so undici releases the socket
+ * back to the pool. No-op for undefined / body-less responses (and
+ * tolerant of mock Response objects in tests). Fire-and-forget — we
+ * never block the retry loop on the cancel.
+ */
+function drainResponseBody(response: Response | undefined): void {
+  if (!response) return;
+  try {
+    void response.body?.cancel().catch(() => {});
+  } catch {
+    // Body already locked / consumed, or a mock without a real
+    // stream — nothing to release.
+  }
 }
 
 function throwIfAborted(signal?: AbortSignal): void {

@@ -103,11 +103,22 @@ async function runWithTimeout(probe: ProbeFn, timeoutMs: number): Promise<void> 
   // cutoff and discards a late-arriving resolve from the probe.
   let timeoutHandle: NodeJS.Timeout | undefined;
   const timeoutPromise = new Promise<never>((_, reject) => {
-    timeoutHandle = setTimeout(() => reject(new Error(`probe timed out after ${timeoutMs}ms`)), timeoutMs);
+    timeoutHandle = setTimeout(
+      () => reject(new Error(`probe timed out after ${timeoutMs}ms`)),
+      timeoutMs,
+    );
   });
 
+  // Capture the probe promise so a LATE rejection — the probe loses
+  // the race against the timeout, then rejects after `Promise.race`
+  // already settled — doesn't surface as an unhandledRejection. The
+  // race verdict already stands; this `.catch` only orphans the
+  // settled rejection.
+  const probePromise = probe();
+  probePromise.catch(() => {});
+
   try {
-    await Promise.race([probe(), timeoutPromise]);
+    await Promise.race([probePromise, timeoutPromise]);
   } finally {
     if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
   }

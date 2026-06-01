@@ -92,16 +92,25 @@ export class StatsBuffer {
       return;
     }
 
-    const signal = AbortSignal.timeout(this.timeoutMs);
+    // Manual clearable timer rather than AbortSignal.timeout: the
+    // latter leaves an un-cancellable timer pending for the full
+    // timeout even when the push wins the race, so under load every
+    // emit would leave a stray 50ms timer keeping the event loop
+    // warm. Clearing it on the happy path avoids that.
+    let timeoutHandle: NodeJS.Timeout | undefined;
     const timeoutPromise = new Promise<'timeout'>((resolve) => {
-      signal.addEventListener('abort', () => resolve('timeout'), { once: true });
+      timeoutHandle = setTimeout(() => resolve('timeout'), this.timeoutMs);
     });
 
-    const outcome = await Promise.race([this.tryPush(serialized), timeoutPromise]);
-    if (outcome === 'ok') {
-      return;
+    try {
+      const outcome = await Promise.race([this.tryPush(serialized), timeoutPromise]);
+      if (outcome === 'ok') {
+        return;
+      }
+      this.metrics.inc('stats_emit_failed_total', { reason: outcomeToReason(outcome) });
+    } finally {
+      if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
     }
-    this.metrics.inc('stats_emit_failed_total', { reason: outcomeToReason(outcome) });
   }
 
   private async tryPush(serialized: string): Promise<'ok' | 'overflow' | 'redis_error'> {

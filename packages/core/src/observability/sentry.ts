@@ -391,8 +391,9 @@ function inflateError(serialized: PinoLogRecord['err']): Error {
   // recursively under `cause`. The Sentry SDK walks the chain at
   // capture time when ES2022 `Error.cause` is set.
   if (serialized.cause !== undefined) {
-    // biome-ignore lint/suspicious/noExplicitAny: ES2022 cause assignment
-    (err as any).cause = serialized.cause;
+    // ES2022 `Error.cause` is typed `unknown` — a precise intersection
+    // assignment avoids `any` (CLAUDE.md §4.1) without a TODO.
+    (err as Error & { cause?: unknown }).cause = serialized.cause;
   }
   return err;
 }

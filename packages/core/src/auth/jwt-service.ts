@@ -1,5 +1,10 @@
 import { createHash } from 'node:crypto';
-import { AuthError, ForbiddenError, toProjectId } from '@ai-gateway/shared';
+import {
+  AuthError,
+  ForbiddenError,
+  ProviderUnavailableError,
+  toProjectId,
+} from '@ai-gateway/shared';
 import { type JWTPayload, type JWTVerifyGetKey, createRemoteJWKSet, jwtVerify } from 'jose';
 import { z } from 'zod';
 import type { RedisClient } from '../cache/client.js';
@@ -68,6 +73,27 @@ const JwtCacheEntrySchema = z
 const GOOGLE_JWKS_URL = new URL(
   'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com',
 );
+
+/**
+ * Distinguishes "we couldn't retrieve / parse Google's JWKS" (our or
+ * Google's infrastructure problem) from "this token is genuinely
+ * bad" (signature / claims / expiry). The former must surface as a
+ * 5xx — returning 401 to a mobile client during a Google JWKS outage
+ * would tell every app to log its user out. jose tags JWKS-retrieval
+ * failures with an `ERR_JWKS_*` code; a raw network failure fetching
+ * the key set arrives as a non-JOSE `TypeError('fetch failed')`.
+ *
+ * `ERR_JWKS_NO_MATCHING_KEY` is deliberately NOT treated as infra:
+ * jose re-fetches once on a kid miss, so a miss that survives the
+ * refresh is almost always a forged / stale token → stays 401.
+ */
+function isJwksInfraError(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  if (code === 'ERR_JWKS_TIMEOUT' || code === 'ERR_JWKS_INVALID') {
+    return true;
+  }
+  return err instanceof TypeError && /fetch/i.test(err.message);
+}
 
 export interface JwtServiceOptions {
   readonly redis: RedisClient;
@@ -185,6 +211,13 @@ export class JwtService {
       });
       payload = result.payload;
     } catch (err) {
+      // A JWKS-retrieval / parse failure is OUR (or Google's) infra
+      // problem, not a bad token — surface 5xx so clients retry
+      // rather than logging the user out. Genuine token failures
+      // (signature, claims, expiry) stay 401.
+      if (isJwksInfraError(err)) {
+        throw new ProviderUnavailableError('Firebase JWKS unavailable', { cause: err });
+      }
       throw new AuthError('Invalid JWT signature or claims', { cause: err });
     }
 

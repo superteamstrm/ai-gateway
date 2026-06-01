@@ -96,7 +96,13 @@ export async function validateImageMime(file: Uint8Array): Promise<AllowedImageM
 
   const detectedMime = detected?.mime ?? 'unknown';
   if (!isAllowed(detectedMime)) {
-    throw new ValidationError(`Upload MIME ${JSON.stringify(detectedMime)} not in allowlist`, {
+    // Generic message — the error plugin returns `message` in the
+    // response body, and the §9.2 stance is the client learns only
+    // THAT the upload was rejected, not the detected type (don't
+    // confirm to an attacker that their disguised .exe was sniffed
+    // as e.g. application/x-msdownload). The detected MIME stays in
+    // `cause`, which is operator-/log-only.
+    throw new ValidationError('Upload is not an allowed image type', {
       cause: {
         reason: 'mime_not_allowed',
         detected: detectedMime,

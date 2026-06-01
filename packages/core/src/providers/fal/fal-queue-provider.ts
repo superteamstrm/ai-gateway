@@ -136,7 +136,14 @@ export class FalQueueProvider implements QueueProvider {
       );
     }
 
-    const url = `${this.baseUrl}/${input.model}`;
+    // Encode each path segment so a model containing reserved URL
+    // chars (?, #, space) can't inject a query/fragment into the
+    // submit URL. Slashes are legitimate fal path separators
+    // (`fal-ai/flux/dev`), so encode per-segment and rejoin —
+    // encoding the whole string would escape the slashes and break
+    // the route.
+    const encodedModel = input.model.split('/').map(encodeURIComponent).join('/');
+    const url = `${this.baseUrl}/${encodedModel}`;
     const start = Date.now();
 
     let response: Response;
