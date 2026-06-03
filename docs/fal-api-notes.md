@@ -267,6 +267,60 @@ Every fal response carries:
 
 Host: `https://api.fal.ai` (different stack from `queue.fal.run`).
 
+### UPDATE 2026-06 — billing-events API now exists (reverses C4)
+
+fal has since shipped a structured **billing-events** endpoint that
+gives us fal's **exact per-request cost**. This reverses the Stage 9 C4
+"no usage API" conclusion below (kept for the historical record). The
+`billing-sync` worker job consumes this (see `FalAccountProvider`,
+TODO #40). Verified live by the operator on 2026-06-01.
+
+```
+GET https://api.fal.ai/v1/models/billing-events
+  ?request_id=<id>&request_id=<id>...   # repeatable, ≤50 per call
+  &start=<ISO>&end=<ISO>                 # BOTH required (see caveat)
+  &endpoint_id=<app_id>                  # optional filter
+  &cursor=<opaque>                       # cursor pagination
+Authorization: Key <ADMIN_API_KEY>       # ADMIN scope, not FAL_API_KEY
+```
+
+- **Auth is a separate ADMIN key** (`FAL_ADMIN_API_KEY`), not the
+  queue `FAL_API_KEY`. Same `Key ` header prefix.
+- **`start`+`end` are mandatory.** An id-only query returns nothing —
+  the window must contain the request timestamps (verified empirically).
+  Our job widens the window by 1h below the oldest pending completion.
+- Window ≤ 90 days, ≤ 10k events/page; follow `next_cursor` while
+  `has_more` is true.
+
+Response (HTTP 200):
+```json
+{
+  "billing_events": [
+    {
+      "request_id": "019e2be1-...",
+      "endpoint_id": "fal-ai/flux/dev",
+      "timestamp": "2026-06-01T10:00:00.000Z",
+      "output_units": 1,
+      "unit_price": 0.025,
+      "percent_discount": 0,
+      "cost_estimate_nano_usd": 1500000000
+    }
+  ],
+  "next_cursor": null,
+  "has_more": false
+}
+```
+
+- **`cost_estimate_nano_usd` is nano-USD: divide by `1e9` for USD**
+  (1_500_000_000 → $1.50). We convert via `Decimal` (no float rounding)
+  and store the exact value in ClickHouse `request_billing`.
+- A single `request_id` may carry **multiple line items**; sum
+  `cost_estimate_nano_usd` across them per request.
+- `output_units` / `unit_price` / `percent_discount` are nullable.
+- This is fal's own number — the ground truth for per-project spend,
+  distinct from the `request_events.cost_usd` estimate we stamp from
+  our `pricing` table.
+
 ### Stage 9 C4 discovery (2026-05-19) — blocker found
 
 Comprehensive REST probing across the candidate hosts and paths

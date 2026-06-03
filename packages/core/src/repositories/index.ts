@@ -22,6 +22,12 @@ export type {
 } from './pricing-repo.js';
 export { createProjectsRepo } from './projects-repo.js';
 export type { ProjectsRepo, ProjectsRepoDbClient } from './projects-repo.js';
+export { createRequestBillingRepo } from './request-billing-repo.js';
+export type {
+  RequestBillingRepo,
+  RequestBillingRepoOptions,
+  RequestBillingRow,
+} from './request-billing-repo.js';
 export { createRequestsRepo } from './requests-repo.js';
 export { STATS_TERMINAL_STATUSES, createStatsRepo } from './stats-repo.js';
 export type {
@@ -34,11 +40,13 @@ export type {
   StatsTerminalStatus,
 } from './stats-repo.js';
 export type {
+  FindUnbilledTerminalInput,
   InFlightStatus,
   RequestInsertInput,
   RequestStatus,
   RequestsRepo,
   RequestsRepoDbClient,
   TerminalStatus,
+  UnbilledRequest,
   UpdateStatusInput,
 } from './requests-repo.js';

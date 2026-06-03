@@ -38,6 +38,16 @@ const ConfigSchema = z.object({
    */
   FAL_API_KEY: z.string().min(1, 'FAL_API_KEY is required'),
 
+  /**
+   * fal **Admin** API key for the billing-sync job (TODO #40 — pulls
+   * exact per-request cost from api.fal.ai/v1/models/billing-events).
+   * Separate scope from FAL_API_KEY. Empty/unset → billing-sync is NOT
+   * scheduled (worker still runs everything else). Empty-string
+   * preprocess matches the GIT_SHA pattern so a Compose
+   * `${FAL_ADMIN_API_KEY:-}` substitution can't crash boot.
+   */
+  FAL_ADMIN_API_KEY: z.preprocess((v) => (v === '' ? undefined : v), z.string().min(1).optional()),
+
   /** Postgres connection string. Reads in-flight requests, updates statuses. */
   POSTGRES_URL: z.string().url('POSTGRES_URL must be a valid URL'),
   /** Redis connection string. Source of the stats:buffer drained into ClickHouse. */
@@ -130,6 +140,16 @@ const ConfigSchema = z.object({
     .int()
     .positive()
     .default(WORKER_DEFAULTS.pollStaleBatchLimit),
+
+  /**
+   * Interval between billing-sync ticks (ms). Default 5 min. Only used
+   * when FAL_ADMIN_API_KEY is set (otherwise the job isn't scheduled).
+   */
+  WORKER_BILLING_SYNC_INTERVAL_MS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(WORKER_DEFAULTS.billingSyncIntervalMs),
 
   /**
    * TCP port for the Prometheus `/metrics` scrape target (Stage 11

@@ -1135,9 +1135,66 @@ Tracked in the new TODO #40 ("fal Pricing/Usage API когда
 programmatic billing API → revisit Stage 9 with the original
 D1 auto-sync design."
 
+> **UPDATE 2026-06:** TODO #40 partially triggered — fal shipped a
+> **billing-events** API that DOES return a per-request fal-billed
+> list. The per-request exact-cost half is now built (§8.6,
+> `billing-sync` job). Orphan detection (#15) and auto-derived daily
+> reconciliation from those sums remain Phase 2 — the manual CLI above
+> stays the source of the `billing_reconciliation` aggregate for now.
+
 ### 8.5 Для клиентов
 
 В `/v1/stats/me` — наша подсчитанная стоимость. На UI: "оценочная, точная по итогам месяца от fal.ai".
+
+### 8.6 Точная стоимость per-request — billing-sync (2026-06)
+
+fal's **billing-events** API (`GET api.fal.ai/v1/models/billing-events`,
+admin-key scoped) returns fal's **exact per-request cost**. This is the
+*usage* half of the original D1 auto-sync design, unblocked after the
+Stage 9 C4 "no usage API" finding (see `docs/fal-api-notes.md` "UPDATE
+2026-06"). It is distinct from the `request_events.cost_usd` **estimate**
+the gateway stamps from our `pricing` table — billing-sync records fal's
+own number, the ground truth for per-project spend.
+
+**`FalAccountProvider`** (`core/providers/fal/`) — read-only client for
+`api.fal.ai`, separate from `FalQueueProvider` (`queue.fal.run`). GET is
+idempotent → retried on 5xx/network (same backoff harness). Converts
+`cost_estimate_nano_usd / 1e9` → USD via `Decimal` (no float rounding),
+follows cursor pagination, maps fal errors to `ProviderError` subclasses.
+Auth via `FAL_ADMIN_API_KEY` (admin scope, NOT the queue `FAL_API_KEY`).
+
+**`billing-sync` job** (`core/jobs/`, scheduled in `worker/` every ~5
+min, **opt-in** — only when `FAL_ADMIN_API_KEY` is set). Each tick:
+
+1. Abandon terminal requests still unbilled past 24 h (stop re-checking
+   forever) — non-fatal.
+2. Find ≤50 terminal requests with a fal `external_id`, not yet
+   billing-resolved, completed > 5 min ago (lag buffer — give fal time
+   to bill).
+3. Query billing-events for those ids within a covering window
+   (`start`+`end` are mandatory — an id-only query returns nothing).
+4. Sum fal's cost per `request_id` (a request may have >1 line item),
+   map to our project via `external_id`, INSERT into ClickHouse
+   `request_billing`.
+5. Mark `requests.billed_synced_at = now()`. Requests fal hasn't billed
+   yet stay pending → retried next tick. Completeness comes from the
+   pending→retry loop, not the fixed lag.
+
+**Idempotency:** `request_billing` is `ReplacingMergeTree(synced_at)`
+keyed by `request_id`; a crash between the CH write and the Postgres
+mark re-syncs without double-counting. Storage: Postgres migration
+`0005` (`requests.billed_synced_at` + a partial index on pending
+terminal rows); ClickHouse migration `0001_request_billing`.
+
+**Surfaced** in the Grafana "Projects — usage & spend" dashboard as the
+`actual_spend_usd` column + an actual-spend-over-time panel, alongside
+the estimate.
+
+**Phase 2 (not yet built):** derive the daily `billing_reconciliation`
+aggregate from `request_billing` sums (replacing the manual CLI for the
+common case) and close the #15 orphan-detection path via a window-sweep
+over billing-events. The manual reconcile CLI (§8.4) stays as the
+authoritative aggregate until then.
 
 ---
 

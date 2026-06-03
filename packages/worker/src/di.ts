@@ -1,7 +1,9 @@
 import {
+  BillingSyncJob,
   type ClickHouseConnection,
   ClickHouseStatsWriter,
   type DbClient,
+  FalAccountProvider,
   FalQueueProvider,
   FlushStatsJob,
   type Job,
@@ -21,6 +23,7 @@ import {
   createPricingRepo,
   createPrometheusMetricsRecorder,
   createRedisClient,
+  createRequestBillingRepo,
   createRequestsRepo,
   createSentryPinoStream,
   initSentry,
@@ -182,6 +185,33 @@ export function buildWorkerDeps(config: WorkerConfig): WorkerDeps {
 
   const scheduler = new Scheduler({ logger, metrics });
 
+  const scheduledJobs: ScheduledJob[] = [
+    { job: flushStatsJob, intervalMs: config.WORKER_FLUSH_STATS_INTERVAL_MS },
+    { job: pollStaleJobsJob, intervalMs: config.WORKER_POLL_STALE_INTERVAL_MS },
+  ];
+
+  // billing-sync is opt-in: only scheduled when FAL_ADMIN_API_KEY is set
+  // (TODO #40 — pulls fal's exact per-request cost from the
+  // billing-events platform API into ClickHouse `request_billing`).
+  if (config.FAL_ADMIN_API_KEY) {
+    const billingSyncJob = new BillingSyncJob({
+      requestsRepo,
+      billingRepo: createRequestBillingRepo({ clickhouse: clickhouse.client }),
+      accountProvider: new FalAccountProvider({
+        adminApiKey: config.FAL_ADMIN_API_KEY,
+        metrics,
+      }),
+      clock: systemClock,
+      logger,
+    });
+    scheduledJobs.push({
+      job: billingSyncJob,
+      intervalMs: config.WORKER_BILLING_SYNC_INTERVAL_MS,
+    });
+  } else {
+    logger.info('billing-sync NOT scheduled — FAL_ADMIN_API_KEY is unset');
+  }
+
   return {
     db,
     redis,
@@ -191,10 +221,7 @@ export function buildWorkerDeps(config: WorkerConfig): WorkerDeps {
     metricsRegistry,
     sentry,
     scheduler,
-    scheduledJobs: [
-      { job: flushStatsJob, intervalMs: config.WORKER_FLUSH_STATS_INTERVAL_MS },
-      { job: pollStaleJobsJob, intervalMs: config.WORKER_POLL_STALE_INTERVAL_MS },
-    ],
+    scheduledJobs,
     shutdown: { db, redis, statsWriter },
   };
 }

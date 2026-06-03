@@ -78,6 +78,15 @@ export const WORKER_DEFAULTS = Object.freeze({
   pollStaleBatchLimit: 50,
 
   /**
+   * Scheduler tick interval for `billing-sync` (fal exact-cost pull,
+   * TODO #40). 5 minutes — completeness comes from the pending→retry
+   * loop, not this cadence; the job only syncs requests completed
+   * more than its lag buffer (5 min) ago. Only scheduled when
+   * `FAL_ADMIN_API_KEY` is set.
+   */
+  billingSyncIntervalMs: 5 * 60 * 1_000,
+
+  /**
    * Wall-clock cap on the whole shutdown sequence. Per the existing
    * gateway convention (`packages/gateway/src/shutdown.ts`). After
    * this, `process.exit(1)` — accept some pending work being dropped

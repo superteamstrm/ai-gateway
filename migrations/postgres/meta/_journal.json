@@ -36,6 +36,13 @@
       "when": 1779180980738,
       "tag": "0004_calm_darkstar",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1780493832658,
+      "tag": "0005_faithful_champions",
+      "breakpoints": true
     }
   ]
 }

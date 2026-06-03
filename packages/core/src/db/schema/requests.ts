@@ -53,6 +53,14 @@ export const requests = pgTable(
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     completedAt: timestamp('completed_at', { withTimezone: true }),
     lastPolledAt: timestamp('last_polled_at', { withTimezone: true }),
+    /**
+     * NULL until the billing-sync job (TODO #40) resolves this request's
+     * fal billing — either wrote its exact cost to ClickHouse
+     * `request_billing` (matched a billing-event by `external_id`) OR
+     * gave up after the abandon window (no fal billing data). NULL =
+     * still pending → the sync job re-checks it on the next tick.
+     */
+    billedSyncedAt: timestamp('billed_synced_at', { withTimezone: true }),
   },
   (table) => [
     index('idx_requests_status')
@@ -60,6 +68,13 @@ export const requests = pgTable(
       .where(sql`${table.status} IN ('queued', 'in_progress')`),
     index('idx_requests_project').on(table.projectId, sql`${table.createdAt} DESC`),
     index('idx_requests_external_id').on(table.externalId),
+    // Drives the billing-sync scan: terminal rows not yet billing-resolved,
+    // ordered by completion so the oldest pending requests sync first.
+    index('idx_requests_billing_pending')
+      .on(table.completedAt)
+      .where(
+        sql`${table.billedSyncedAt} IS NULL AND ${table.status} IN ('completed', 'failed', 'timeout')`,
+      ),
   ],
 );
 

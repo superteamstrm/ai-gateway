@@ -838,6 +838,37 @@ should bring it back into scope.
 
 ## #40 fal Pricing/Usage API когда появится — revisit Stage 9 auto-sync design
 
+> **UPDATE 2026-06 — PARTIALLY TRIGGERED (usage/billing side done).**
+> fal shipped a structured **billing-events** API
+> (`GET api.fal.ai/v1/models/billing-events`, admin-key scoped) that
+> returns fal's **exact per-request cost**. Operator verified it live
+> 2026-06-01. This is the *usage* half of the original D1 design.
+>
+> **Implemented (Phase 1):**
+> - `FalAccountProvider.fetchBillingEvents` — reads billing-events,
+>   nano-USD → USD via Decimal, cursor pagination, admin-key auth.
+> - `billing-sync` worker job — every ~5 min pulls exact cost for
+>   terminal requests (lag buffer 5 min, abandon after 24 h), writes
+>   ClickHouse `request_billing` (ReplacingMergeTree, idempotent),
+>   marks `requests.billed_synced_at`. Opt-in via `FAL_ADMIN_API_KEY`.
+> - Postgres migration `0005` (`requests.billed_synced_at` + pending
+>   partial index); ClickHouse migration `0001_request_billing`.
+> - Grafana "Projects — usage & spend": added `actual_spend_usd`
+>   (fal-billed) column + an actual-spend-over-time panel.
+> - Shapes: `docs/fal-api-notes.md` "UPDATE 2026-06 — billing-events".
+>
+> **Still parked (this TODO stays open for):**
+> - **Pricing-table auto-sync** (`SyncFalPricingJob`, step 4 below):
+>   needs a *per-model pricing* API (`{unit, unit_price_usd}`), which
+>   STILL does not exist — C4 conclusion holds for pricing. We keep
+>   the manual CSV import (`pnpm sync:pricing-from-csv`).
+> - **Auto-reconcile + #15 orphan detection** (Phase 2): derive the
+>   daily `billing_reconciliation` aggregate from `request_billing`
+>   sums and close #15 via a window-sweep — not yet built.
+>
+> Everything below is the original (pre-trigger) plan, kept for the
+> pricing-sync + reconcile work that remains.
+
 - **Now**: Stage 9 C4 real-curl discovery (2026-05-19) confirmed
   fal does NOT publicly expose a structured pricing API or a
   usage-aggregation API at any host or auth scheme. Stage 9

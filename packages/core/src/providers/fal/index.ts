@@ -1,3 +1,9 @@
+export { FalAccountProvider } from './fal-account-provider.js';
+export type {
+  BillingEvent,
+  FalAccountProviderOptions,
+  FetchBillingEventsInput,
+} from './fal-account-provider.js';
 export { FalQueueProvider } from './fal-queue-provider.js';
 export type { FalQueueProviderOptions } from './fal-queue-provider.js';
 export { FalStorageProvider } from './fal-storage-provider.js';

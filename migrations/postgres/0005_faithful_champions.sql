@@ -1,0 +1,2 @@
+ALTER TABLE "requests" ADD COLUMN "billed_synced_at" timestamp with time zone;--> statement-breakpoint
+CREATE INDEX "idx_requests_billing_pending" ON "requests" USING btree ("completed_at") WHERE "requests"."billed_synced_at" IS NULL AND "requests"."status" IN ('completed', 'failed', 'timeout');

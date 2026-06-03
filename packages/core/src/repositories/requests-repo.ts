@@ -5,7 +5,7 @@ import {
   toProjectId,
   toRequestId,
 } from '@ai-gateway/shared';
-import { and, asc, eq, inArray, isNull, lt, or, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNotNull, isNull, lt, or, sql } from 'drizzle-orm';
 import type { DbClient } from '../db/client.js';
 import type * as schema from '../db/schema/index.js';
 import { projects } from '../db/schema/projects.js';
@@ -107,6 +107,27 @@ export interface FindStaleInFlightInput {
   readonly limit: number;
 }
 
+/**
+ * Projection for the billing-sync job (TODO #40): a terminal request
+ * whose fal billing hasn't been resolved yet. `externalId` is non-null
+ * (the query filters it) — it's the fal `request_id` the billing-events
+ * API is queried with.
+ */
+export interface UnbilledRequest {
+  readonly id: RequestId;
+  readonly externalId: string;
+  readonly projectId: ProjectId;
+  readonly projectName: string;
+  readonly model: string;
+  readonly completedAt: Date;
+}
+
+export interface FindUnbilledTerminalInput {
+  /** Only requests completed before this (the billing-lag buffer). */
+  readonly completedBefore: Date;
+  readonly limit: number;
+}
+
 export interface RequestsRepo {
   /** Inserts a new request and returns the persisted row. */
   insert(values: RequestInsertInput): Promise<RequestRow>;
@@ -181,6 +202,28 @@ export interface RequestsRepo {
    * documented in ARCHITECTURE.md §11.2.
    */
   acquireMetricEmitLock(id: RequestId): Promise<boolean>;
+
+  /**
+   * Terminal requests with a fal `external_id` whose billing isn't
+   * resolved yet (`billed_synced_at IS NULL`), completed before
+   * `completedBefore` (lag buffer), oldest first. Drives the billing-sync
+   * job (TODO #40); JOINs `projects` for the denormalized name.
+   */
+  findUnbilledTerminal(input: FindUnbilledTerminalInput): Promise<UnbilledRequest[]>;
+
+  /**
+   * Marks the given requests' billing resolved (`billed_synced_at = now()`)
+   * — called after their fal billing rows were written. Idempotent.
+   */
+  markBilledSynced(ids: readonly RequestId[]): Promise<void>;
+
+  /**
+   * Gives up on terminal requests still unbilled past the abandon window
+   * (`created_at < olderThan`) — no fal billing ever arrived, or
+   * `external_id` is NULL. Sets `billed_synced_at = now()` so the sync
+   * job stops retrying. Returns the count abandoned.
+   */
+  markBillingAbandoned(input: { readonly olderThan: Date }): Promise<number>;
 }
 
 export function createRequestsRepo(client: RequestsRepoDbClient): RequestsRepo {
@@ -307,6 +350,64 @@ export function createRequestsRepo(client: RequestsRepoDbClient): RequestsRepo {
         .where(and(eq(requests.id, id), isNull(requests.metricEmittedAt)))
         .returning({ id: requests.id });
       return result.length > 0;
+    },
+
+    async findUnbilledTerminal(input) {
+      const rows = await client.db
+        .select({
+          id: requests.id,
+          externalId: requests.externalId,
+          projectId: requests.projectId,
+          projectName: projects.name,
+          model: requests.model,
+          completedAt: requests.completedAt,
+        })
+        .from(requests)
+        .innerJoin(projects, eq(requests.projectId, projects.id))
+        .where(
+          and(
+            inArray(requests.status, ['completed', 'failed', 'timeout']),
+            isNull(requests.billedSyncedAt),
+            isNotNull(requests.externalId),
+            isNotNull(requests.completedAt),
+            lt(requests.completedAt, input.completedBefore),
+          ),
+        )
+        .orderBy(asc(requests.completedAt))
+        .limit(input.limit);
+
+      return rows.map((r) => ({
+        id: toRequestId(r.id),
+        // Non-null guaranteed by the isNotNull filters above.
+        externalId: r.externalId as string,
+        projectId: toProjectId(r.projectId),
+        projectName: r.projectName,
+        model: r.model,
+        completedAt: r.completedAt as Date,
+      }));
+    },
+
+    async markBilledSynced(ids) {
+      if (ids.length === 0) return;
+      await client.db
+        .update(requests)
+        .set({ billedSyncedAt: sql`NOW()` })
+        .where(inArray(requests.id, [...ids]));
+    },
+
+    async markBillingAbandoned(input) {
+      const updated = await client.db
+        .update(requests)
+        .set({ billedSyncedAt: sql`NOW()` })
+        .where(
+          and(
+            inArray(requests.status, ['completed', 'failed', 'timeout']),
+            isNull(requests.billedSyncedAt),
+            lt(requests.createdAt, input.olderThan),
+          ),
+        )
+        .returning({ id: requests.id });
+      return updated.length;
     },
   };
 }

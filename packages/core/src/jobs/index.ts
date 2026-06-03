@@ -1,3 +1,5 @@
+export { BillingSyncJob } from './billing-sync-job.js';
+export type { BillingSyncJobOptions } from './billing-sync-job.js';
 export { WORKER_DEFAULTS } from './defaults.js';
 export type { WorkerDefaults } from './defaults.js';
 export { FlushStatsJob } from './flush-stats-job.js';
