@@ -55,16 +55,24 @@ export interface UpdateStatusInput {
  *   doesn't read them on the per-row branch; `acquireMetricEmitLock`
  *   queries `metric_emitted_at` itself, and `response_url` is only used
  *   when fetching results (sweeper polls status, not result).
- * - `model` — used only for log payloads, which can resolve it later
- *   from the row via a separate SELECT if forensics need it. Keeping
- *   the sweeper's projection narrow trims memory under burst.
+ * - `model`, `project_name`, `external_id` ARE included (TODO #50):
+ *   the sweeper emits a per-project `request_events` row on terminal
+ *   transitions (same analytics producer as the route), and these
+ *   fields populate it. `response_url` / `provider_metadata` stay
+ *   excluded (sweeper polls status, not result; the emit-lock queries
+ *   `metric_emitted_at` itself).
  */
 export interface StaleRequest {
   readonly id: RequestId;
   readonly projectId: ProjectId;
+  /** `projects.name` — denormalized into the analytics `RequestEvent`. */
+  readonly projectName: string;
   /** `projects.fal_api_key`. NULL → caller falls back to env default. */
   readonly projectFalApiKey: string | null;
   readonly provider: string;
+  readonly model: string;
+  /** `requests.external_id` (provider request id); NULL if never assigned. */
+  readonly externalId: string | null;
   /** Original status URL from the provider — passed verbatim back to it. */
   readonly statusUrl: string;
   readonly authSource: 'jwt' | 'api_key';
@@ -245,8 +253,11 @@ export function createRequestsRepo(client: RequestsRepoDbClient): RequestsRepo {
         .select({
           id: requests.id,
           projectId: requests.projectId,
+          projectName: projects.name,
           projectFalApiKey: projects.falApiKey,
           provider: requests.provider,
+          model: requests.model,
+          externalId: requests.externalId,
           statusUrl: requests.statusUrl,
           authSource: requests.authSource,
           createdAt: requests.createdAt,
@@ -269,8 +280,11 @@ export function createRequestsRepo(client: RequestsRepoDbClient): RequestsRepo {
       return rows.map((r) => ({
         id: toRequestId(r.id),
         projectId: toProjectId(r.projectId),
+        projectName: r.projectName,
         projectFalApiKey: r.projectFalApiKey,
         provider: r.provider,
+        model: r.model,
+        externalId: r.externalId,
         statusUrl: r.statusUrl,
         authSource: r.authSource,
         createdAt: r.createdAt,

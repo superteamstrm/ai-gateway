@@ -2,8 +2,13 @@ import { type Clock, ValidationError } from '@ai-gateway/shared';
 import type { Logger } from '../observability/logger.js';
 import { noopMetricsRecorder } from '../observability/metrics/noop.js';
 import type { MetricsRecorder } from '../observability/metrics/recorder.js';
+import type { PricingService } from '../pricing/pricing-service.js';
 import type { QueueProvider } from '../providers/types.js';
-import { emitTerminalMetricsIfFirst } from '../queue/terminal-metrics.js';
+import {
+  type RequestEventEmitter,
+  type StatsEventProduction,
+  emitTerminalMetricsIfFirst,
+} from '../queue/terminal-metrics.js';
 import { isTerminalStatus } from '../queue/types.js';
 import type { RequestsRepo, StaleRequest } from '../repositories/requests-repo.js';
 import { WORKER_DEFAULTS } from './defaults.js';
@@ -59,6 +64,16 @@ export interface PollStaleJobsJobOptions {
    * limit you long before the backlog clears.
    */
   readonly batchLimit?: number;
+  /**
+   * Per-request analytics production (TODO #50). When BOTH are present,
+   * the sweeper emits a `RequestEvent` to the stats buffer on terminal
+   * transitions it observes — the same producer as the route — so
+   * requests a client never polls to completion still land in
+   * `request_events`. Optional: unit tests that only assert
+   * outcomes/metrics omit them.
+   */
+  readonly pricingService?: Pick<PricingService, 'getPrice' | 'calculateCost'>;
+  readonly statsBuffer?: RequestEventEmitter;
 }
 
 /**
@@ -130,6 +145,8 @@ export class PollStaleJobsJob implements Job {
   private readonly rePollThresholdMs: number;
   private readonly ancientThresholdMs: number;
   private readonly batchLimit: number;
+  private readonly pricingService: Pick<PricingService, 'getPrice' | 'calculateCost'> | undefined;
+  private readonly statsBuffer: RequestEventEmitter | undefined;
 
   constructor(options: PollStaleJobsJobOptions) {
     const validate = (name: string, value: number | undefined): void => {
@@ -160,6 +177,33 @@ export class PollStaleJobsJob implements Job {
     this.ancientThresholdMs =
       options.ancientThresholdMs ?? WORKER_DEFAULTS.pollStaleAncientThresholdMs;
     this.batchLimit = options.batchLimit ?? WORKER_DEFAULTS.pollStaleBatchLimit;
+    this.pricingService = options.pricingService;
+    this.statsBuffer = options.statsBuffer;
+  }
+
+  /**
+   * Builds the analytics `statsEvent` block for `emitTerminalMetricsIfFirst`,
+   * or `undefined` when the producer isn't wired (unit tests). The
+   * sweeper records the same per-project `request_events` row the route
+   * does — `inferenceTimeSec` is present only on the poll branch
+   * (ancient-timeout rows are marked without a fal call → `is_unpriced`).
+   */
+  private buildStatsEvent(
+    row: StaleRequest,
+    inferenceTimeSec: string | undefined,
+  ): StatsEventProduction | undefined {
+    if (!this.pricingService || !this.statsBuffer) return undefined;
+    return {
+      statsBuffer: this.statsBuffer,
+      pricingService: this.pricingService,
+      projectId: row.projectId,
+      projectName: row.projectName,
+      model: row.model,
+      endpoint: '/v1/queue/submit',
+      falRequestId: row.externalId ?? '',
+      inferenceTimeSec,
+      logger: this.logger,
+    };
   }
 
   async run(): Promise<JobResult> {
@@ -276,6 +320,9 @@ export class PollStaleJobsJob implements Job {
       authSource: row.authSource,
       createdAt: row.createdAt,
       completedAt: now,
+      // Ancient row marked without a fal poll → no inference time → the
+      // recorded RequestEvent is is_unpriced (when the producer is wired).
+      statsEvent: this.buildStatsEvent(row, undefined),
     });
     return 'timeout';
   }
@@ -321,6 +368,7 @@ export class PollStaleJobsJob implements Job {
         authSource: row.authSource,
         createdAt: row.createdAt,
         completedAt: now,
+        statsEvent: this.buildStatsEvent(row, upstream.metrics.inferenceTimeSec),
       });
       return 'terminated';
     }

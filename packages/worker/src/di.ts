@@ -9,13 +9,16 @@ import {
   type MetricsRecorder,
   type MetricsRegistry,
   PollStaleJobsJob,
+  PricingService,
   type RedisClient,
   Scheduler,
   type SentryHandle,
   type ShutdownLifecycle,
+  StatsBuffer,
   createClickHouseClient,
   createDbClient,
   createPinoMetricsRecorder,
+  createPricingRepo,
   createPrometheusMetricsRecorder,
   createRedisClient,
   createRequestsRepo,
@@ -150,6 +153,18 @@ export function buildWorkerDeps(config: WorkerConfig): WorkerDeps {
 
   const provider = new FalQueueProvider({ logger, metrics });
 
+  // Analytics producer for the sweeper (TODO #50): records a per-project
+  // `request_events` row for requests a client never polled to
+  // completion. Pushes to the SAME Redis `stats:buffer` the flush-stats
+  // job drains — produce + consume on one list is fine.
+  const pricingService = new PricingService({
+    pricingRepo: createPricingRepo(db),
+    redis,
+    metrics,
+    logger,
+  });
+  const statsBuffer = new StatsBuffer({ redis, metrics });
+
   const pollStaleJobsJob = new PollStaleJobsJob({
     requestsRepo,
     provider,
@@ -161,6 +176,8 @@ export function buildWorkerDeps(config: WorkerConfig): WorkerDeps {
     rePollThresholdMs: config.WORKER_POLL_STALE_REPOLL_MS,
     ancientThresholdMs: config.WORKER_POLL_STALE_TIMEOUT_AFTER_MS,
     batchLimit: config.WORKER_POLL_STALE_LIMIT,
+    pricingService,
+    statsBuffer,
   });
 
   const scheduler = new Scheduler({ logger, metrics });

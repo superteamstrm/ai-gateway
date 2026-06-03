@@ -1252,36 +1252,24 @@ should bring it back into scope.
 - **Current impact**: nil — push-to-main covers the pilot. This is an
   opt-in alternative; `docs/server-setup.md §15` points here.
 
-## #50 request_events producer — wire the two remaining call sites
+## #50 [PARTIAL] request_events producer — upload route remaining
 
-- **Now**: per-request analytics rows are emitted to ClickHouse
-  `request_events` ONLY from the gateway's `QueueService.getStatus`
-  terminal transition (shared `emitTerminalMetricsIfFirst` +
-  `statsEvent`). Two terminal-observing paths still emit only the
-  Prometheus counter, NOT a `RequestEvent`:
-  - **Worker sweeper** (`PollStaleJobsJob`) — marks `timeout` /
-    re-polls abandoned requests. The `StaleRequest` projection omits
-    `model` + project name (and the worker DI has no `PricingService`
-    / `StatsBuffer`), so requests a client never polls to completion
-    are absent from `request_events` (counted in Prometheus, missing
-    from /v1/stats/me + the per-project dashboard).
-  - **Upload route** (`POST /v1/images/upload`) — emits
-    `gateway_upload_total` but no `RequestEvent`, so uploads don't
-    appear per-project in ClickHouse. (Cost is moot — fal storage is
-    free per §8.4 — but request counts would be nice.)
-- **Trigger**: operator notices the per-project dashboard /
-  /v1/stats/me undercount vs the gateway request rate (the gap = the
-  abandoned-request + upload share), OR billing reconcile drift that
-  traces to un-recorded terminal-by-sweeper requests.
-- **Plan**:
-  - Sweeper: add `model` + `projectName` (JOIN `projects.name`) to the
-    `findStaleInFlight` projection; wire `PricingService` + `StatsBuffer`
-    into `worker/di.ts`; pass the `statsEvent` block to
-    `emitTerminalMetricsIfFirst` in `PollStaleJobsJob` (ancient-timeout
-    rows have no `inferenceTimeSec` → recorded `is_unpriced`, which is
-    correct).
-  - Upload: emit a `RequestEvent` (endpoint `/v1/images/upload`,
-    `is_unpriced`) from the upload route on success/failure.
-- **Current impact**: small at pilot scale — clients poll status to
-  completion in the normal flow, so `getStatus` already records the
-  vast majority. The gap is abandoned requests + uploads.
+- **Done**: the gateway route (`QueueService.getStatus`) AND the
+  **worker sweeper** (`PollStaleJobsJob`) now emit a `RequestEvent` on
+  terminal transitions via the shared `emitTerminalMetricsIfFirst` +
+  `statsEvent` (`StaleRequest` projection gained `model` /
+  `project_name` / `external_id`; worker DI wires `PricingService` +
+  `StatsBuffer`). So abandoned requests a client never polls to
+  completion ARE now recorded (ancient-timeout rows → `is_unpriced`,
+  which is correct).
+- **Remaining**: the **upload route** (`POST /v1/images/upload`) emits
+  `gateway_upload_total` but no `RequestEvent`, so uploads don't appear
+  per-project in ClickHouse `request_events`. Cost is moot (fal storage
+  is free, §8.4) but request counts would be nice.
+- **Trigger**: operator wants uploads in the per-project usage view.
+- **Plan**: emit a `RequestEvent` (endpoint `/v1/images/upload`,
+  `is_unpriced`) from the upload route on success/failure — the route
+  already has a `MetricsRecorder`; add a `StatsBuffer` to its options +
+  the gateway DI wiring.
+- **Current impact**: nil for queue traffic (route + sweeper cover it).
+  Only uploads are missing from the ClickHouse per-project view.

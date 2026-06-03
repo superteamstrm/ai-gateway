@@ -51,8 +51,11 @@ function makeStaleRow(overrides: Partial<StaleRequest> = {}): StaleRequest {
   return {
     id: REQUEST_ID,
     projectId: PROJECT_ID,
+    projectName: 'cleaner',
     projectFalApiKey: null,
     provider: 'fal',
+    model: 'fal-ai/flux/dev',
+    externalId: 'fal-req-abc',
     statusUrl: 'https://queue.fal.run/fal-ai/flux/requests/abc/status',
     authSource: 'jwt',
     createdAt: new Date('2026-05-19T11:30:00Z'), // 30 min ago — stale, not ancient
@@ -177,6 +180,99 @@ describe('PollStaleJobsJob — select-failed (fail path)', () => {
       }),
       expect.stringContaining('findStaleInFlight threw'),
     );
+  });
+});
+
+describe('PollStaleJobsJob — analytics producer (TODO #50)', () => {
+  function makePricing() {
+    return {
+      getPrice: vi.fn(async () => ({
+        provider: 'fal',
+        model: 'fal-ai/flux/dev',
+        unit: 'second' as const,
+        unitPriceUsd: '0.01',
+      })),
+      calculateCost: vi.fn((_price: unknown, usage: { seconds?: string }) =>
+        usage.seconds !== undefined
+          ? { costUsd: '0.025', isUnpriced: false as const, errorReason: null }
+          : {
+              costUsd: null,
+              isUnpriced: true as const,
+              errorReason: 'missing_metric:second' as const,
+            },
+      ),
+    };
+  }
+
+  it('polled terminal → emits a priced RequestEvent to the stats buffer', async () => {
+    const row = makeStaleRow();
+    const { repo } = makeRepo({ staleRows: [row] });
+    const { provider } = makeProvider({
+      status: 'completed',
+      metrics: { inferenceTimeSec: '2.5' },
+    });
+    const emit = vi.fn(async () => {});
+    const job = new PollStaleJobsJob({
+      requestsRepo: repo,
+      provider,
+      defaultFalApiKey: 'env-default-key',
+      clock: fixedClock(),
+      pricingService: makePricing(),
+      statsBuffer: { emit },
+    });
+    await job.run();
+    expect(emit).toHaveBeenCalledTimes(1);
+    expect(emit.mock.calls[0]?.[0]).toMatchObject({
+      projectName: 'cleaner',
+      model: 'fal-ai/flux/dev',
+      provider: 'fal',
+      endpoint: '/v1/queue/submit',
+      status: 'completed',
+      falRequestId: 'fal-req-abc',
+      costUsd: '0.025',
+      costUnit: 'second',
+      isUnpriced: 0,
+    });
+  });
+
+  it('ancient timeout → emits an is_unpriced RequestEvent without polling fal', async () => {
+    const row = makeStaleRow({ createdAt: new Date('2020-01-01T00:00:00Z') });
+    const { repo } = makeRepo({ staleRows: [row] });
+    const { provider, pollStatus } = makeProvider({ status: 'in_progress', metrics: {} });
+    const emit = vi.fn(async () => {});
+    const job = new PollStaleJobsJob({
+      requestsRepo: repo,
+      provider,
+      defaultFalApiKey: 'env-default-key',
+      clock: fixedClock(),
+      pricingService: makePricing(),
+      statsBuffer: { emit },
+    });
+    await job.run();
+    expect(pollStatus).not.toHaveBeenCalled();
+    expect(emit).toHaveBeenCalledTimes(1);
+    expect(emit.mock.calls[0]?.[0]).toMatchObject({
+      status: 'timeout',
+      isUnpriced: 1,
+      costUsd: null,
+    });
+  });
+
+  it('no producer wired → no buffer use, no throw (Prometheus-only)', async () => {
+    const row = makeStaleRow();
+    const { repo } = makeRepo({ staleRows: [row] });
+    const { provider } = makeProvider({
+      status: 'completed',
+      metrics: { inferenceTimeSec: '2.5' },
+    });
+    const job = new PollStaleJobsJob({
+      requestsRepo: repo,
+      provider,
+      defaultFalApiKey: 'env-default-key',
+      clock: fixedClock(),
+    });
+    const result = await job.run();
+    expect(result.status).toBe('success');
   });
 });
 
