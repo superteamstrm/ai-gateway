@@ -253,6 +253,42 @@ client re-validates from scratch).
 
 ---
 
+## Managing projects & pricing via Adminer (optional web UI)
+
+The MVP has no purpose-built admin (§1 non-goal — "Веб-админка. На MVP —
+прямой SQL + Grafana"). For a browser-based table editor — add/edit
+projects and prices without hand-writing SQL — the compose stack ships
+an optional **Adminer** service behind `--profile admin`. (Read-only
+usage/spend monitoring lives in the Grafana "Projects — usage & spend"
+board; Adminer is for **management** writes.)
+
+### Bring it up + access (ssh-tunnel only)
+
+```bash
+# on the host:
+docker compose --profile admin up -d adminer
+
+# from your laptop — Adminer is NEVER exposed publicly (it's full DB
+# access, including the plain-text projects.fal_api_key override):
+ssh -N -L 8090:localhost:8090 <user>@<host>
+# browse http://localhost:8090 and log in:
+#   System = PostgreSQL,  Server = postgres,  Username = gateway,
+#   Password = <POSTGRES_PASSWORD>,  Database = gateway
+#   (dev creds: gateway / gateway / gateway; prod: from /opt/ai-gateway/.env)
+```
+
+### Safe workflows
+
+| Table | Adminer | Notes |
+|---|---|---|
+| `projects` | ✅ add / edit | `status` (`active`/`disabled`), `rate_limit_rpm`, `notes`, optional `fal_api_key` override. `id` auto-generates. |
+| `pricing` | ✅ add / edit | One row per `(provider, model, unit, source)`. **`source='manual'` beats `'auto'`** (CSV import writes `auto`); use `manual` for an operator override. `unit` ∈ image/megapixel/second/token; `unit_price_usd` = per-unit price. |
+| `api_keys` | ⚠️ VIEW / revoke ONLY | **Never create keys here** — they're stored as `sha256(key)`; the plaintext is generated once by `pnpm create-api-key`. To revoke: set `revoked_at = now()` (auth cache clears within 60 s). |
+| `request_events` | — | That's ClickHouse, not Postgres; Adminer here is Postgres-only. Use the Grafana dashboard / `clickhouse-client` for per-project usage. |
+
+Edits take effect within the relevant cache TTL: pricing 5 min positive
+/ 1 min negative, auth 60 s.
+
 ## Pricing maintenance (monthly cadence)
 
 Stage 9 shipped `pricing` data as **operator-curated manual

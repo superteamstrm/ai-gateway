@@ -213,6 +213,35 @@ services:
       timeout: 5s
       retries: 10
 
+  # ---------------------------------------------------------------
+  # Adminer — lightweight web DB admin for projects + pricing CRUD.
+  # Opt-in via `--profile admin`; ssh-tunnel only, NEVER public (it's
+  # full DB access, incl. the plain-text projects.fal_api_key).
+  # The §1 MVP non-goal "no web admin" stands — this is a generic table
+  # editor, not a purpose-built UI. Login form: System=PostgreSQL,
+  # Server=postgres, Username/Password/Database = your Postgres creds
+  # (gateway / gateway / gateway in dev).
+  #
+  # SAFE workflows (see docs/operator-runbook.md "Managing via Adminer"):
+  #   - projects: add / edit rows directly.
+  #   - pricing:  add / edit rows; mind `source` ('manual' beats 'auto').
+  #   - api_keys: VIEW / revoke (set revoked_at) only — CREATE must go
+  #     through `pnpm create-api-key` (keys are stored hashed; the
+  #     plaintext is shown once by the CLI and never stored).
+  # ---------------------------------------------------------------
+  adminer:
+    image: adminer:4.8.1
+    container_name: ai-gateway-adminer
+    profiles: ['admin']
+    environment:
+      ADMINER_DEFAULT_SERVER: postgres
+      ADMINER_DESIGN: dracula
+    ports:
+      - '8090:8080'
+    depends_on:
+      postgres:
+        condition: service_healthy
+
 volumes:
   postgres-data:
   redis-data:
