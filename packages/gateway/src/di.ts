@@ -6,14 +6,17 @@ import {
   type Logger,
   type MetricsRecorder,
   type MetricsRegistry,
+  PricingService,
   QueueService,
   RateLimitService,
   type SentryHandle,
+  StatsBuffer,
   clickhouseProbe,
   createApiKeysRepo,
   createClickHouseClient,
   createDbClient,
   createPinoMetricsRecorder,
+  createPricingRepo,
   createProjectsRepo,
   createPrometheusMetricsRecorder,
   createReadinessProbe,
@@ -147,12 +150,27 @@ export function buildAppFromConfig(config: Config): BuiltApp {
   // Provider gets metrics so `provider_retry_*` lands in Prometheus.
   const provider = new FalQueueProvider({ logger, metrics });
 
+  // Per-request analytics: PricingService computes cost from the
+  // provider's inference time + the pricing table; StatsBuffer pushes
+  // the RequestEvent to Redis `stats:buffer`, which the worker's
+  // flush-stats job drains into ClickHouse `request_events` (the source
+  // for /v1/stats/me, billing reconcile, and the per-project dashboard).
+  const pricingService = new PricingService({
+    pricingRepo: createPricingRepo(db),
+    redis,
+    metrics,
+    logger,
+  });
+  const statsBuffer = new StatsBuffer({ redis, metrics });
+
   const queueService = new QueueService({
     provider,
     requestsRepo,
     defaultFalApiKey: config.FAL_API_KEY,
     clock: systemClock,
     metrics,
+    pricingService,
+    statsBuffer,
   });
 
   const storageProvider = new FalStorageProvider({

@@ -11,9 +11,10 @@ import {
 import type { Logger } from '../observability/logger.js';
 import { noopMetricsRecorder } from '../observability/metrics/noop.js';
 import type { MetricsRecorder } from '../observability/metrics/recorder.js';
+import type { PricingService } from '../pricing/pricing-service.js';
 import type { QueueProvider } from '../providers/types.js';
 import type { RequestsRepo } from '../repositories/requests-repo.js';
-import { emitTerminalMetricsIfFirst } from './terminal-metrics.js';
+import { type RequestEventEmitter, emitTerminalMetricsIfFirst } from './terminal-metrics.js';
 import {
   type GetResultInput,
   type GetResultOutput,
@@ -41,6 +42,16 @@ export interface QueueServiceOptions {
    * need to wire one explicitly.
    */
   readonly metrics?: MetricsRecorder;
+  /**
+   * Per-request analytics production. When BOTH are present, a
+   * `RequestEvent` (with computed cost) is pushed to the stats buffer
+   * on each terminal transition → ClickHouse `request_events` (powers
+   * `/v1/stats/me`, billing reconcile, the per-project dashboard).
+   * Optional so unit tests that only care about routing/metrics omit
+   * them; production DI wires both.
+   */
+  readonly pricingService?: Pick<PricingService, 'getPrice' | 'calculateCost'>;
+  readonly statsBuffer?: RequestEventEmitter;
 }
 
 /**
@@ -66,6 +77,8 @@ export class QueueService {
   // so the public constructor signature is stable across the S5/S9
   // boundary.
   protected readonly metrics: MetricsRecorder;
+  private readonly pricingService: Pick<PricingService, 'getPrice' | 'calculateCost'> | undefined;
+  private readonly statsBuffer: RequestEventEmitter | undefined;
 
   constructor(options: QueueServiceOptions) {
     this.provider = options.provider;
@@ -74,6 +87,8 @@ export class QueueService {
     this.clock = options.clock;
     this.logger = options.logger;
     this.metrics = options.metrics ?? noopMetricsRecorder;
+    this.pricingService = options.pricingService;
+    this.statsBuffer = options.statsBuffer;
   }
 
   /**
@@ -264,6 +279,15 @@ export class QueueService {
         createdAt: row.createdAt,
         completedAt: now,
         requestId: input.requestId,
+        // Analytics-event fields (RequestEvent → ClickHouse
+        // request_events). projectName comes from the auth context
+        // (not stored on the requests row); inferenceTimeSec from the
+        // provider status drives second-based cost.
+        model: row.model,
+        projectId: row.projectId,
+        projectName: input.project.name,
+        falRequestId: row.externalId ?? '',
+        inferenceTimeSec: upstream.metrics.inferenceTimeSec,
       });
     }
 
@@ -287,6 +311,11 @@ export class QueueService {
     readonly createdAt: Date;
     readonly completedAt: Date;
     readonly requestId: RequestId;
+    readonly model: string;
+    readonly projectId: string;
+    readonly projectName: string;
+    readonly falRequestId: string;
+    readonly inferenceTimeSec: string | undefined;
   }): Promise<void> {
     await emitTerminalMetricsIfFirst({
       repo: this.requestsRepo,
@@ -297,6 +326,24 @@ export class QueueService {
       authSource: args.authSource,
       createdAt: args.createdAt,
       completedAt: args.completedAt,
+      // RequestEvent → ClickHouse request_events, only when production
+      // DI supplied both pricing + buffer. Emitted behind the same
+      // emit-lock (exactly once per request).
+      ...(this.pricingService && this.statsBuffer
+        ? {
+            statsEvent: {
+              statsBuffer: this.statsBuffer,
+              pricingService: this.pricingService,
+              projectId: args.projectId,
+              projectName: args.projectName,
+              model: args.model,
+              endpoint: '/v1/queue/submit',
+              falRequestId: args.falRequestId,
+              inferenceTimeSec: args.inferenceTimeSec,
+              logger: this.logger,
+            },
+          }
+        : {}),
     });
   }
 
