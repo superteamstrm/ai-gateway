@@ -237,7 +237,13 @@ services:
       ADMINER_DEFAULT_SERVER: postgres
       ADMINER_DESIGN: dracula
     ports:
-      - '8090:8080'
+      # Bind to LOOPBACK ONLY — Adminer is full DB access (incl. plain-text
+      # projects.fal_api_key) and must NEVER be reachable from the public
+      # internet. Access is ssh-tunnel only: `ssh -L 8090:localhost:8090`.
+      # NB: a plain `8090:8080` binds 0.0.0.0, and Docker publishes ports by
+      # inserting iptables rules that BYPASS ufw — so `ufw deny 8090` does
+      # NOT protect it. Loopback binding is what actually keeps it private.
+      - '127.0.0.1:8090:8080'
     depends_on:
       postgres:
         condition: service_healthy
