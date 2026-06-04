@@ -320,15 +320,15 @@
     {
       "id": 12,
       "type": "timeseries",
-      "title": "Process: heap usage %",
-      "description": "Node.js heap utilization. Red ≥ 80% indicates upcoming GC pressure / memory leak risk.",
+      "title": "Process: heap usage % (of V8 limit)",
+      "description": "heapUsed / V8 heap_size_limit (the hard --max-old-space ceiling). Red ≥ 80% = real OOM pressure. NOT heapUsed/heapTotal, which sits near 100% by design and is meaningless. Stays low (single-digit %) under normal load.",
       "gridPos": { "h": 6, "w": 8, "x": 0, "y": 28 },
       "datasource": { "type": "prometheus", "uid": "ai-gateway-prom" },
       "targets": [
         {
           "refId": "A",
-          "expr": "100 * (nodejs_heap_size_used_bytes{job=\"gateway\"} / nodejs_heap_size_total_bytes{job=\"gateway\"})",
-          "legendFormat": "heap %"
+          "expr": "100 * (nodejs_heap_size_used_bytes{job=\"gateway\"} / nodejs_heap_size_limit_bytes{job=\"gateway\"})",
+          "legendFormat": "heap % of limit"
         }
       ],
       "fieldConfig": {

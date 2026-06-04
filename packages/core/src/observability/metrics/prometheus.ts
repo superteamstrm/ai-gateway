@@ -1,4 +1,5 @@
-import { Counter, Histogram, Registry, collectDefaultMetrics } from 'prom-client';
+import v8 from 'node:v8';
+import { Counter, Gauge, Histogram, Registry, collectDefaultMetrics } from 'prom-client';
 import type { Logger } from '../logger.js';
 import type { MetricsRecorder } from './recorder.js';
 
@@ -358,6 +359,21 @@ export function createPrometheusMetricsRecorder(
 
   if (options.collectNodeDefaults !== false) {
     collectDefaultMetrics({ register: registry });
+
+    // prom-client's defaults expose heapUsed / heapTotal (committed), but
+    // NOT V8's hard heap limit — and heapUsed/heapTotal naturally sits near
+    // 100% (V8 keeps committed close to used), making a "% used" panel cry
+    // wolf. Expose the real ceiling so dashboards can compute the meaningful
+    // `heapUsed / heap_size_limit` (how close to OOM). Gauge with a collect
+    // callback so it re-reads V8 on every scrape.
+    new Gauge({
+      name: 'nodejs_heap_size_limit_bytes',
+      help: 'V8 heap hard limit (≈ --max-old-space-size) in bytes. Denominator for a meaningful heap-usage %, distinct from heapTotal (committed, which tracks used and is misleading).',
+      registers: [registry],
+      collect() {
+        this.set(v8.getHeapStatistics().heap_size_limit);
+      },
+    });
   }
 
   const counters = new Map<string, Counter<string>>();
