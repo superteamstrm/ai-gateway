@@ -1,0 +1,23 @@
+# Cloudflare Origin Certificate TLS for Caddy — "Cloudflare proxy" mode.
+#
+# When does this apply? When api.<domain> is PROXIED through Cloudflare
+# (orange cloud). Then Caddy can't auto-issue Let's Encrypt (the HTTP-01
+# challenge can't reach the origin), so Caddy serves a Cloudflare Origin
+# Certificate instead and Cloudflare is set to SSL mode "Full (strict)".
+#
+# ONE-TIME SETUP on the server (/opt/ai-gateway):
+#   1. Cloudflare → SSL/TLS → Overview → set "Full (strict)".
+#   2. Cloudflare → SSL/TLS → Origin Server → Create Certificate.
+#      Hostnames (cover apex + subdomains):
+#          api-stasian.click   *.api-stasian.click
+#      Save the certificate body  → ops/caddy/origin/cert.pem
+#      Save the private key       → ops/caddy/origin/key.pem   (chmod 600)
+#   3. Copy this file to          → ops/caddy/origin/tls.caddy   (drop .example)
+#
+# The Caddyfile's `import /etc/caddy/origin/*.caddy` then pulls this `tls`
+# line into the api + grafana site blocks. cert.pem / key.pem / tls.caddy are
+# gitignored — they are secrets and must never be committed.
+#
+# To go back to direct Let's Encrypt (DNS-only / grey cloud): just delete
+# tls.caddy from this dir; the glob matches nothing and Caddy auto-issues.
+tls /etc/caddy/origin/cert.pem /etc/caddy/origin/key.pem

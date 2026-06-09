@@ -23,6 +23,16 @@
 }
 
 {$API_DOMAIN} {
+	# Optional TLS override. If `ops/caddy/origin/*.caddy` exists (mounted
+	# at /etc/caddy/origin via docker-compose.prod.yml), it's imported here.
+	# Use it for the Cloudflare-proxy setup: drop a `tls.caddy` containing
+	# `tls <cert> <key>` pointing at a Cloudflare Origin Certificate so Caddy
+	# serves THAT cert (CF set to Full strict) instead of auto-issuing Let's
+	# Encrypt — the LE HTTP-01 challenge can't reach the origin while the DNS
+	# record is proxied through Cloudflare. With the dir empty (DNS-only /
+	# grey-cloud), the glob matches nothing and Caddy auto-issues + renews LE.
+	import /etc/caddy/origin/*.caddy
+
 	# JSON-format access log → stdout → docker logs. Operator can
 	# tail with `docker compose logs -f caddy`. JSON keeps the
 	# format parseable if we ever ship it to Loki / similar.
@@ -74,6 +84,9 @@
 }
 
 {$GRAFANA_DOMAIN} {
+	# Same optional Cloudflare Origin-Cert TLS override as the API block.
+	import /etc/caddy/origin/*.caddy
+
 	log {
 		output stdout
 		format json

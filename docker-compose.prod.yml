@@ -170,6 +170,11 @@ services:
       GRAFANA_ADMIN_PASSWORD_HASH: ${GRAFANA_ADMIN_PASSWORD_HASH:?GRAFANA_ADMIN_PASSWORD_HASH must be set in /opt/ai-gateway/.env — generate with `docker run --rm caddy:2.8 caddy hash-password`}
     volumes:
       - ./ops/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      # Optional Cloudflare Origin Certificate + `tls.caddy` snippet. Empty
+      # in git (only .gitkeep is tracked; *.pem / tls.caddy are gitignored
+      # as secrets). When populated, the Caddyfile's `import` picks it up
+      # and Caddy serves the origin cert instead of auto-issuing LE.
+      - ./ops/caddy/origin:/etc/caddy/origin:ro
       - caddy-data:/data
       - caddy-config:/config
     depends_on:
