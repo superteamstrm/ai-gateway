@@ -45,7 +45,7 @@
       "id": 2,
       "type": "table",
       "title": "Per-project usage & spend (selected range)",
-      "description": "One row per project over the selected range: total requests, terminal-status counts, our estimated spend, fal's actual billed spend, and how many requests were unpriced.",
+      "description": "One row per project over the selected range: total requests (split by auth source \u2014 JWT/Firebase vs API key/agw_), terminal-status counts, our estimated spend, fal's actual billed spend, and how many requests were unpriced.",
       "gridPos": {
         "h": 11,
         "w": 24,
@@ -66,7 +66,7 @@
           "editorType": "sql",
           "queryType": "table",
           "format": 1,
-          "rawSql": "SELECT any(e.project_name) AS project, e.project_id AS project_id, count() AS requests, countIf(e.status = 'completed') AS completed, countIf(e.status = 'failed') AS failed, countIf(e.status = 'timeout') AS timeout, round(sum(e.cost_usd), 4) AS spend_usd, round(any(b.actual_spend_usd), 4) AS actual_spend_usd, countIf(e.is_unpriced = 1) AS unpriced FROM request_events e LEFT JOIN (SELECT project_id, sum(fal_cost_usd) AS actual_spend_usd FROM request_billing FINAL WHERE $__timeFilter(billed_ts) GROUP BY project_id) b ON e.project_id = b.project_id WHERE $__timeFilter(e.ts) GROUP BY e.project_id ORDER BY requests DESC"
+          "rawSql": "SELECT any(e.project_name) AS project, e.project_id AS project_id, count() AS requests, countIf(e.auth_source = 'jwt') AS jwt_requests, countIf(e.auth_source = 'api_key') AS apikey_requests, countIf(e.status = 'completed') AS completed, countIf(e.status = 'failed') AS failed, countIf(e.status = 'timeout') AS timeout, round(sum(e.cost_usd), 4) AS spend_usd, round(any(b.actual_spend_usd), 4) AS actual_spend_usd, countIf(e.is_unpriced = 1) AS unpriced FROM request_events e LEFT JOIN (SELECT project_id, sum(fal_cost_usd) AS actual_spend_usd FROM request_billing FINAL WHERE $__timeFilter(billed_ts) GROUP BY project_id) b ON e.project_id = b.project_id WHERE $__timeFilter(e.ts) GROUP BY e.project_id ORDER BY requests DESC"
         }
       ],
       "fieldConfig": {
@@ -136,6 +136,30 @@
                     }
                   ]
                 }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "jwt_requests"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "JWT (Firebase)"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "apikey_requests"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "API key (agw_)"
               }
             ]
           }
