@@ -170,6 +170,7 @@ services:
       # MUST inject dummy values via env first — see those scripts in
       # package.json for the exact env-prefix used.
       API_DOMAIN: ${API_DOMAIN:?API_DOMAIN must be set in /opt/ai-gateway/.env — see docs/server-setup.md §7}
+      GRAFANA_DOMAIN: ${GRAFANA_DOMAIN:?GRAFANA_DOMAIN must be set in /opt/ai-gateway/.env — the FQDN Caddy serves Grafana on, e.g. grafana.api-stasian.click}
       ACME_EMAIL: ${ACME_EMAIL:?ACME_EMAIL must be set in /opt/ai-gateway/.env — used as LE registration / expiry notification address}
     volumes:
       - ./ops/caddy/Caddyfile:/etc/caddy/Caddyfile:ro

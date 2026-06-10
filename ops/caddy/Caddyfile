@@ -13,14 +13,15 @@
 #     must be reachable from the internet.
 #
 # Env vars come from /opt/ai-gateway/.env via docker-compose.prod.yml:
-#   API_DOMAIN   the FQDN Caddy serves + gets a cert for (e.g. api-stasian.click)
-#   ACME_EMAIL   Let's Encrypt account email (renewal-failure warnings land here)
+#   API_DOMAIN     the FQDN Caddy serves the gateway on (e.g. api-stasian.click)
+#   GRAFANA_DOMAIN the FQDN Caddy serves Grafana on (e.g. grafana.api-stasian.click)
+#   ACME_EMAIL     Let's Encrypt account email (renewal-failure warnings land here)
 #
-# Grafana is intentionally NOT published here (no extra subdomain). In prod it
-# is bound to host loopback — reach it via an ssh tunnel:
+# Grafana is published at $GRAFANA_DOMAIN, protected by Grafana's own login
+# (admin + GRAFANA_ADMIN_PASSWORD; anonymous access disabled in the prod
+# overlay). It is ALSO bound to host loopback as a fallback — reach it via an
+# ssh tunnel if the subdomain is ever down:
 #   ssh -N -L 3001:localhost:3001 <user>@<server>    # then http://localhost:3001
-# To expose Grafana on a subdomain instead, add a `{$GRAFANA_DOMAIN} { ... }`
-# block with `reverse_proxy grafana:3000` (and re-add its env vars to compose).
 {
 	# ACME account email — Let's Encrypt sends expiry / renewal-failure
 	# warnings here. Use an inbox the operator actually reads.
@@ -61,4 +62,23 @@
 		fail_duration 30s
 		max_fails 3
 	}
+}
+
+{$GRAFANA_DOMAIN} {
+	# Same optional Cloudflare Origin-Cert TLS override as the API block
+	# (empty dir → auto-LE). The origin cert must cover this hostname —
+	# the default Cloudflare wildcard "*.api-stasian.click" does.
+	import /etc/caddy/origin/*.caddy
+
+	log {
+		output stdout
+		format json
+	}
+
+	# No Caddy basic_auth: Grafana enforces its own login (admin +
+	# GRAFANA_ADMIN_PASSWORD) and the prod overlay disables anonymous
+	# access, which is sufficient — and it avoids the bcrypt-hash-in-
+	# compose foot-gun. To add a second edge factor, put a `basic_auth`
+	# block here (escape every `$` in the hash as `$$` in .env).
+	reverse_proxy grafana:3000
 }

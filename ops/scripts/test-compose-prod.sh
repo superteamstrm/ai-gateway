@@ -20,6 +20,7 @@ cd "$(dirname "$0")/../.."
 # Dummy env injection so the prod overlay's `:?` env-guards don't fire
 # during validation (real production passes values via .env).
 export API_DOMAIN=api.test.invalid
+export GRAFANA_DOMAIN=grafana.test.invalid
 export ACME_EMAIL=test@invalid
 # Grafana admin login password — the prod overlay guards it with `:?`.
 export GRAFANA_ADMIN_PASSWORD=dummy-grafana-admin-pw
