@@ -28,6 +28,14 @@
 }
 
 {$API_DOMAIN} {
+	# Optional TLS override. Empty by default → pure auto-Let's Encrypt
+	# (above). To use a Cloudflare Origin Certificate instead (when the DNS
+	# record is PROXIED through Cloudflare, where the LE HTTP-01 challenge
+	# can't reach the origin), drop a `tls.caddy` + cert.pem/key.pem into
+	# ops/caddy/origin/ — see that dir's tls.caddy.example. This import then
+	# makes Caddy serve the origin cert instead of issuing LE.
+	import /etc/caddy/origin/*.caddy
+
 	# JSON access log → stdout → `docker compose logs -f caddy`.
 	log {
 		output stdout

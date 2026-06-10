@@ -173,6 +173,11 @@ services:
       ACME_EMAIL: ${ACME_EMAIL:?ACME_EMAIL must be set in /opt/ai-gateway/.env — used as LE registration / expiry notification address}
     volumes:
       - ./ops/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      # Optional Cloudflare Origin Certificate + `tls.caddy` snippet. Empty in
+      # git (only tls.caddy.example is tracked; *.pem / tls.caddy are
+      # gitignored as secrets). When populated, the Caddyfile's `import` picks
+      # it up and Caddy serves the origin cert instead of auto-issuing LE.
+      - ./ops/caddy/origin:/etc/caddy/origin:ro
       - caddy-data:/data
       - caddy-config:/config
     depends_on:

@@ -1,0 +1,24 @@
+# Cloudflare Origin Certificate TLS for Caddy — "Cloudflare proxy" mode.
+#
+# Use this when api-stasian.click is PROXIED through Cloudflare (orange cloud).
+# Then Caddy can't auto-issue Let's Encrypt (the HTTP-01 challenge can't reach
+# the origin), so Caddy serves a Cloudflare Origin Certificate instead and
+# Cloudflare is set to SSL mode "Full (strict)".
+#
+# ONE-TIME SETUP on the server (/opt/ai-gateway):
+#   1. Cloudflare → SSL/TLS → Overview → set "Full (strict)".
+#   2. Cloudflare → SSL/TLS → Origin Server → Create Certificate.
+#      Hostnames: make sure  api-stasian.click  is listed (the default
+#      "*.api-stasian.click, api-stasian.click" is fine).
+#      Save the certificate body → ops/caddy/origin/cert.pem
+#      Save the private key      → ops/caddy/origin/key.pem   (chmod 600)
+#   3. Copy this file to         → ops/caddy/origin/tls.caddy   (drop .example)
+#   4. Make sure the DNS record for api-stasian.click is Proxied (orange).
+#
+# The Caddyfile's `import /etc/caddy/origin/*.caddy` then pulls this `tls`
+# line into the api site block. cert.pem / key.pem / tls.caddy are gitignored
+# — they are secrets and must never be committed.
+#
+# To go back to direct Let's Encrypt (DNS-only / grey cloud): delete tls.caddy
+# from this dir; the glob matches nothing and Caddy auto-issues + renews LE.
+tls /etc/caddy/origin/cert.pem /etc/caddy/origin/key.pem
