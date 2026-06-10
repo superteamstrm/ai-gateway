@@ -1,105 +1,56 @@
 # Caddy 2.x reverse proxy for AI Gateway production.
 #
-# Architecture: ARCHITECTURE.md §13.3. Operator playbook:
-# docs/server-setup.md §5.
+# Architecture: ARCHITECTURE.md §13.3. Operator playbook: docs/server-setup.md §5.
 #
-# Env-var substitution at parse time keeps git clean of secrets +
-# environment-specific values. Vars come from /opt/ai-gateway/.env
-# via the docker-compose.prod.yml caddy service `environment:` block.
-# Same pattern as ops/alertmanager/routes.yaml (Stage 12 D1.1).
+# TLS: fully automatic, PUBLIC Let's Encrypt via the HTTP-01 challenge.
+# Caddy obtains AND auto-renews the certificate for $API_DOMAIN by itself —
+# no manual certs, no Cloudflare Origin CA. For this to work:
+#   - $API_DOMAIN must resolve DIRECTLY to this server. If the domain is on
+#     Cloudflare, set the DNS record to "DNS only" (grey cloud), NOT proxied —
+#     a proxied record sends the ACME HTTP-01 challenge to Cloudflare instead
+#     of this origin, and issuance fails.
+#   - Inbound ports 80 (ACME challenge + HTTP→HTTPS redirect) and 443 (HTTPS)
+#     must be reachable from the internet.
 #
-# Required vars (defaults in compose make `docker compose config`
-# pass; production REQUIRES real values):
-#   API_DOMAIN                    e.g. api.example.com  (Caddy expects FQDN; ":80" default disables TLS for local validate)
-#   GRAFANA_DOMAIN                e.g. grafana.example.com
-#   ACME_EMAIL                    Let's Encrypt account email
-#   GRAFANA_ADMIN_PASSWORD_HASH   bcrypt hash from `caddy hash-password`
+# Env vars come from /opt/ai-gateway/.env via docker-compose.prod.yml:
+#   API_DOMAIN   the FQDN Caddy serves + gets a cert for (e.g. api-stasian.click)
+#   ACME_EMAIL   Let's Encrypt account email (renewal-failure warnings land here)
+#
+# Grafana is intentionally NOT published here (no extra subdomain). In prod it
+# is bound to host loopback — reach it via an ssh tunnel:
+#   ssh -N -L 3001:localhost:3001 <user>@<server>    # then http://localhost:3001
+# To expose Grafana on a subdomain instead, add a `{$GRAFANA_DOMAIN} { ... }`
+# block with `reverse_proxy grafana:3000` (and re-add its env vars to compose).
 {
-	# Global options. ACME email is the Let's Encrypt account
-	# identifier — LE sends expiry warnings here if auto-renewal
-	# silently breaks. Set it to an inbox the operator actually
-	# reads (NOT a no-reply alias).
+	# ACME account email — Let's Encrypt sends expiry / renewal-failure
+	# warnings here. Use an inbox the operator actually reads.
 	email {$ACME_EMAIL}
 }
 
 {$API_DOMAIN} {
-	# Optional TLS override. If `ops/caddy/origin/*.caddy` exists (mounted
-	# at /etc/caddy/origin via docker-compose.prod.yml), it's imported here.
-	# Use it for the Cloudflare-proxy setup: drop a `tls.caddy` containing
-	# `tls <cert> <key>` pointing at a Cloudflare Origin Certificate so Caddy
-	# serves THAT cert (CF set to Full strict) instead of auto-issuing Let's
-	# Encrypt — the LE HTTP-01 challenge can't reach the origin while the DNS
-	# record is proxied through Cloudflare. With the dir empty (DNS-only /
-	# grey-cloud), the glob matches nothing and Caddy auto-issues + renews LE.
-	import /etc/caddy/origin/*.caddy
-
-	# JSON-format access log → stdout → docker logs. Operator can
-	# tail with `docker compose logs -f caddy`. JSON keeps the
-	# format parseable if we ever ship it to Loki / similar.
+	# JSON access log → stdout → `docker compose logs -f caddy`.
 	log {
 		output stdout
 		format json
 	}
 
-	# Defense in depth: app layer keeps /metrics unauthenticated so
-	# Prometheus scrapes work inside the docker network (§11.6), but
-	# external scrapes from the internet are silently refused at the
-	# edge. Both the canonical path and a guard for any future /v1
-	# misregistration are blocked. ARCHITECTURE.md §13.3.
+	# Block external /metrics scrapes at the edge. The app keeps /metrics
+	# unauthenticated for in-network Prometheus only (§11.6); the public
+	# internet gets a 404. ARCHITECTURE.md §13.3.
 	@metrics path /metrics /v1/metrics
 	respond @metrics 404
 
-	# Reverse proxy to the gateway service.
-	#
-	# Single upstream today (Compose DNS gives one hostname per
-	# service → one container IP). TODO #45 (rolling deploy) bumps
-	# replicas; Caddy then resolves `gateway:3000` to multiple IPs
-	# at request time and load-balances across them. No Caddyfile
-	# edit needed to go multi-replica — only the deploy script
-	# changes.
-	#
-	# Active health checks (`health_uri` + `health_interval`) pull
-	# a dead upstream out of rotation within seconds. Today with one
-	# upstream, an unhealthy gateway means 502 to clients; under
-	# TODO #45 the second replica keeps serving while the first
-	# recycles.
+	# Reverse proxy to the gateway. Single upstream today; Caddy resolves
+	# `gateway:3000` via Compose DNS. Active health checks on /health/ready
+	# pull the gateway out of rotation if Postgres / Redis / ClickHouse is
+	# down (not just if the process is alive) — Stage 12 C3. With one
+	# upstream, unhealthy → 502; TODO #45 (replicas) turns this into real LB.
 	reverse_proxy gateway:3000 {
-		# /health/ready (Stage 12 C3) — Caddy pulls gateway out of
-		# rotation if ANY of Postgres / Redis / ClickHouse is down,
-		# not just if the gateway process is alive (/health). With a
-		# single upstream today, "unhealthy" → 502 to clients; once
-		# TODO #45 lands rolling deploys, the second replica keeps
-		# serving while the unhealthy one recycles. health_timeout 2s
-		# is comfortably > the readiness probe's 100ms per-dep
-		# timeout (worst-case 300ms parallel).
 		health_uri /health/ready
 		health_interval 5s
 		health_timeout 2s
 		health_status 200
-
-		# On unhealthy: 30s cooldown before Caddy retries the upstream.
 		fail_duration 30s
 		max_fails 3
 	}
-}
-
-{$GRAFANA_DOMAIN} {
-	# Same optional Cloudflare Origin-Cert TLS override as the API block.
-	import /etc/caddy/origin/*.caddy
-
-	log {
-		output stdout
-		format json
-	}
-
-	# Basic auth in front of Grafana. Generate the hash with:
-	#   docker run --rm caddy:2.8 caddy hash-password
-	# Username pinned to `admin`. The default hash below decodes a
-	# throwaway password literal ("PLACEHOLDER-CHANGE-IN-PROD") that
-	# no operator should ever leave in production — Stage 12 C5
-	# smoke checklist verifies the hash differs from this default.
-	basic_auth /* {
-		admin {$GRAFANA_ADMIN_PASSWORD_HASH}
-	}
-	reverse_proxy grafana:3000
 }

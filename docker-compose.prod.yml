@@ -122,7 +122,12 @@ services:
     restart: unless-stopped
 
   grafana:
-    ports: !reset []
+    # Bind to host LOOPBACK only. Grafana is no longer fronted by Caddy
+    # (no public subdomain), so reach it via ssh tunnel:
+    #   ssh -N -L 3001:localhost:3001 <user>@<server>  → http://localhost:3001
+    # Never 0.0.0.0 — that would expose Grafana to the public internet.
+    ports: !override
+      - '127.0.0.1:3001:3000'
     logging: *default-logging
     restart: unless-stopped
     # Harden the dev defaults for prod. The dev compose ships
@@ -165,16 +170,9 @@ services:
       # MUST inject dummy values via env first — see those scripts in
       # package.json for the exact env-prefix used.
       API_DOMAIN: ${API_DOMAIN:?API_DOMAIN must be set in /opt/ai-gateway/.env — see docs/server-setup.md §7}
-      GRAFANA_DOMAIN: ${GRAFANA_DOMAIN:?GRAFANA_DOMAIN must be set in /opt/ai-gateway/.env — see docs/server-setup.md §7}
       ACME_EMAIL: ${ACME_EMAIL:?ACME_EMAIL must be set in /opt/ai-gateway/.env — used as LE registration / expiry notification address}
-      GRAFANA_ADMIN_PASSWORD_HASH: ${GRAFANA_ADMIN_PASSWORD_HASH:?GRAFANA_ADMIN_PASSWORD_HASH must be set in /opt/ai-gateway/.env — generate with `docker run --rm caddy:2.8 caddy hash-password`}
     volumes:
       - ./ops/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
-      # Optional Cloudflare Origin Certificate + `tls.caddy` snippet. Empty
-      # in git (only .gitkeep is tracked; *.pem / tls.caddy are gitignored
-      # as secrets). When populated, the Caddyfile's `import` picks it up
-      # and Caddy serves the origin cert instead of auto-issuing LE.
-      - ./ops/caddy/origin:/etc/caddy/origin:ro
       - caddy-data:/data
       - caddy-config:/config
     depends_on:

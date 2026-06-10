@@ -24,8 +24,3 @@ yarn-error.log*
 # Turbo / build caches
 .turbo/
 .cache/
-
-# Cloudflare Origin Certificate + its Caddy snippet (secrets — never commit).
-# The dir + tls.caddy.example are tracked; the real cert/key/snippet are not.
-ops/caddy/origin/*.pem
-ops/caddy/origin/tls.caddy

@@ -1,60 +1,57 @@
 #!/usr/bin/env bash
-# Regression test: production compose overlay strips host port
-# publishing from every infra service. Only Caddy may publish
-# ports (80 + 443).
+# Regression test: the production compose overlay must not publish any
+# infra / observability port to the PUBLIC internet. Only Caddy may bind
+# public ports (80 + 443). Everything else must be either docker-network
+# only (`ports: !reset []`) or explicitly bound to host loopback
+# (127.0.0.1, reachable solely via ssh tunnel — e.g. Grafana, Adminer).
 #
-# Catches the C1 review B-1 class of bug: `ports: []` in a compose
-# overlay is APPENDED, not REPLACED. Only `ports: !reset []`
-# actually strips inherited ports. Without this guard, a future
-# refactor could silently re-expose postgres / redis / clickhouse
-# / observability services publicly.
+# Catches the C1 review B-1 class of bug: `ports: []` in a compose overlay
+# is APPENDED, not REPLACED. Only `ports: !reset []` (or an explicit
+# `ports: !override` loopback bind) strips the inherited 0.0.0.0 publish.
+# Without this guard a refactor could silently re-expose postgres / redis /
+# clickhouse / observability services publicly.
 #
-# Run via `pnpm test:compose-prod`. Will be wired into the C2
-# GitHub Actions PR workflow as a required check.
+# Run via `pnpm test:compose-prod`. Wired into the C2 GitHub Actions check.
 
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 
-# Dummy env injection so the prod overlay's `:?` env-guards don't
-# fire during validation (real production passes values via .env).
+# Dummy env injection so the prod overlay's `:?` env-guards don't fire
+# during validation (real production passes values via .env).
 export API_DOMAIN=api.test.invalid
-export GRAFANA_DOMAIN=grafana.test.invalid
 export ACME_EMAIL=test@invalid
-# shellcheck disable=SC2089
-# Valid-shape bcrypt — Caddy's basic_auth parser checks the hash format.
-export GRAFANA_ADMIN_PASSWORD_HASH='$2a$14$Gjs5jEYkr3oAQddKnyPi3eb23F6BN49IE.qtlyYqopkVgiJUTEEv2'
-# Grafana admin login password (distinct from the Caddy basic_auth
-# hash above) — the prod overlay guards it with `:?`.
+# Grafana admin login password — the prod overlay guards it with `:?`.
 export GRAFANA_ADMIN_PASSWORD=dummy-grafana-admin-pw
 
-CONFIG=$(docker compose \
+CONFIG_JSON=$(docker compose \
 	-f docker-compose.yml \
 	-f docker-compose.prod.yml \
 	--profile observability \
-	config 2>&1)
+	config --format json 2>&1)
 
-# Extract every `published: "PORT"` line. With the !reset [] fix in
-# docker-compose.prod.yml, only Caddy's 80 + 443 should appear.
-# Anything else is a regression and the test fails loud.
-PUBLISHED=$(echo "$CONFIG" | grep -E "^\s+published:" | sort -u || true)
-EXPECTED=$(printf '        published: "443"\n        published: "80"\n')
-
-if [[ "$PUBLISHED" == "$EXPECTED" ]]; then
-	echo "[test:compose-prod] OK — only Caddy 80 + 443 publish; all infra services bound to docker network only"
-	exit 0
-fi
-
-echo "[test:compose-prod] FAILED — unexpected port publishing in prod overlay merge"
-echo ""
-echo "Expected (Caddy-only):"
-echo "$EXPECTED"
-echo ""
-echo "Actual:"
-echo "$PUBLISHED"
-echo ""
-echo "Likely cause: a service in docker-compose.prod.yml uses 'ports: []'"
-echo "instead of 'ports: !reset []'. The empty-list form APPENDS to the"
-echo "inherited ports from docker-compose.yml; only the !reset directive"
-echo "actually strips them. See C1 review B-1 and ARCHITECTURE.md §13.2."
-exit 1
+# Assert: every published port is either Caddy's public 80/443, or bound
+# to host loopback (127.0.0.1 / ::1). Any other public bind is a regression.
+echo "$CONFIG_JSON" | node -e '
+const c = JSON.parse(require("fs").readFileSync(0, "utf8"));
+const bad = [];
+for (const [name, svc] of Object.entries(c.services || {})) {
+  for (const p of svc.ports || []) {
+    const pub = String(p.published ?? "");
+    const ip = p.host_ip || "0.0.0.0";
+    const loopback = ip === "127.0.0.1" || ip === "::1";
+    if (!loopback && pub !== "80" && pub !== "443") bad.push(`${name}: ${ip}:${pub}`);
+  }
+}
+if (bad.length) {
+  console.error("[test:compose-prod] FAILED — public port publishing in prod overlay:");
+  for (const b of bad) console.error("  " + b);
+  console.error("");
+  console.error("Only Caddy (80/443) may bind a public address. Infra services must use");
+  console.error("`ports: !reset []` (docker-network only) or an explicit `ports: !override`");
+  console.error("127.0.0.1 bind (ssh-tunnel only). A bare `ports: []` APPENDS to the");
+  console.error("inherited 0.0.0.0 publish — see C1 review B-1, ARCHITECTURE.md §13.2.");
+  process.exit(1);
+}
+console.log("[test:compose-prod] OK — only Caddy 80/443 are public; all other ports are loopback or docker-network only");
+'
