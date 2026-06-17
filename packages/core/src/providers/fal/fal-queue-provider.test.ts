@@ -1,7 +1,9 @@
 import {
   NotFoundError,
   ProviderAuthError,
+  ProviderContentError,
   ProviderError,
+  ProviderRateLimitError,
   ProviderUnavailableError,
   TimeoutError,
   ValidationError,
@@ -230,6 +232,62 @@ describe('FalQueueProvider.submit', () => {
       await expect(
         provider.submit({ apiKey: 'k', model: 'fal-ai/flux/dev', input: {} }),
       ).rejects.toBeInstanceOf(ProviderError);
+    });
+
+    it.each(['no_media_generated', 'content_policy_violation'])(
+      '422 with error_type=%s → ProviderContentError (NOT ValidationError) + providerErrorType set',
+      async (type) => {
+        const errBody = { detail: [{ type, loc: ['body'], msg: 'no output', input: {} }] };
+        const fetchFn = vi.fn(async () => jsonResponse(422, errBody)) as typeof fetch;
+        const provider = new FalQueueProvider({ fetchFn });
+
+        const promise = provider.fetchResult({ apiKey: 'k', responseUrl: `${BASE_URL}/r/1` });
+        await expect(promise).rejects.toBeInstanceOf(ProviderContentError);
+        try {
+          await promise;
+        } catch (err) {
+          expect((err as ProviderContentError).statusCode).toBe(422);
+          expect((err as ProviderContentError).providerErrorType).toBe(type);
+        }
+      },
+    );
+
+    it('429 → ProviderRateLimitError (429), distinct from our own rate limit', async () => {
+      const fetchFn = vi.fn(async () =>
+        jsonResponse(429, { detail: 'Too many requests' }),
+      ) as typeof fetch;
+      const provider = new FalQueueProvider({ fetchFn });
+      const promise = provider.submit({ apiKey: 'k', model: 'fal-ai/flux/dev', input: {} });
+      await expect(promise).rejects.toBeInstanceOf(ProviderRateLimitError);
+      try {
+        await promise;
+      } catch (err) {
+        expect((err as ProviderRateLimitError).statusCode).toBe(429);
+      }
+    });
+
+    it('extracts error_type from the X-Fal-Error-Type header onto providerErrorType', async () => {
+      const fetchFn = vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({ detail: 'runner gone', error_type: 'runner_disconnected' }),
+            {
+              status: 503,
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Fal-Error-Type': 'runner_disconnected',
+              },
+            },
+          ),
+      ) as typeof fetch;
+      const provider = new FalQueueProvider({ fetchFn });
+      const promise = provider.submit({ apiKey: 'k', model: 'fal-ai/flux/dev', input: {} });
+      await expect(promise).rejects.toBeInstanceOf(ProviderUnavailableError);
+      try {
+        await promise;
+      } catch (err) {
+        expect((err as ProviderUnavailableError).providerErrorType).toBe('runner_disconnected');
+      }
     });
   });
 

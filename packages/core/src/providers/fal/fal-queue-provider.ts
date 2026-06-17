@@ -2,7 +2,9 @@ import {
   type AppError,
   NotFoundError,
   ProviderAuthError,
+  ProviderContentError,
   ProviderError,
+  ProviderRateLimitError,
   ProviderUnavailableError,
   TimeoutError,
   ValidationError,
@@ -434,29 +436,45 @@ export class FalQueueProvider implements QueueProvider {
   ): Promise<AppError> {
     const body = await this.readJsonBodyOrNull(response);
     const detail = extractDetail(body);
+    const errorType = extractErrorType(response, body);
     const summary =
       detail !== null
         ? `${response.status}: ${detail}`
         : `${response.status} ${response.statusText}`;
+    // Carry fal's machine-readable error_type on every mapped error so it
+    // reaches analytics (request_events.error_code) + metric labels.
+    const opts = { cause: body, providerErrorType: errorType };
 
     if (response.status === 401 || response.status === 403) {
-      return new ProviderAuthError(`fal ${operation} rejected our API key (${summary})`, {
-        cause: body,
-      });
+      return new ProviderAuthError(`fal ${operation} rejected our API key (${summary})`, opts);
     }
     if (response.status === 404) {
-      return new NotFoundError(`fal ${operation}: ${summary}`, { cause: body });
+      return new NotFoundError(`fal ${operation}: ${summary}`, opts);
+    }
+    if (response.status === 429) {
+      return new ProviderRateLimitError(`fal ${operation} rate-limited us (${summary})`, opts);
     }
     if (response.status === 422) {
+      // Distinguish "job ran but produced no usable output / content blocked"
+      // (input was valid + accepted) from a real input-validation error.
+      // The former is NOT the client's fault to fix → 422 ProviderContentError,
+      // not 400 ValidationError.
+      if (errorType !== undefined && CONTENT_FAILURE_ERROR_TYPES.has(errorType)) {
+        return new ProviderContentError(
+          `fal ${operation} produced no usable output: ${summary}`,
+          opts,
+        );
+      }
       const modelSuffix = model ? ` for ${model}` : '';
-      return new ValidationError(`fal ${operation} validation failed${modelSuffix}: ${summary}`, {
-        cause: body,
-      });
+      return new ValidationError(
+        `fal ${operation} validation failed${modelSuffix}: ${summary}`,
+        opts,
+      );
     }
     if (response.status >= 500 && response.status < 600) {
-      return new ProviderUnavailableError(`fal ${operation} returned ${summary}`, { cause: body });
+      return new ProviderUnavailableError(`fal ${operation} returned ${summary}`, opts);
     }
-    return new ProviderError(`fal ${operation} returned unexpected ${summary}`, { cause: body });
+    return new ProviderError(`fal ${operation} returned unexpected ${summary}`, opts);
   }
 
   protected async readJsonBody(response: Response, operation: string): Promise<unknown> {
@@ -497,4 +515,38 @@ function extractDetail(body: unknown): string | null {
     if (typeof status === 'string') return status;
   }
   return null;
+}
+
+/**
+ * fal `error_type` values meaning "the job ran but produced no usable
+ * output" — NOT an input-validation error. These map to
+ * `ProviderContentError` (422), not `ValidationError` (400). See
+ * docs/fal-api-notes.md (error taxonomy).
+ */
+const CONTENT_FAILURE_ERROR_TYPES = new Set(['content_policy_violation', 'no_media_generated']);
+
+/**
+ * fal's machine-readable error type, across the documented shapes:
+ *   - request-level (infra): `X-Fal-Error-Type` header + `{ error_type }` body
+ *   - model-level (Pydantic 422): `{ detail: [{ type, ... }] }`
+ *   - api.fal.ai: `{ error: { type } }`
+ * Returns undefined when none is present.
+ */
+function extractErrorType(response: Response, body: unknown): string | undefined {
+  const header = response.headers.get('x-fal-error-type');
+  if (header) return header;
+  if (typeof body !== 'object' || body === null) return undefined;
+  const b = body as Record<string, unknown>;
+  if (typeof b.error_type === 'string') return b.error_type;
+  if (Array.isArray(b.detail) && b.detail.length > 0) {
+    const first = b.detail[0] as { type?: unknown } | null;
+    if (first !== null && typeof first === 'object' && typeof first.type === 'string') {
+      return first.type;
+    }
+  }
+  if (typeof b.error === 'object' && b.error !== null) {
+    const e = b.error as { type?: unknown };
+    if (typeof e.type === 'string') return e.type;
+  }
+  return undefined;
 }

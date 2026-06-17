@@ -3,6 +3,7 @@ import {
   NotFoundError,
   type ProjectId,
   ProviderAuthError,
+  ProviderContentError,
   ProviderError,
   RequestFailedError,
   type RequestId,
@@ -842,6 +843,33 @@ describe('QueueService.getResult', () => {
     expect(provider.fetchResult).toHaveBeenCalledWith(
       expect.objectContaining({ apiKey: 'override' }),
     );
+  });
+
+  it('counts gateway_result_empty_total when fal returns a content error (completed but no output)', async () => {
+    const metrics = { inc: vi.fn(), observe: vi.fn() };
+    const svc = new QueueService({
+      provider,
+      requestsRepo: repo,
+      defaultFalApiKey: 'env-default-key',
+      clock: fixedClock,
+      metrics: metrics as unknown as Parameters<typeof QueueService>[0]['metrics'],
+    });
+    repo.findById.mockResolvedValue(makeRow({ status: 'completed' }));
+    provider.fetchResult.mockRejectedValue(
+      new ProviderContentError('fal fetchResult produced no usable output', {
+        providerErrorType: 'no_media_generated',
+      }),
+    );
+
+    await expect(
+      svc.getResult({ requestId: REQUEST_ID_BRANDED, project: makeProject() }),
+    ).rejects.toBeInstanceOf(ProviderContentError);
+
+    // The job was completed (billed) but gave nothing — must be visible.
+    expect(metrics.inc).toHaveBeenCalledWith('gateway_result_empty_total', {
+      provider: 'fal',
+      reason: 'no_media_generated',
+    });
   });
 });
 

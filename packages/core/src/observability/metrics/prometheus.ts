@@ -100,7 +100,12 @@ export const METRIC_SCHEMA: Readonly<Record<string, MetricSpec>> = {
   },
   gateway_submit_failed_total: {
     type: 'counter',
-    help: 'Failed /v1/queue/submit attempts BEFORE a request row exists — fal rejected our key / account locked / exhausted balance, provider down/timeout, or DB persist failed (orphan). These never enter the tracked lifecycle (no requests/request_events row), so they are otherwise INVISIBLE in gateway_requests_total. reason ∈ AppError code | ORPHAN | UNKNOWN.',
+    help: 'Failed /v1/queue/submit attempts BEFORE a request row exists — fal rejected our key / account locked / exhausted balance, provider down/timeout, or DB persist failed (orphan). These never enter the tracked lifecycle (no requests/request_events row), so they are otherwise INVISIBLE in gateway_requests_total. reason = fal error_type when available, else AppError code | ORPHAN | UNKNOWN.',
+    labelNames: ['provider', 'reason'],
+  },
+  gateway_result_empty_total: {
+    type: 'counter',
+    help: 'Requests that reached COMPLETED at fal (ran → billed) but returned no usable output on result fetch — content blocked / no media generated. The request_events row is already `completed`, so this is the ONLY signal that money was spent for no result. reason = fal error_type (content_policy_violation | no_media_generated | ...).',
     labelNames: ['provider', 'reason'],
   },
   gateway_requests_total: {

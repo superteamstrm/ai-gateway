@@ -1,10 +1,19 @@
 export abstract class AppError extends Error {
   abstract readonly statusCode: number;
   abstract readonly code: string;
+  /**
+   * Provider's machine-readable error type when this wraps an upstream
+   * error — fal's `error_type` (body / `X-Fal-Error-Type` header) or the
+   * Pydantic `detail[].type`. Used for analytics (request_events.error_code)
+   * and metric `reason` labels so the rich upstream taxonomy isn't collapsed
+   * into our coarse `code`. Undefined for non-provider errors.
+   */
+  readonly providerErrorType?: string;
 
-  constructor(message: string, options?: { cause?: unknown }) {
+  constructor(message: string, options?: { cause?: unknown; providerErrorType?: string }) {
     super(message, options);
     this.name = new.target.name;
+    this.providerErrorType = options?.providerErrorType;
   }
 }
 
@@ -74,6 +83,36 @@ export class RateLimitError extends AppError {
 export class ProviderError extends AppError {
   readonly statusCode = 502;
   readonly code = 'PROVIDER_ERROR';
+}
+
+/**
+ * fal reported the job COMPLETED but produced no usable output — content
+ * blocked (`content_policy_violation`) or no media generated
+ * (`no_media_generated`), surfaced as a 422 when fetching the result.
+ *
+ * NOT an input-validation error: the client's input was valid and accepted
+ * at submit time, so 400 `VALIDATION` ("fix your request") would mislead —
+ * retrying the same input yields the same empty result. 422 Unprocessable
+ * is the honest shape. The specific `error_type` rides on `providerErrorType`.
+ *
+ * Billing note: the underlying job typically still cost money at fal (it
+ * ran), so these are tracked via `gateway_result_empty_total` for spend
+ * visibility — see queue-service getResult.
+ */
+export class ProviderContentError extends AppError {
+  readonly statusCode = 422;
+  readonly code = 'PROVIDER_CONTENT';
+}
+
+/**
+ * Upstream provider rate-limited us (HTTP 429). Distinct from our own
+ * per-project `RateLimitError`: this is fal throttling OUR account, not a
+ * client exceeding their quota. Kept 429 so a well-behaved client backs off,
+ * but with a provider-specific code so dashboards don't conflate the two.
+ */
+export class ProviderRateLimitError extends AppError {
+  readonly statusCode = 429;
+  readonly code = 'PROVIDER_RATE_LIMIT';
 }
 
 /**

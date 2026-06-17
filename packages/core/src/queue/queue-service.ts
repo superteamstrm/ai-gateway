@@ -2,6 +2,7 @@ import {
   AppError,
   type Clock,
   NotFoundError,
+  ProviderContentError,
   ProviderError,
   RequestFailedError,
   type RequestId,
@@ -123,7 +124,9 @@ export class QueueService {
       // 401/403-locked, PROVIDER_UNAVAILABLE for 5xx, TIMEOUT, …).
       this.metrics.inc('gateway_submit_failed_total', {
         provider: input.provider,
-        reason: err instanceof AppError ? err.code : 'UNKNOWN',
+        // Prefer fal's machine-readable error_type (richer) over our coarse
+        // AppError code when present.
+        reason: err instanceof AppError ? (err.providerErrorType ?? err.code) : 'UNKNOWN',
       });
       throw err;
     }
@@ -404,11 +407,26 @@ export class QueueService {
     }
 
     const apiKey = this.resolveApiKey(input.project);
-    const upstream = await this.provider.fetchResult({
-      apiKey,
-      responseUrl: row.responseUrl,
-      signal: input.signal,
-    });
+    let upstream: Awaited<ReturnType<QueueProvider['fetchResult']>>;
+    try {
+      upstream = await this.provider.fetchResult({
+        apiKey,
+        responseUrl: row.responseUrl,
+        signal: input.signal,
+      });
+    } catch (err) {
+      // The job reached COMPLETED at fal (it ran → it was billed), but the
+      // result is empty: content blocked / no media generated. The
+      // request_events row is already `completed`, so without this counter
+      // the "paid for nothing" outcome is INVISIBLE. reason = fal error_type.
+      if (err instanceof ProviderContentError) {
+        this.metrics.inc('gateway_result_empty_total', {
+          provider: row.provider,
+          reason: err.providerErrorType ?? 'unknown',
+        });
+      }
+      throw err;
+    }
 
     return { output: upstream.output };
   }

@@ -5,7 +5,9 @@ import {
   ForbiddenError,
   NotFoundError,
   ProviderAuthError,
+  ProviderContentError,
   ProviderError,
+  ProviderRateLimitError,
   ProviderUnavailableError,
   RateLimitError,
   RequestFailedError,
@@ -54,6 +56,8 @@ const concreteCases = [
   { Ctor: RateLimitError, statusCode: 429, code: 'RATE_LIMIT' },
   { Ctor: ProviderError, statusCode: 502, code: 'PROVIDER_ERROR' },
   { Ctor: ProviderAuthError, statusCode: 500, code: 'PROVIDER_AUTH_FAILED' },
+  { Ctor: ProviderContentError, statusCode: 422, code: 'PROVIDER_CONTENT' },
+  { Ctor: ProviderRateLimitError, statusCode: 429, code: 'PROVIDER_RATE_LIMIT' },
   { Ctor: ProviderUnavailableError, statusCode: 502, code: 'PROVIDER_UNAVAILABLE' },
   { Ctor: TimeoutError, statusCode: 504, code: 'TIMEOUT' },
 ] as const;

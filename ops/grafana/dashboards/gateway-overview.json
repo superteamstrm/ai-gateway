@@ -675,6 +675,55 @@
           }
         }
       }
+    },
+    {
+      "id": 16,
+      "type": "timeseries",
+      "title": "Empty results: completed but no output (content blocked / no_media)",
+      "description": "Requests fal marked COMPLETED (ran \u2192 billed) but that returned no usable output on result fetch \u2014 content_policy_violation / no_media_generated. These are recorded `completed` in request_events, so this is the ONLY signal that money was spent for no result. reason = fal error_type.",
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 42
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ai-gateway-prom"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ai-gateway-prom"
+          },
+          "expr": "sum by (reason) (rate(gateway_result_empty_total[5m]))",
+          "legendFormat": "{{reason}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 20
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 0.0001
+              }
+            ]
+          }
+        }
+      }
     }
   ]
 }

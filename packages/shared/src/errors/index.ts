@@ -7,6 +7,8 @@ export {
   RateLimitError,
   ProviderError,
   ProviderAuthError,
+  ProviderContentError,
+  ProviderRateLimitError,
   ProviderUnavailableError,
   RequestFailedError,
   RequestTimedOutError,

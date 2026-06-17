@@ -400,6 +400,50 @@ when probing non-existent paths):
 { "error": { "type": "validation_error", "message": "Invalid request parameters" } }
 ```
 
+## Error taxonomy (docs: model-apis/request-errors + model-apis/errors)
+
+fal returns **two** error shapes, plus a machine-readable `error_type`:
+
+**1. Request-level (infrastructure).** `{ "detail": "<text>", "error_type": "<code>" }`,
+and `error_type` is ALSO in the `X-Fal-Error-Type` response header.
+Statuses: 400 `bad_request`/`downstream_service_error`, 499
+`client_disconnected`/`client_cancelled`, 500 `internal_error`/
+`internal_server_error`/`downstream_service_unavailable`/`runner_server_error`,
+502 `runner_incomplete_response`, 503 `runner_scheduling_failure`/
+`runner_connection_*`/`runner_disconnected`, 504 `request_timeout`/
+`startup_timeout`/`generation_timeout`. Runner/timeout errors are **transient
+→ retryable**; client errors are not.
+
+**2. Model-level (Pydantic validation / content).** `{ "detail": [{ "loc",
+"msg", "type", "url", "ctx", "input" }] }`, status 422 (also 400/500). The
+per-item `type` is the machine code: input validation (`missing`,
+`greater_than`, `one_of`, `sequence_too_long`, image/audio/video/archive
+checks…) AND **output/content** failures: `content_policy_violation`,
+`no_media_generated`. ALL 422 are **non-retryable**.
+
+⚠️ `detail[].input` echoes part of the user input (incl. the prompt).
+
+### How we map it (`FalQueueProvider.mapHttpError`, packages/core)
+
+| fal | our AppError | client status |
+|---|---|---|
+| 401/403 | `ProviderAuthError` | 500 |
+| 404 | `NotFoundError` | 404 |
+| **429** | `ProviderRateLimitError` (distinct from our per-project `RateLimitError`) | 429 |
+| 422 `content_policy_violation`/`no_media_generated` | `ProviderContentError` | 422 |
+| 422 (other = input validation) | `ValidationError` | 400 |
+| 5xx | `ProviderUnavailableError` (retried on idempotent GET) | 502 |
+| 499 / other 4xx | `ProviderError` | 502 |
+
+We extract `error_type` (header → body `error_type` → `detail[].type` →
+`error.type`) onto `AppError.providerErrorType`, surfaced in
+`gateway_submit_failed_total{reason}` and (for completed-but-empty results)
+`gateway_result_empty_total{reason}`. NOTE: `request_events.error_code` is
+still not populated for `failed`/`timeout` rows — fal's status poll would need
+to carry the error (open follow-up). 499 stays in the catch-all bucket (rare
+as a received response); a narrow submit-retry on 503 `runner_scheduling_failure`
+is deliberately NOT done (double-charge risk on unverified upstream behavior).
+
 ## URL idempotency caveat
 
 `POST queue.fal.run/{app_id}` is **NOT idempotent** — retries spawn
