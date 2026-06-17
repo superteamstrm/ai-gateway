@@ -171,6 +171,9 @@ async function produceRequestEvent(
       costUnit: price?.unit ?? '',
       isUnpriced: cost.isUnpriced ? 1 : 0,
       authSource: input.authSource,
+      // Our internal id (what the client got from /v1/queue/submit), so the
+      // analytics row carries BOTH ids. Distinct from falRequestId.
+      requestId: input.requestId,
       falRequestId: s.falRequestId,
       errorCode: '',
       errorMessage: '',

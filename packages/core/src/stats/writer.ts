@@ -36,6 +36,7 @@ interface ClickHouseRequestEventRow {
   readonly cost_unit: string;
   readonly is_unpriced: 0 | 1;
   readonly auth_source: 'jwt' | 'api_key';
+  readonly request_id: string;
   readonly fal_request_id: string;
   readonly error_code: string;
   readonly error_message: string;
@@ -71,6 +72,7 @@ function toClickHouseRow(event: RequestEvent): ClickHouseRequestEventRow {
     costUnit,
     isUnpriced,
     authSource,
+    requestId,
     falRequestId,
     errorCode,
     errorMessage,
@@ -98,6 +100,7 @@ function toClickHouseRow(event: RequestEvent): ClickHouseRequestEventRow {
     cost_unit: costUnit,
     is_unpriced: isUnpriced,
     auth_source: authSource,
+    request_id: requestId ?? '',
     fal_request_id: falRequestId,
     error_code: errorCode ?? '',
     error_message: errorMessage ?? '',

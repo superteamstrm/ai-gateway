@@ -33,6 +33,10 @@ export const RequestEventSchema = z.object({
   /** 0 | 1 — matches ClickHouse `is_unpriced UInt8`. */
   isUnpriced: z.union([z.literal(0), z.literal(1)]),
   authSource: z.enum(['jwt', 'api_key']),
+  /** Our internal request id (requests.id) — the id returned to the client
+   * by /v1/queue/submit and used to poll status/result. Distinct from
+   * `falRequestId` (fal's external id). '' for legacy rows before this field. */
+  requestId: z.string().optional(),
   falRequestId: z.string(),
   errorCode: z.string().optional(),
   errorMessage: z.string().optional(),
