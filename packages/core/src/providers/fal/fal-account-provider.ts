@@ -46,6 +46,13 @@ export interface FetchBillingEventsInput {
    */
   readonly start: string;
   readonly end: string;
+  /**
+   * Per-call admin key override. Defaults to the constructor `adminApiKey`.
+   * Used by billing-sync to query a project's OWN fal account (its
+   * `projects.fal_admin_key`) — billing-events are account-scoped, so each
+   * admin key sees only its own account's requests.
+   */
+  readonly adminApiKey?: string;
   readonly signal?: AbortSignal;
 }
 
@@ -121,11 +128,12 @@ export class FalAccountProvider {
       );
     }
 
+    const adminApiKey = input.adminApiKey ?? this.adminApiKey;
     const events: BillingEvent[] = [];
     let cursor: string | null = null;
     for (let page = 0; page < MAX_PAGES; page++) {
       const url = this.buildUrl(input, cursor);
-      const body = await this.getJson(url, input.signal);
+      const body = await this.getJson(url, adminApiKey, input.signal);
       const parsed = FalBillingEventsResponseSchema.safeParse(body);
       if (!parsed.success) {
         throw new ProviderError('fal billing-events response did not match schema', {
@@ -158,14 +166,14 @@ export class FalAccountProvider {
     return url.toString();
   }
 
-  private async getJson(url: string, signal?: AbortSignal): Promise<unknown> {
+  private async getJson(url: string, adminApiKey: string, signal?: AbortSignal): Promise<unknown> {
     let response: Response;
     try {
       response = await retryFetch({
         request: () =>
           this.fetchFn(url, {
             method: 'GET',
-            headers: { Authorization: `Key ${this.adminApiKey}` },
+            headers: { Authorization: `Key ${adminApiKey}` },
             signal: AbortSignal.timeout(this.timeoutMs),
           }),
         shouldRetryResponse: (r) => r.status >= 500 && r.status < 600,

@@ -91,6 +91,34 @@ describe('FalAccountProvider.fetchBillingEvents happy path', () => {
     expect((init?.headers as Record<string, string>)?.Authorization).toBe('Key admin-secret');
   });
 
+  it('uses a per-call adminApiKey override instead of the constructor key', async () => {
+    const fetchFn = vi.fn(async () =>
+      jsonResponse(200, { billing_events: [event()] }),
+    ) as typeof fetch;
+    const provider = new FalAccountProvider({ adminApiKey: 'constructor-key', fetchFn });
+
+    await provider.fetchBillingEvents({
+      requestIds: ['req-1'],
+      ...WINDOW,
+      adminApiKey: 'per-call-key',
+    });
+
+    const init = (fetchFn as ReturnType<typeof vi.fn>).mock.calls[0]?.[1];
+    expect((init?.headers as Record<string, string>)?.Authorization).toBe('Key per-call-key');
+  });
+
+  it('falls back to the constructor adminApiKey when no per-call override', async () => {
+    const fetchFn = vi.fn(async () =>
+      jsonResponse(200, { billing_events: [event()] }),
+    ) as typeof fetch;
+    const provider = new FalAccountProvider({ adminApiKey: 'constructor-key', fetchFn });
+
+    await provider.fetchBillingEvents({ requestIds: ['req-1'], ...WINDOW });
+
+    const init = (fetchFn as ReturnType<typeof vi.fn>).mock.calls[0]?.[1];
+    expect((init?.headers as Record<string, string>)?.Authorization).toBe('Key constructor-key');
+  });
+
   it('normalizes fields and converts nano-USD → USD', async () => {
     const fetchFn = vi.fn(async () =>
       jsonResponse(200, { billing_events: [event({ cost_estimate_nano_usd: 1_500_000_000 })] }),

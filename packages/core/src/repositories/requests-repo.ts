@@ -120,6 +120,9 @@ export interface UnbilledRequest {
   readonly projectName: string;
   readonly model: string;
   readonly completedAt: Date;
+  /** `projects.fal_admin_key`. NULL → billing-sync falls back to the env
+   * FAL_ADMIN_API_KEY. Account-scoped, so it pairs with `fal_api_key`. */
+  readonly falAdminKey: string | null;
 }
 
 export interface FindUnbilledTerminalInput {
@@ -361,6 +364,7 @@ export function createRequestsRepo(client: RequestsRepoDbClient): RequestsRepo {
           projectName: projects.name,
           model: requests.model,
           completedAt: requests.completedAt,
+          falAdminKey: projects.falAdminKey,
         })
         .from(requests)
         .innerJoin(projects, eq(requests.projectId, projects.id))
@@ -384,6 +388,7 @@ export function createRequestsRepo(client: RequestsRepoDbClient): RequestsRepo {
         projectName: r.projectName,
         model: r.model,
         completedAt: r.completedAt as Date,
+        falAdminKey: r.falAdminKey,
       }));
     },
 

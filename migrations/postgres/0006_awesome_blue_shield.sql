@@ -1,0 +1,1 @@
+ALTER TABLE "projects" ADD COLUMN "fal_admin_key" text;

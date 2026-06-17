@@ -27,7 +27,11 @@ function makeLogger() {
   return logger;
 }
 
-function unbilled(n: number, completedAt = COMPLETED_AT): UnbilledRequest {
+function unbilled(
+  n: number,
+  completedAt = COMPLETED_AT,
+  falAdminKey: string | null = null,
+): UnbilledRequest {
   return {
     id: `req-id-${n}` as RequestId,
     externalId: `fal-${n}`,
@@ -35,6 +39,7 @@ function unbilled(n: number, completedAt = COMPLETED_AT): UnbilledRequest {
     projectName: `Project ${n}`,
     model: 'fal-ai/flux/dev',
     completedAt,
+    falAdminKey,
   };
 }
 
@@ -98,9 +103,12 @@ function makeJob(opts: {
     }),
   };
   const accountProvider = {
-    fetchBillingEvents: vi.fn(async () => {
+    // Realistic: fal returns only events for the queried ids. This also
+    // makes per-admin-key grouping (multiple calls) non-double-counting.
+    fetchBillingEvents: vi.fn(async (input: { requestIds: readonly string[] }) => {
       if (opts.fetchThrows) throw new Error('fal down');
-      return events;
+      const wanted = new Set(input.requestIds);
+      return events.filter((e) => wanted.has(e.requestId));
     }),
   };
 
@@ -209,6 +217,37 @@ describe('BillingSyncJob', () => {
     await job.run();
     const rows = mocks.billingRepo.insertMany.mock.calls[0]?.[0] as RequestBillingRow[];
     expect(rows.map((r) => r.falRequestId)).toEqual(['fal-1']);
+  });
+
+  it('groups pending by fal_admin_key — each fal account queried with its own key', async () => {
+    const { job, mocks } = makeJob({
+      pending: [
+        unbilled(1, COMPLETED_AT, null), // → env default key
+        unbilled(2, COMPLETED_AT, 'admin-A'), // → project A's own account
+        unbilled(3, COMPLETED_AT, 'admin-A'), // → same group as #2
+      ],
+      events: [
+        billingEvent('fal-1', '1.0'),
+        billingEvent('fal-2', '2.0'),
+        billingEvent('fal-3', '3.0'),
+      ],
+    });
+    const result = await job.run();
+
+    // One fetch per distinct admin key (default + admin-A), not one big batch.
+    const calls = mocks.accountProvider.fetchBillingEvents.mock.calls.map((c) => c[0]);
+    expect(calls).toHaveLength(2);
+
+    const def = calls.find((a) => a.adminApiKey === undefined);
+    expect(def?.requestIds).toEqual(['fal-1']); // null → undefined → env default
+
+    const a = calls.find((a) => a.adminApiKey === 'admin-A');
+    expect([...(a?.requestIds ?? [])].sort()).toEqual(['fal-2', 'fal-3']);
+
+    // All three still get synced (cost merged across the two account queries).
+    expect(result.details).toMatchObject({ scanned: 3, synced: 3 });
+    const marked = mocks.requestsRepo.markBilledSynced.mock.calls[0]?.[0] as RequestId[];
+    expect([...marked].sort()).toEqual(['req-id-1', 'req-id-2', 'req-id-3']);
   });
 
   it('fails (select_failed) when findUnbilledTerminal throws', async () => {

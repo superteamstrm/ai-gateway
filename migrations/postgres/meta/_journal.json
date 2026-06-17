@@ -43,6 +43,13 @@
       "when": 1780493832658,
       "tag": "0005_faithful_champions",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1781699383766,
+      "tag": "0006_awesome_blue_shield",
+      "breakpoints": true
     }
   ]
 }
