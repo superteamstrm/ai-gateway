@@ -1,4 +1,5 @@
 import {
+  AppError,
   type Clock,
   NotFoundError,
   ProviderError,
@@ -105,12 +106,27 @@ export class QueueService {
   async submit(input: SubmitInput): Promise<SubmitOutput> {
     const apiKey = this.resolveApiKey(input.project);
 
-    const upstream = await this.provider.submit({
-      apiKey,
-      model: input.model,
-      input: input.input,
-      signal: input.signal,
-    });
+    let upstream: Awaited<ReturnType<QueueProvider['submit']>>;
+    try {
+      upstream = await this.provider.submit({
+        apiKey,
+        model: input.model,
+        input: input.input,
+        signal: input.signal,
+      });
+    } catch (err) {
+      // Submit failed BEFORE we created a request row → this never enters
+      // the tracked lifecycle (no requests/request_events row), so it is
+      // invisible in gateway_requests_total. Count it explicitly so a fal
+      // account-locked / exhausted-balance / provider-down storm is visible
+      // + alertable. reason = the AppError code (PROVIDER_AUTH_FAILED for
+      // 401/403-locked, PROVIDER_UNAVAILABLE for 5xx, TIMEOUT, …).
+      this.metrics.inc('gateway_submit_failed_total', {
+        provider: input.provider,
+        reason: err instanceof AppError ? err.code : 'UNKNOWN',
+      });
+      throw err;
+    }
 
     let row: Awaited<ReturnType<RequestsRepo['insert']>>;
     try {
@@ -146,6 +162,10 @@ export class QueueService {
         },
         'queue submit: provider call succeeded but DB insert failed (orphan)',
       );
+      this.metrics.inc('gateway_submit_failed_total', {
+        provider: input.provider,
+        reason: 'ORPHAN',
+      });
       throw new ProviderError('Failed to persist accepted submission', { cause: err });
     }
 

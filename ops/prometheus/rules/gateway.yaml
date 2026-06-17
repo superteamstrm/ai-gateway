@@ -64,6 +64,30 @@ groups:
           summary: "Gateway upload failure rate above 1%"
           description: "fal-side upload issues OR our multipart parser is misconfigured."
 
+      - alert: gateway_submit_failure_rate_high
+        # Submit failures that happen BEFORE a request row exists (fal
+        # rejected our key / account locked / EXHAUSTED BALANCE, provider
+        # down/timeout, or DB persist failure). These never enter the
+        # tracked lifecycle, so gateway_high_error_rate — built on
+        # gateway_requests_total terminal transitions — CANNOT see them.
+        # Without this rule a fal balance wipe-out pages nothing while
+        # every submit 500s.
+        expr: |
+          (sum(rate(gateway_submit_failed_total[5m])) or vector(0))
+            / (
+              (sum(rate(gateway_submit_failed_total[5m])) or vector(0))
+              + (sum(rate(gateway_requests_submitted_total[5m])) or vector(0))
+              > 0
+            ) > 0.2
+        for: 5m
+        labels:
+          severity: page
+          service: gateway
+        annotations:
+          summary: "Gateway submit failure rate above 20%"
+          description: "More than 20% of /v1/queue/submit attempts fail BEFORE a request is created (fal rejected our key / account locked / exhausted balance, provider down/timeout, or DB persist). Invisible in gateway_requests_total. Check the fal account balance + provider-fal dashboard."
+          runbook: "docs/operator-runbook.md#errors"
+
   - name: gateway-warning
     interval: 60s
     rules:

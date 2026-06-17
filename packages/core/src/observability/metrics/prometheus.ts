@@ -98,6 +98,11 @@ export const METRIC_SCHEMA: Readonly<Record<string, MetricSpec>> = {
     help: 'Successful /v1/queue/submit calls per (provider, auth_source).',
     labelNames: ['provider', 'auth_source'],
   },
+  gateway_submit_failed_total: {
+    type: 'counter',
+    help: 'Failed /v1/queue/submit attempts BEFORE a request row exists — fal rejected our key / account locked / exhausted balance, provider down/timeout, or DB persist failed (orphan). These never enter the tracked lifecycle (no requests/request_events row), so they are otherwise INVISIBLE in gateway_requests_total. reason ∈ AppError code | ORPHAN | UNKNOWN.',
+    labelNames: ['provider', 'reason'],
+  },
   gateway_requests_total: {
     type: 'counter',
     help: 'Terminal-status request count per (provider, status, auth_source). Emitted exactly once per request via the metric-emit lock (§11.2).',

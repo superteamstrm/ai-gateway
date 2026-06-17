@@ -292,3 +292,55 @@ tests:
             exp_annotations:
               summary: 'Cache corruption detected — schema drift?'
               description: 'A cached payload failed Zod validation. After a deploy this usually means a schema changed without bumping the cache key.'
+
+  # =====================================================================
+  # gateway_submit_failure_rate_high — >20% of submit ATTEMPTS fail
+  # pre-request (invisible to gateway_requests_total)
+  # =====================================================================
+  - name: gateway_submit_failure_rate_high fires when most submits fail (fal account locked)
+    interval: 1m
+    input_series:
+      # Every submit fails (e.g. fal account locked / exhausted balance);
+      # zero successful submits. Ratio = 1.0, well over 0.2.
+      - series: 'gateway_submit_failed_total{provider="fal",reason="PROVIDER_AUTH_FAILED"}'
+        values: '0+1x20'
+      - series: 'gateway_requests_submitted_total{provider="fal",auth_source="api_key"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 11m
+        alertname: gateway_submit_failure_rate_high
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              service: gateway
+              alertname: gateway_submit_failure_rate_high
+            exp_annotations:
+              summary: 'Gateway submit failure rate above 20%'
+              description: 'More than 20% of /v1/queue/submit attempts fail BEFORE a request is created (fal rejected our key / account locked / exhausted balance, provider down/timeout, or DB persist). Invisible in gateway_requests_total. Check the fal account balance + provider-fal dashboard.'
+              runbook: 'docs/operator-runbook.md#errors'
+
+  - name: gateway_submit_failure_rate_high stays silent when failures are a small fraction
+    interval: 1m
+    input_series:
+      # 1 failure per 100 attempts = 1% ratio, below the 20% threshold.
+      - series: 'gateway_submit_failed_total{provider="fal",reason="PROVIDER_UNAVAILABLE"}'
+        values: '0+1x20'
+      - series: 'gateway_requests_submitted_total{provider="fal",auth_source="api_key"}'
+        values: '0+99x20'
+    alert_rule_test:
+      - eval_time: 11m
+        alertname: gateway_submit_failure_rate_high
+        exp_alerts: []
+
+  - name: gateway_submit_failure_rate_high stays silent when there is no traffic
+    interval: 1m
+    input_series:
+      # Both flat at 0 — the `> 0` denominator guard must keep it silent.
+      - series: 'gateway_submit_failed_total{provider="fal",reason="PROVIDER_AUTH_FAILED"}'
+        values: '0x20'
+      - series: 'gateway_requests_submitted_total{provider="fal",auth_source="api_key"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 11m
+        alertname: gateway_submit_failure_rate_high
+        exp_alerts: []

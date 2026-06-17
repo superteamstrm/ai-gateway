@@ -2,6 +2,7 @@ import {
   type Clock,
   NotFoundError,
   type ProjectId,
+  ProviderAuthError,
   ProviderError,
   RequestFailedError,
   type RequestId,
@@ -332,13 +333,14 @@ describe('QueueService.submit — submission counter (S9)', () => {
     });
   });
 
-  it('NOT emitted when provider.submit fails (we never accepted the request)', async () => {
-    // Pairs with gateway_requests_total semantics: counter only
-    // ticks for requests we took responsibility for. A provider
-    // 502 isn't a submission from a metrics perspective — it's a
-    // failed call attempt, tracked separately by
-    // provider_retry_exhausted_total etc.
-    provider.submit.mockRejectedValue(new ProviderError('fal returned 503'));
+  it('submitted_total NOT emitted on provider.submit failure, but gateway_submit_failed_total IS', async () => {
+    // gateway_requests_submitted_total only ticks for requests we took
+    // responsibility for — a provider failure is NOT a submission. But it
+    // IS counted by gateway_submit_failed_total (reason = AppError code) so
+    // a fal locked / exhausted-balance / provider-down storm stays visible.
+    provider.submit.mockRejectedValue(
+      new ProviderAuthError('fal submit rejected our API key (403)'),
+    );
     await expect(
       service.submit({
         project: makeProject(),
@@ -347,16 +349,22 @@ describe('QueueService.submit — submission counter (S9)', () => {
         model: 'fal-ai/flux/dev',
         input: {},
       }),
-    ).rejects.toBeInstanceOf(ProviderError);
-    expect(metrics.inc).not.toHaveBeenCalled();
+    ).rejects.toBeInstanceOf(ProviderAuthError);
+    expect(metrics.inc).not.toHaveBeenCalledWith(
+      'gateway_requests_submitted_total',
+      expect.anything(),
+    );
+    expect(metrics.inc).toHaveBeenCalledWith('gateway_submit_failed_total', {
+      provider: 'fal',
+      reason: 'PROVIDER_AUTH_FAILED',
+    });
   });
 
-  it('NOT emitted when DB insert fails after successful provider call (orphan path)', async () => {
-    // We log the orphan_request event but we DO NOT count it as a
-    // submission — the request never made it into our system from
-    // a state-machine perspective. Counting it would inflate the
-    // submitted - completed gap with phantom requests we never
-    // could have polled.
+  it('submitted_total NOT emitted on orphan (DB insert fail), but gateway_submit_failed_total{reason=ORPHAN} IS', async () => {
+    // The orphan_request is NOT a submission (it never entered our state
+    // machine), so submitted_total stays untouched — but it's a real
+    // pre-request failure (we owe fal for a job we can't track), counted
+    // under reason='ORPHAN' so it's visible/alertable.
     provider.submit.mockResolvedValue({
       requestId: 'fal-req-orphan',
       statusUrl: STATUS_URL,
@@ -372,7 +380,14 @@ describe('QueueService.submit — submission counter (S9)', () => {
         input: {},
       }),
     ).rejects.toBeInstanceOf(ProviderError);
-    expect(metrics.inc).not.toHaveBeenCalled();
+    expect(metrics.inc).not.toHaveBeenCalledWith(
+      'gateway_requests_submitted_total',
+      expect.anything(),
+    );
+    expect(metrics.inc).toHaveBeenCalledWith('gateway_submit_failed_total', {
+      provider: 'fal',
+      reason: 'ORPHAN',
+    });
   });
 });
 
