@@ -467,18 +467,96 @@ export class QueueService {
     } catch (err) {
       // The job reached COMPLETED at fal (it ran → it was billed), but the
       // result is empty: content blocked / no media generated. The
-      // request_events row is already `completed`, so without this counter
+      // request_events row is already `completed`, so without these signals
       // the "paid for nothing" outcome is INVISIBLE. reason = fal error_type.
       if (err instanceof ProviderContentError) {
+        const reason = err.providerErrorType ?? 'unknown';
         this.metrics.inc('gateway_result_empty_total', {
           provider: row.provider,
-          reason: err.providerErrorType ?? 'unknown',
+          reason,
         });
+        // ...and persist a per-project history row (ClickHouse via the stats
+        // buffer), so the empty/blocked outcome is searchable per-project +
+        // by reason in Grafana — not just a Prometheus rate. Idempotent: a
+        // client polling /result repeatedly emits exactly ONE row.
+        await this.emitEmptyResultEvent(input, row, reason);
       }
       throw err;
     }
 
     return { output: upstream.output };
+  }
+
+  /**
+   * Persists a `status='failed'` analytics row for an empty / blocked
+   * `/v1/queue/result` outcome (`no_media_generated` /
+   * `content_policy_violation`): fal ran the job (COMPLETED + billed) but
+   * produced no usable media. The `completed` row (with its billed cost)
+   * was already emitted at status-poll time — this is an ADDITIONAL outcome
+   * row so the dead spend is visible per-project.
+   *
+   * - `endpoint: '/v1/queue/result'` distinguishes it from submit-failure
+   *   rows (`/v1/queue/submit`) in the history table.
+   * - `costUsd: null` — the billed cost lives on the `completed` row; null
+   *   here avoids double-counting project spend.
+   * - Idempotent via `acquireResultOutcomeLock` — repeated /result polls for
+   *   the same request emit ONE row.
+   * - `errorMessage` stays EMPTY — fal's detail echoes the prompt
+   *   (CLAUDE.md §6.3); the human text stays in logs only.
+   *
+   * Best-effort: the lock is a DB write that CAN throw, so the whole body is
+   * wrapped — a failure here must never mask the ProviderContentError the
+   * caller is about to re-throw, nor break the request flow.
+   */
+  private async emitEmptyResultEvent(
+    input: GetResultInput,
+    row: {
+      readonly provider: string;
+      readonly model: string;
+      readonly externalId: string | null;
+      readonly authSource: 'jwt' | 'api_key';
+    },
+    errorCode: string,
+  ): Promise<void> {
+    if (!this.statsBuffer) return;
+    try {
+      const won = await this.requestsRepo.acquireResultOutcomeLock(input.requestId);
+      if (!won) return;
+      const event: RequestEvent = {
+        ts: this.clock.now().toISOString(),
+        projectId: input.project.id,
+        projectName: input.project.name,
+        provider: row.provider,
+        model: row.model,
+        endpoint: '/v1/queue/result',
+        status: 'failed',
+        httpStatus: 422,
+        latencyMs: 0,
+        requestBytes: 0,
+        responseBytes: 0,
+        numImagesInput: 0,
+        numImagesOutput: 0,
+        costUsd: null,
+        costUnit: '',
+        isUnpriced: 0,
+        authSource: row.authSource,
+        requestId: input.requestId,
+        falRequestId: row.externalId ?? '',
+        errorCode,
+        errorMessage: '',
+      };
+      await this.statsBuffer.emit(event);
+    } catch (err) {
+      this.logger?.error(
+        {
+          event: 'empty_result_event_emit_failed',
+          requestId: input.requestId,
+          err,
+          cause: err,
+        },
+        'getResult: failed to persist empty-result history row (analytics best-effort; request unaffected)',
+      );
+    }
   }
 
   /**

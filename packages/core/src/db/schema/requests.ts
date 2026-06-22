@@ -50,6 +50,17 @@ export const requests = pgTable(
     responseUrl: text('response_url').notNull(),
     providerMetadata: jsonb('provider_metadata').notNull().default(sql`'{}'::jsonb`),
     metricEmittedAt: timestamp('metric_emitted_at', { withTimezone: true }),
+    /**
+     * NULL until the FIRST `/v1/queue/result` fetch observes an empty /
+     * blocked outcome (fal returned the job as COMPLETED + billed, but the
+     * result is a 422 `no_media_generated` / `content_policy_violation`).
+     * Claimed via the atomic single-writer `acquireResultOutcomeLock` so a
+     * client polling `/result` repeatedly emits exactly ONE per-project
+     * `request_events` failure row — distinct from `metric_emitted_at`
+     * (that lock covers the terminal `completed` emit, which already fired
+     * at status-poll time, before we knew the result was empty).
+     */
+    resultOutcomeRecordedAt: timestamp('result_outcome_recorded_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     completedAt: timestamp('completed_at', { withTimezone: true }),
     lastPolledAt: timestamp('last_polled_at', { withTimezone: true }),

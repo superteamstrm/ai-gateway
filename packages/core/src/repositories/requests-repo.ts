@@ -207,6 +207,23 @@ export interface RequestsRepo {
   acquireMetricEmitLock(id: RequestId): Promise<boolean>;
 
   /**
+   * Atomic single-writer lock for the empty-result analytics row.
+   *
+   *   UPDATE requests SET result_outcome_recorded_at = NOW()
+   *     WHERE id = $1 AND result_outcome_recorded_at IS NULL RETURNING id;
+   *
+   * Returns `true` if THIS caller won and should emit the per-project
+   * `request_events` failure row for an empty / blocked `/v1/queue/result`
+   * outcome (`no_media_generated` / `content_policy_violation`). Returns
+   * `false` on every subsequent `/result` fetch for the same request, so a
+   * client polling repeatedly produces exactly ONE history row. Independent
+   * of `acquireMetricEmitLock` — that lock guards the terminal `completed`
+   * emit (already fired at status-poll time); this one guards the
+   * later-discovered empty-result emit.
+   */
+  acquireResultOutcomeLock(id: RequestId): Promise<boolean>;
+
+  /**
    * Terminal requests with a fal `external_id` whose billing isn't
    * resolved yet (`billed_synced_at IS NULL`), completed before
    * `completedBefore` (lag buffer), oldest first. Drives the billing-sync
@@ -351,6 +368,21 @@ export function createRequestsRepo(client: RequestsRepoDbClient): RequestsRepo {
         .update(requests)
         .set({ metricEmittedAt: sql`NOW()` })
         .where(and(eq(requests.id, id), isNull(requests.metricEmittedAt)))
+        .returning({ id: requests.id });
+      return result.length > 0;
+    },
+
+    async acquireResultOutcomeLock(id) {
+      // Same Postgres-native single-writer pattern as acquireMetricEmitLock,
+      // on a SEPARATE column. The `/result` route may be hit many times for
+      // one request (the client polls, or retries the 422); only the first
+      // fetch that sees `result_outcome_recorded_at IS NULL` wins and emits
+      // the empty-result history row. NOW() is server-side so concurrent
+      // gateway replicas can't double-emit.
+      const result = await client.db
+        .update(requests)
+        .set({ resultOutcomeRecordedAt: sql`NOW()` })
+        .where(and(eq(requests.id, id), isNull(requests.resultOutcomeRecordedAt)))
         .returning({ id: requests.id });
       return result.length > 0;
     },

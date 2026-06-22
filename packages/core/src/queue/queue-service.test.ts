@@ -56,6 +56,7 @@ function makeRow(overrides: Partial<RequestRow> = {}): RequestRow {
     responseUrl: RESPONSE_URL,
     providerMetadata: {},
     metricEmittedAt: null,
+    resultOutcomeRecordedAt: null,
     createdAt: new Date('2026-05-15T11:59:00Z'),
     completedAt: null,
     lastPolledAt: null,
@@ -80,12 +81,15 @@ function makeRepo(): RequestsRepo & {
   findById: ReturnType<typeof vi.fn>;
   updateStatusAndPolled: ReturnType<typeof vi.fn>;
   acquireMetricEmitLock: ReturnType<typeof vi.fn>;
+  acquireResultOutcomeLock: ReturnType<typeof vi.fn>;
 } {
   return {
     insert: vi.fn(),
     findById: vi.fn(),
     updateStatusAndPolled: vi.fn(),
     acquireMetricEmitLock: vi.fn(),
+    // Default: first /result fetch wins the idempotency lock.
+    acquireResultOutcomeLock: vi.fn(async () => true),
   };
 }
 
@@ -909,6 +913,89 @@ describe('QueueService.getResult', () => {
     expect(metrics.inc).toHaveBeenCalledWith('gateway_result_empty_total', {
       provider: 'fal',
       reason: 'no_media_generated',
+    });
+  });
+
+  it('persists a per-project failed history row (no cost) on a content error, gated by the result-outcome lock', async () => {
+    const statsBuffer = { emit: vi.fn(async () => {}) };
+    repo.acquireResultOutcomeLock.mockResolvedValue(true);
+    const svc = new QueueService({
+      provider,
+      requestsRepo: repo,
+      defaultFalApiKey: 'env-default-key',
+      clock: fixedClock,
+      statsBuffer: statsBuffer as unknown as Parameters<typeof QueueService>[0]['statsBuffer'],
+    });
+    repo.findById.mockResolvedValue(
+      makeRow({ status: 'completed', externalId: 'fal-req-xyz', authSource: 'api_key' }),
+    );
+    provider.fetchResult.mockRejectedValue(
+      new ProviderContentError('fal fetchResult produced no usable output', {
+        providerErrorType: 'no_media_generated',
+      }),
+    );
+
+    await expect(
+      svc.getResult({ requestId: REQUEST_ID_BRANDED, project: makeProject() }),
+    ).rejects.toBeInstanceOf(ProviderContentError);
+
+    // Idempotency lock claimed for this request id.
+    expect(repo.acquireResultOutcomeLock).toHaveBeenCalledWith(REQUEST_ID_BRANDED);
+    // Exactly one history row — status=failed, endpoint=/v1/queue/result,
+    // NO cost (the billed cost lives on the `completed` row), both ids
+    // carried, error_code = fal error_type, error_message EMPTY (§6.3).
+    expect(statsBuffer.emit).toHaveBeenCalledTimes(1);
+    expect(statsBuffer.emit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        projectId: PROJECT_A,
+        projectName: 'Project A',
+        provider: 'fal',
+        model: 'fal-ai/flux/dev',
+        endpoint: '/v1/queue/result',
+        status: 'failed',
+        httpStatus: 422,
+        costUsd: null,
+        authSource: 'api_key',
+        requestId: REQUEST_ID_BRANDED,
+        falRequestId: 'fal-req-xyz',
+        errorCode: 'no_media_generated',
+        errorMessage: '',
+      }),
+    );
+  });
+
+  it('does NOT emit a second history row when the result-outcome lock is already taken (repeated /result poll)', async () => {
+    const statsBuffer = { emit: vi.fn(async () => {}) };
+    const metrics = { inc: vi.fn(), observe: vi.fn() };
+    // Lock already claimed by an earlier fetch → this poll must no-op the row.
+    repo.acquireResultOutcomeLock.mockResolvedValue(false);
+    const svc = new QueueService({
+      provider,
+      requestsRepo: repo,
+      defaultFalApiKey: 'env-default-key',
+      clock: fixedClock,
+      metrics: metrics as unknown as Parameters<typeof QueueService>[0]['metrics'],
+      statsBuffer: statsBuffer as unknown as Parameters<typeof QueueService>[0]['statsBuffer'],
+    });
+    repo.findById.mockResolvedValue(makeRow({ status: 'completed' }));
+    provider.fetchResult.mockRejectedValue(
+      new ProviderContentError('fal fetchResult produced no usable output', {
+        providerErrorType: 'content_policy_violation',
+      }),
+    );
+
+    await expect(
+      svc.getResult({ requestId: REQUEST_ID_BRANDED, project: makeProject() }),
+    ).rejects.toBeInstanceOf(ProviderContentError);
+
+    expect(repo.acquireResultOutcomeLock).toHaveBeenCalledWith(REQUEST_ID_BRANDED);
+    // No duplicate history row...
+    expect(statsBuffer.emit).not.toHaveBeenCalled();
+    // ...but the Prometheus counter still fires (coarse rate signal, not
+    // gated by the once-per-request CH lock).
+    expect(metrics.inc).toHaveBeenCalledWith('gateway_result_empty_total', {
+      provider: 'fal',
+      reason: 'content_policy_violation',
     });
   });
 });

@@ -281,6 +281,53 @@ describe.skipIf(!POSTGRES_TEST_URL)('RequestsRepo (integration)', () => {
     });
   });
 
+  describe('acquireResultOutcomeLock', () => {
+    it('returns true on first call, stamps result_outcome_recorded_at', async () => {
+      const inserted = await repo.insert({ projectId: projectA, ...validBase() });
+
+      const won = await repo.acquireResultOutcomeLock(toRequestId(inserted.id));
+      expect(won).toBe(true);
+
+      const row = await repo.findById(toRequestId(inserted.id), projectA);
+      expect(row?.resultOutcomeRecordedAt).toBeInstanceOf(Date);
+    });
+
+    it('returns false on subsequent calls — one empty-result row per request', async () => {
+      // The client may poll /result repeatedly (or retry the 422); only the
+      // first fetch emits the per-project empty-result history row.
+      const inserted = await repo.insert({ projectId: projectA, ...validBase() });
+
+      expect(await repo.acquireResultOutcomeLock(toRequestId(inserted.id))).toBe(true);
+      expect(await repo.acquireResultOutcomeLock(toRequestId(inserted.id))).toBe(false);
+      expect(await repo.acquireResultOutcomeLock(toRequestId(inserted.id))).toBe(false);
+    });
+
+    it('is independent of acquireMetricEmitLock (separate columns)', async () => {
+      // The two locks guard different emits (terminal `completed` vs
+      // later-discovered empty result) and must not interfere — claiming
+      // one leaves the other free.
+      const inserted = await repo.insert({ projectId: projectA, ...validBase() });
+
+      expect(await repo.acquireMetricEmitLock(toRequestId(inserted.id))).toBe(true);
+      expect(await repo.acquireResultOutcomeLock(toRequestId(inserted.id))).toBe(true);
+    });
+
+    it('parallel attempts: exactly one wins (concurrency stress)', async () => {
+      const inserted = await repo.insert({ projectId: projectA, ...validBase() });
+      const results = await Promise.all(
+        Array.from({ length: 20 }, () => repo.acquireResultOutcomeLock(toRequestId(inserted.id))),
+      );
+      expect(results.filter((r) => r === true)).toHaveLength(1);
+    });
+
+    it('returns false for unknown id (no row → nothing to lock)', async () => {
+      const won = await repo.acquireResultOutcomeLock(
+        toRequestId('22222222-2222-2222-2222-222222222222'),
+      );
+      expect(won).toBe(false);
+    });
+  });
+
   describe('findStaleInFlight', () => {
     // The sweeper's selection contract — three filters, ordered by
     // created_at ASC, capped by `limit`. Each `it` here pins exactly

@@ -1,0 +1,1 @@
+ALTER TABLE "requests" ADD COLUMN "result_outcome_recorded_at" timestamp with time zone;

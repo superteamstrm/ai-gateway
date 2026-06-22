@@ -293,7 +293,7 @@
       "id": 6,
       "type": "table",
       "title": "Request history (recent)",
-      "description": "Per-request log (terminal requests) over the selected range. request_id = OUR id (the one /v1/queue/submit returns to the client and it polls with); fal_request_id = fal's external id (used internally + in billing). Filter by project via the column header. Newest first, capped at 500. NOTE: request_id is empty for requests recorded before this column was added. In-flight requests aren't here \u2014 see Postgres `requests`. Failed submits (fal rejected / account locked / no_media) now also land here as status=failed with error_code = the reason \u2014 searchable per-project.",
+      "description": "Per-request log (terminal requests) over the selected range. request_id = OUR id (the one /v1/queue/submit returns to the client and it polls with); fal_request_id = fal's external id (used internally + in billing). `endpoint` tells WHERE the row came from: /v1/queue/submit (normal terminal + submit failures) vs /v1/queue/result (empty/blocked outcomes). Filter by project via the column header. Newest first, capped at 500. NOTE: request_id is empty for requests recorded before this column was added. In-flight requests aren't here \u2014 see Postgres `requests`. Failures land here as status=failed with error_code = the reason: submit failures (fal rejected / account locked) on /v1/queue/submit, and no_media_generated / content_policy_violation on /v1/queue/result (the matching `completed` row keeps the billed cost; the result row carries cost_usd = 0).",
       "gridPos": {
         "h": 12,
         "w": 24,
@@ -314,7 +314,7 @@
           "editorType": "sql",
           "queryType": "table",
           "format": 1,
-          "rawSql": "SELECT ts, project_name AS project, auth_source, model, status, error_code, request_id, fal_request_id, latency_ms, round(cost_usd, 6) AS cost_usd FROM request_events WHERE $__timeFilter(ts) ORDER BY ts DESC LIMIT 500"
+          "rawSql": "SELECT ts, project_name AS project, auth_source, model, status, endpoint, error_code, request_id, fal_request_id, latency_ms, round(cost_usd, 6) AS cost_usd FROM request_events WHERE $__timeFilter(ts) ORDER BY ts DESC LIMIT 500"
         }
       ],
       "fieldConfig": {

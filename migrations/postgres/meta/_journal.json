@@ -50,6 +50,13 @@
       "when": 1781699383766,
       "tag": "0006_awesome_blue_shield",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1782139112921,
+      "tag": "0007_illegal_iron_patriot",
+      "breakpoints": true
     }
   ]
 }
