@@ -171,6 +171,12 @@ services:
       ALERTMANAGER_PAGERDUTY_KEY: ${ALERTMANAGER_PAGERDUTY_KEY:-}
       ALERTMANAGER_SLACK_OPS_URL: ${ALERTMANAGER_SLACK_OPS_URL:-}
       ALERTMANAGER_SLACK_DEV_URL: ${ALERTMANAGER_SLACK_DEV_URL:-}
+      # Telegram (submit-failure alerts). Defaults are NON-EMPTY/NON-ZERO on
+      # purpose: Alertmanager rejects bot_token="" / chat_id=0 at config load,
+      # so empty would break startup. With the placeholders the config loads
+      # and Telegram sends fail-loud until the operator sets real values.
+      ALERTMANAGER_TELEGRAM_BOT_TOKEN: ${ALERTMANAGER_TELEGRAM_BOT_TOKEN:-disabled}
+      ALERTMANAGER_TELEGRAM_CHAT_ID: ${ALERTMANAGER_TELEGRAM_CHAT_ID:-1}
     volumes:
       - ./ops/alertmanager/routes.yaml:/etc/alertmanager/routes.yaml:ro
       - alertmanager-data:/alertmanager

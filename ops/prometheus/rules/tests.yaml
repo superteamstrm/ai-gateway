@@ -344,3 +344,38 @@ tests:
       - eval_time: 11m
         alertname: gateway_submit_failure_rate_high
         exp_alerts: []
+
+  # =====================================================================
+  # gateway_submit_failure_any — ANY submit failure in 10m → Telegram
+  # =====================================================================
+  - name: gateway_submit_failure_any fires on any submit failure in the window
+    interval: 1m
+    input_series:
+      # One failure at t=2, counter then flat — increase[10m] > 0.
+      - series: 'gateway_submit_failed_total{provider="fal",reason="PROVIDER_AUTH_FAILED"}'
+        values: '0 0 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: gateway_submit_failure_any
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: gateway
+              notify: telegram
+              provider: fal
+              reason: PROVIDER_AUTH_FAILED
+              alertname: gateway_submit_failure_any
+            exp_annotations:
+              summary: 'Submit failures: PROVIDER_AUTH_FAILED (provider fal)'
+              description: "At least one /v1/queue/submit failed before a request was created (reason PROVIDER_AUTH_FAILED). Often fal account locked / exhausted balance. Check the fal balance + the 'Submit failures' panel."
+              runbook: 'docs/operator-runbook.md#errors'
+
+  - name: gateway_submit_failure_any stays silent with no failures
+    interval: 1m
+    input_series:
+      - series: 'gateway_submit_failed_total{provider="fal",reason="PROVIDER_AUTH_FAILED"}'
+        values: '0x6'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: gateway_submit_failure_any
+        exp_alerts: []

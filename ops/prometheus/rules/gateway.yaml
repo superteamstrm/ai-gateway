@@ -141,3 +141,20 @@ groups:
         annotations:
           summary: "Rate-limit block ratio above 5%"
           description: "Quota tuning needed OR runaway client."
+
+      - alert: gateway_submit_failure_any
+        # Low-bar "tell me about ANY submit failure" → Telegram (the
+        # `notify="telegram"` label routes it, see ops/alertmanager/routes.yaml).
+        # increase()[10m] keeps it firing ~10m after a failure so even a single
+        # one notifies. Per-(provider,reason) so the message names the cause.
+        # Distinct from gateway_submit_failure_rate_high (page, >20% ratio).
+        expr: increase(gateway_submit_failed_total[10m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+          service: gateway
+          notify: telegram
+        annotations:
+          summary: "Submit failures: {{ $labels.reason }} (provider {{ $labels.provider }})"
+          description: "At least one /v1/queue/submit failed before a request was created (reason {{ $labels.reason }}). Often fal account locked / exhausted balance. Check the fal balance + the 'Submit failures' panel."
+          runbook: "docs/operator-runbook.md#errors"

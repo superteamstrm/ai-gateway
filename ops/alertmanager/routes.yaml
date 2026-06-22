@@ -21,6 +21,8 @@
 #     ALERTMANAGER_PAGERDUTY_KEY       (PagerDuty Events API V2 integration key)
 #     ALERTMANAGER_SLACK_OPS_URL       (full Slack webhook URL for #ai-gateway-ops)
 #     ALERTMANAGER_SLACK_DEV_URL       (full Slack webhook URL for #ai-gateway-dev-alerts)
+#     ALERTMANAGER_TELEGRAM_BOT_TOKEN  (Telegram bot token from @BotFather, e.g. 123456:ABC-DEF…)
+#     ALERTMANAGER_TELEGRAM_CHAT_ID    (numeric chat/group/channel id; negative for groups/channels)
 #
 #   When unset (default for local dev), the ${VAR} expansions
 #   resolve to empty strings — Alertmanager loads the config
@@ -42,6 +44,18 @@ route:
   repeat_interval: 4h
 
   routes:
+    # ---- Submit failures → Telegram (any failure) --------------------
+    # Routed by the `notify="telegram"` label (set on gateway_submit_failure_any).
+    # continue:false → Telegram only, not also Slack. Operator wires the bot
+    # token + chat id via env (see header). When unset, the dummy defaults
+    # load the config but fail-loud on first send — same as the Slack path.
+    - matchers:
+        - notify="telegram"
+      receiver: telegram
+      group_wait: 30s
+      repeat_interval: 1h
+      continue: false
+
     # ---- Critical pages, production only ------------------------------
     # The {{ environment="production" }} matcher is the silence pivot —
     # same rule in dev/staging falls through to the dev-slack route
@@ -122,6 +136,24 @@ receivers:
         text: |
           {{ range .Alerts }}
           {{ .Annotations.summary }}
+          {{ end }}
+
+  - name: telegram
+    # Telegram delivery for submit-failure alerts (notify="telegram").
+    # bot_token / chat_id come from env (expand-env). Empty is invalid for
+    # Telegram (Alertmanager rejects bot_token="" / chat_id=0 at config
+    # load), so the compose env defaults are non-empty placeholders
+    # ('disabled' / 1) — config loads, sends fail-loud until real values.
+    telegram_configs:
+      - bot_token: ${ALERTMANAGER_TELEGRAM_BOT_TOKEN}
+        chat_id: ${ALERTMANAGER_TELEGRAM_CHAT_ID}
+        send_resolved: true
+        parse_mode: HTML
+        message: |
+          {{ range .Alerts }}
+          <b>{{ .Annotations.summary }}</b>
+          {{ .Annotations.description }}
+          {{ if .Annotations.runbook }}Runbook: {{ .Annotations.runbook }}{{ end }}
           {{ end }}
 
 # ---- Inhibition rules ---------------------------------------------------
