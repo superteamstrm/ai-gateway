@@ -16,6 +16,7 @@ import type { MetricsRecorder } from '../observability/metrics/recorder.js';
 import type { PricingService } from '../pricing/pricing-service.js';
 import type { QueueProvider } from '../providers/types.js';
 import type { RequestsRepo } from '../repositories/requests-repo.js';
+import type { RequestEvent } from '../stats/types.js';
 import { type RequestEventEmitter, emitTerminalMetricsIfFirst } from './terminal-metrics.js';
 import {
   type GetResultInput,
@@ -122,12 +123,15 @@ export class QueueService {
       // account-locked / exhausted-balance / provider-down storm is visible
       // + alertable. reason = the AppError code (PROVIDER_AUTH_FAILED for
       // 401/403-locked, PROVIDER_UNAVAILABLE for 5xx, TIMEOUT, …).
-      this.metrics.inc('gateway_submit_failed_total', {
-        provider: input.provider,
-        // Prefer fal's machine-readable error_type (richer) over our coarse
-        // AppError code when present.
-        reason: err instanceof AppError ? (err.providerErrorType ?? err.code) : 'UNKNOWN',
-      });
+      // Prefer fal's machine-readable error_type (richer) over our coarse
+      // AppError code when present.
+      const reason = err instanceof AppError ? (err.providerErrorType ?? err.code) : 'UNKNOWN';
+      const httpStatus = err instanceof AppError ? err.statusCode : 500;
+      this.metrics.inc('gateway_submit_failed_total', { provider: input.provider, reason });
+      // Also persist a per-project analytics row (ClickHouse via the stats
+      // buffer) so submit failures are searchable per-project + by reason,
+      // not just a Prometheus rate. Best-effort.
+      await this.emitSubmitFailureEvent(input, reason, httpStatus);
       throw err;
     }
 
@@ -169,6 +173,7 @@ export class QueueService {
         provider: input.provider,
         reason: 'ORPHAN',
       });
+      await this.emitSubmitFailureEvent(input, 'ORPHAN', 502);
       throw new ProviderError('Failed to persist accepted submission', { cause: err });
     }
 
@@ -203,6 +208,51 @@ export class QueueService {
       statusUrl: `/v1/queue/status/${requestId}`,
       resultUrl: `/v1/queue/result/${requestId}`,
     };
+  }
+
+  /**
+   * Persists a `status='failed'` analytics row for a submit that failed
+   * BEFORE a request row existed (fal rejected the submit, or our insert
+   * failed). Goes through the same stats buffer → ClickHouse `request_events`
+   * pipeline as terminal metrics, so submit failures become searchable
+   * per-project + by reason in Grafana — not just a Prometheus rate.
+   *
+   * No cost (the job never ran), no request_id / fal_request_id (never
+   * created). `error_code` carries the reason; `error_message` stays EMPTY
+   * on purpose — fal's detail can echo the prompt (CLAUDE.md §6.3), so we
+   * keep the human text in server logs only. Best-effort: `emit` never
+   * throws (Redis LPUSH; failures self-meter via stats_emit_failed_total).
+   */
+  private async emitSubmitFailureEvent(
+    input: SubmitInput,
+    errorCode: string,
+    httpStatus: number,
+  ): Promise<void> {
+    if (!this.statsBuffer) return;
+    const event: RequestEvent = {
+      ts: this.clock.now().toISOString(),
+      projectId: input.project.id,
+      projectName: input.project.name,
+      provider: input.provider,
+      model: input.model,
+      endpoint: '/v1/queue/submit',
+      status: 'failed',
+      httpStatus,
+      latencyMs: 0,
+      requestBytes: 0,
+      responseBytes: 0,
+      numImagesInput: 0,
+      numImagesOutput: 0,
+      costUsd: null,
+      costUnit: '',
+      isUnpriced: 0,
+      authSource: input.authSource,
+      requestId: '',
+      falRequestId: '',
+      errorCode,
+      errorMessage: '',
+    };
+    await this.statsBuffer.emit(event);
   }
 
   /**

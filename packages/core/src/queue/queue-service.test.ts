@@ -390,6 +390,46 @@ describe('QueueService.submit — submission counter (S9)', () => {
       reason: 'ORPHAN',
     });
   });
+
+  it('emits a status=failed RequestEvent (per-project, errorCode=reason) to the stats buffer on submit failure', async () => {
+    const statsBuffer = { emit: vi.fn(async () => {}) };
+    const svc = new QueueService({
+      provider,
+      requestsRepo: repo,
+      defaultFalApiKey: 'env-default-key',
+      clock: fixedClock,
+      metrics: metrics as unknown as Parameters<typeof QueueService>[0]['metrics'],
+      statsBuffer: statsBuffer as unknown as Parameters<typeof QueueService>[0]['statsBuffer'],
+    });
+    provider.submit.mockRejectedValue(
+      new ProviderAuthError('fal submit rejected (403 User is locked)'),
+    );
+
+    await expect(
+      svc.submit({
+        project: makeProject(),
+        authSource: 'api_key',
+        provider: 'fal',
+        model: 'fal-ai/flux/dev',
+        input: {},
+      }),
+    ).rejects.toBeInstanceOf(ProviderAuthError);
+
+    expect(statsBuffer.emit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        status: 'failed',
+        httpStatus: 500,
+        errorCode: 'PROVIDER_AUTH_FAILED',
+        projectId: PROJECT_A_ID,
+        endpoint: '/v1/queue/submit',
+        authSource: 'api_key',
+        requestId: '',
+        falRequestId: '',
+        costUsd: null,
+        errorMessage: '', // prompt-bearing detail stays in logs, not ClickHouse
+      }),
+    );
+  });
 });
 
 describe('QueueService.getStatus', () => {
