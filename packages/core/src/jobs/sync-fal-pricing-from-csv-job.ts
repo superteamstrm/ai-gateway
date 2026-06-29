@@ -4,6 +4,7 @@ import { z } from 'zod';
 import type { Logger } from '../observability/logger.js';
 import { noopMetricsRecorder } from '../observability/metrics/noop.js';
 import type { MetricsRecorder } from '../observability/metrics/recorder.js';
+import { PriceUnit } from '../pricing/types.js';
 import type { PricingRepo } from '../repositories/pricing-repo.js';
 import { type CsvParseRow, parsePricingCsv } from './csv-pricing-parser.js';
 import type { JobResult } from './types.js';
@@ -28,20 +29,24 @@ export interface CsvRowResult {
  * Zod schema for one parsed CSV row. Validates cell-content
  * semantics — the CSV parser only validates header + cell count.
  *
- * - `provider` ∈ literal `'fal'` (MVP single-provider). Adding
- *   'replicate' post-MVP means widening this enum.
+ * - `provider` ∈ {'fal', 'google'}. fal = image/queue models; google =
+ *   Gemini chat (token_input/token_output rows). Adding a third provider
+ *   means widening this enum.
  * - `model` non-empty string. fal model names like
- *   `fal-ai/flux/dev` contain slashes — accepted.
- * - `unit` ∈ the canonical 4-value pricing enum (matches
- *   `pricing.unit` column).
+ *   `fal-ai/flux/dev` contain slashes — accepted. Gemini model ids
+ *   (`gemini-3.5-flash`) too.
+ * - `unit` ∈ the shared `PriceUnit` enum (matches the `pricing.unit`
+ *   column) — image/megapixel/second/token for fal, token_input/
+ *   token_output for chat. Imported from pricing/types so it can't drift
+ *   from the lookup side (PricingService).
  * - `unit_price_usd` is a Decimal-parseable string, positive, ≤ 8
  *   decimal places (matches NUMERIC(12,8) precision). String — no
  *   float literals, ever; operators write the precise value.
  */
 const CsvRowSchema = z.object({
-  provider: z.literal('fal'),
+  provider: z.enum(['fal', 'google']),
   model: z.string().min(1),
-  unit: z.enum(['image', 'megapixel', 'second', 'token']),
+  unit: PriceUnit,
   unit_price_usd: z.string().refine(
     (s) => {
       try {

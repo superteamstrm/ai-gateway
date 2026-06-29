@@ -222,6 +222,30 @@ describe.skipIf(!POSTGRES_TEST_URL)('SyncFalPricingFromCsvJob (integration)', ()
       expect(rejected[0]?.lineNumber).toBeGreaterThan(1); // header is line 1
     });
 
+    it('accepts google chat rows (provider=google, token_input/token_output)', async () => {
+      // Regression: the CSV row schema must accept the chat provider + the
+      // two-rate token units, not just fal. (These were rejected before the
+      // schema widened from z.literal("fal") + a hardcoded 4-unit enum.)
+      const path = await csv(
+        'gemini.csv',
+        [
+          'provider,model,unit,unit_price_usd',
+          'google,gemini-3.5-flash,token_input,0.0000015',
+          'google,gemini-3.5-flash,token_output,0.000009',
+        ]
+          .join('\n')
+          .concat('\n'),
+      );
+      const result = await job.run(path);
+      expect(result.status).toBe('success');
+      expect(result.details.counts).toMatchObject({ inserted: 2, row_rejected: 0 });
+      const rows = await db.db.select().from(pricing).orderBy(pricing.unit);
+      expect(rows.map((r) => [r.provider, r.model, r.unit, r.unitPriceUsd])).toEqual([
+        ['google', 'gemini-3.5-flash', 'token_input', '0.00000150'],
+        ['google', 'gemini-3.5-flash', 'token_output', '0.00000900'],
+      ]);
+    });
+
     it('rejects rows with > 8 decimal places (NUMERIC(12,8) precision constraint)', async () => {
       const path = await csv(
         'precision.csv',
