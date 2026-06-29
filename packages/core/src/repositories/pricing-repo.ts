@@ -53,6 +53,17 @@ export interface PricingRepo {
   findActive(provider: string, model: string): Promise<Pricing | null>;
 
   /**
+   * Like `findActive`, but narrowed to a single `unit`. Used for LLM chat
+   * two-rate pricing, where one model carries separate `token_input` and
+   * `token_output` rows — `findActive` (no unit filter, LIMIT 1) would
+   * return an arbitrary one of them. Applies the same side-channel
+   * read-preference (manual > auto, then freshest `effective_from`) and the
+   * same future-dated filter. Returns `null` when no active row exists for
+   * `(provider, model, unit)`.
+   */
+  findActiveByUnit(provider: string, model: string, unit: PriceUnit): Promise<Pricing | null>;
+
+  /**
    * UPSERT an `auto`-sourced price row. Conflict target is the
    * side-channel UNIQUE `(provider, model, unit, source)` — the
    * row narrows to `source='auto'` because that's what we hard-
@@ -122,6 +133,27 @@ export function createPricingRepo(client: PricingRepoDbClient): PricingRepo {
           and(
             eq(pricing.provider, provider),
             eq(pricing.model, model),
+            lte(pricing.effectiveFrom, sql`now()`),
+          ),
+        )
+        .orderBy(desc(pricing.source), desc(pricing.effectiveFrom))
+        .limit(1);
+      return rows[0] ?? null;
+    },
+
+    async findActiveByUnit(provider, model, unit) {
+      // Same read-preference + future-dated filter as findActive, plus a
+      // unit predicate. idx_pricing_lookup still covers the leading
+      // (provider, model) columns; the unit equality is a cheap residual
+      // filter on the matched rows.
+      const rows = await client.db
+        .select()
+        .from(pricing)
+        .where(
+          and(
+            eq(pricing.provider, provider),
+            eq(pricing.model, model),
+            eq(pricing.unit, unit),
             lte(pricing.effectiveFrom, sql`now()`),
           ),
         )

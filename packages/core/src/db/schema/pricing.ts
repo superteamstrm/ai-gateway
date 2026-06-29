@@ -69,7 +69,9 @@ export const pricing = pgTable(
     id: uuid('id').primaryKey().defaultRandom(),
     provider: text('provider').notNull(),
     model: text('model').notNull(),
-    unit: text('unit', { enum: ['image', 'megapixel', 'second', 'token'] }).notNull(),
+    unit: text('unit', {
+      enum: ['image', 'megapixel', 'second', 'token', 'token_input', 'token_output'],
+    }).notNull(),
     unitPriceUsd: numeric('unit_price_usd', { precision: 12, scale: 8 }).notNull(),
     /**
      * Source of the price rule.

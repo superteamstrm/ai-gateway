@@ -5,6 +5,8 @@ import type { Logger } from '../observability/logger.js';
 import type { MetricsRecorder } from '../observability/metrics/recorder.js';
 import type { PricingRepo } from '../repositories/pricing-repo.js';
 import {
+  type ChatPricing,
+  type ChatUsage,
   type CostCalculation,
   type PriceEntry,
   PriceEntrySchema,
@@ -134,8 +136,69 @@ export class PricingService {
   }
 
   async getPrice(provider: string, model: string): Promise<PriceEntry | null> {
-    const positiveKey = `pricing:${provider}:${model}`;
-    const negativeKey = `pricing:unpriced:${provider}:${model}`;
+    return this.resolvePrice({
+      provider,
+      positiveKey: `pricing:${provider}:${model}`,
+      negativeKey: `pricing:unpriced:${provider}:${model}`,
+      fetchRow: () => this.pricingRepo.findActive(provider, model),
+    });
+  }
+
+  /**
+   * Like `getPrice`, but resolves the active rule for a SPECIFIC unit. Used
+   * for LLM chat two-rate pricing (`token_input` / `token_output`), where a
+   * single model carries two rows and the unit-blind `getPrice` would return
+   * an arbitrary one. Cache keys are unit-suffixed so the input and output
+   * rates cache independently and never collide with `getPrice`'s key.
+   */
+  async getPriceByUnit(
+    provider: string,
+    model: string,
+    unit: PriceUnit,
+  ): Promise<PriceEntry | null> {
+    return this.resolvePrice({
+      provider,
+      positiveKey: `pricing:${provider}:${model}:${unit}`,
+      negativeKey: `pricing:unpriced:${provider}:${model}:${unit}`,
+      fetchRow: () => this.pricingRepo.findActiveByUnit(provider, model, unit),
+    });
+  }
+
+  /**
+   * Resolves BOTH the input and output token rates for an LLM chat model.
+   * Returns `null` if EITHER is missing — a half-priced model would
+   * understate spend, so it's treated as fully unpriced (the caller records
+   * `is_unpriced` and the operator's CSV is missing a row).
+   */
+  async getChatPricing(provider: string, model: string): Promise<ChatPricing | null> {
+    const [inputRate, outputRate] = await Promise.all([
+      this.getPriceByUnit(provider, model, 'token_input'),
+      this.getPriceByUnit(provider, model, 'token_output'),
+    ]);
+    if (inputRate === null || outputRate === null) {
+      return null;
+    }
+    return { inputRate, outputRate };
+  }
+
+  /**
+   * Shared cache+DB resolution for a single price rule. `getPrice` and
+   * `getPriceByUnit` differ ONLY in the cache keys and the DB fetch — the
+   * two-tier cache logic (positive/negative, corruption recovery, defensive
+   * DEL) is identical, so it lives here once.
+   */
+  private async resolvePrice(opts: {
+    readonly provider: string;
+    readonly positiveKey: string;
+    readonly negativeKey: string;
+    readonly fetchRow: () => Promise<{
+      readonly provider: string;
+      readonly model: string;
+      readonly unit: PriceUnit;
+      readonly unitPriceUsd: string;
+    } | null>;
+  }): Promise<PriceEntry | null> {
+    const { provider, positiveKey, negativeKey, fetchRow } = opts;
 
     const cached = await this.cacheGet(positiveKey);
     if (cached !== null) {
@@ -159,11 +222,11 @@ export class PricingService {
       this.metrics.inc('pricing_cache_corruption_total', { provider });
     }
 
-    const row = await this.pricingRepo.findActive(provider, model);
+    const row = await fetchRow();
     if (!row) {
       await this.cacheSet(negativeKey, NEGATIVE_SENTINEL, this.negativeCacheTtlSec);
-      // provider is bounded (today: 'fal'); never put `model` here — unbounded
-      // model strings would explode Prometheus cardinality.
+      // provider is bounded (today: 'fal'/'google'); never put `model` here —
+      // unbounded model strings would explode Prometheus cardinality.
       this.metrics.inc('pricing_unpriced_total', { provider });
       return null;
     }
@@ -196,6 +259,27 @@ export class PricingService {
     const cost = new Decimal(price.unitPriceUsd).mul(metric);
     return { costUsd: cost.toFixed(), isUnpriced: false, errorReason: null };
   }
+
+  /**
+   * Two-rate LLM chat cost: `inputTokens * inputRate + outputTokens *
+   * outputRate`. Both rates come from `getChatPricing` (which guarantees
+   * both exist); the matching usage metric is always supplied here, so the
+   * sub-calculations can't be unpriced — but we still narrow defensively.
+   * A `null` pricing (model missing a token rate) → unpriced, mirroring
+   * `calculateCost`'s `no_price`.
+   */
+  calculateChatCost(pricing: ChatPricing | null, usage: ChatUsage): CostCalculation {
+    if (pricing === null) {
+      return { costUsd: null, isUnpriced: true, errorReason: 'no_price' };
+    }
+    const inCost = this.calculateCost(pricing.inputRate, { inputTokens: usage.inputTokens });
+    const outCost = this.calculateCost(pricing.outputRate, { outputTokens: usage.outputTokens });
+    if (inCost.isUnpriced || outCost.isUnpriced) {
+      return { costUsd: null, isUnpriced: true, errorReason: 'no_price' };
+    }
+    const total = new Decimal(inCost.costUsd).add(outCost.costUsd);
+    return { costUsd: total.toFixed(), isUnpriced: false, errorReason: null };
+  }
 }
 
 const METRIC_PICKERS: Record<PriceUnit, (u: UsageMetrics) => Decimal | null> = {
@@ -203,6 +287,8 @@ const METRIC_PICKERS: Record<PriceUnit, (u: UsageMetrics) => Decimal | null> = {
   megapixel: (u) => (u.megapixels !== undefined ? new Decimal(u.megapixels) : null),
   second: (u) => (u.seconds !== undefined ? new Decimal(u.seconds) : null),
   token: (u) => (u.tokens !== undefined ? new Decimal(u.tokens) : null),
+  token_input: (u) => (u.inputTokens !== undefined ? new Decimal(u.inputTokens) : null),
+  token_output: (u) => (u.outputTokens !== undefined ? new Decimal(u.outputTokens) : null),
 };
 
 function pickMetric(unit: PriceUnit, usage: UsageMetrics): Decimal | null {

@@ -127,6 +127,70 @@ describe.skipIf(!POSTGRES_TEST_URL)('PricingRepo (integration)', () => {
     });
   });
 
+  describe('findActiveByUnit — per-unit lookup (LLM chat two-rate)', () => {
+    it('returns the row matching the requested unit, not an arbitrary one', async () => {
+      // A chat model carries two rows under the same (provider, model).
+      // findActive (unit-blind, LIMIT 1) would return whichever sorts first;
+      // findActiveByUnit must pick the exact unit asked for.
+      await db.db.insert(pricing).values([
+        {
+          provider: 'google',
+          model: 'gemini-3-flash',
+          unit: 'token_input',
+          unitPriceUsd: '0.0000003',
+          source: 'auto',
+        },
+        {
+          provider: 'google',
+          model: 'gemini-3-flash',
+          unit: 'token_output',
+          unitPriceUsd: '0.0000025',
+          source: 'auto',
+        },
+      ]);
+
+      const input = await repo.findActiveByUnit('google', 'gemini-3-flash', 'token_input');
+      const output = await repo.findActiveByUnit('google', 'gemini-3-flash', 'token_output');
+      expect(input?.unit).toBe('token_input');
+      expect(input?.unitPriceUsd).toBe('0.00000030');
+      expect(output?.unit).toBe('token_output');
+      expect(output?.unitPriceUsd).toBe('0.00000250');
+    });
+
+    it('returns null when the unit has no row', async () => {
+      await db.db.insert(pricing).values({
+        provider: 'google',
+        model: 'gemini-3-flash',
+        unit: 'token_input',
+        unitPriceUsd: '0.0000003',
+        source: 'auto',
+      });
+      expect(await repo.findActiveByUnit('google', 'gemini-3-flash', 'token_output')).toBeNull();
+    });
+
+    it('applies the manual > auto read-preference per unit', async () => {
+      await db.db.insert(pricing).values([
+        {
+          provider: 'google',
+          model: 'gemini-3-flash',
+          unit: 'token_output',
+          unitPriceUsd: '0.0000025',
+          source: 'auto',
+        },
+        {
+          provider: 'google',
+          model: 'gemini-3-flash',
+          unit: 'token_output',
+          unitPriceUsd: '0.0000030',
+          source: 'manual',
+        },
+      ]);
+      const active = await repo.findActiveByUnit('google', 'gemini-3-flash', 'token_output');
+      expect(active?.source).toBe('manual');
+      expect(active?.unitPriceUsd).toBe('0.00000300');
+    });
+  });
+
   describe('upsertAutoRow — UPSERT semantics + manual immutability', () => {
     it('inserts when no auto row exists', async () => {
       const row = await repo.upsertAutoRow({

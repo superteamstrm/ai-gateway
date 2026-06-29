@@ -10,7 +10,10 @@ import type { PriceEntry } from './types.js';
 interface Harness {
   service: PricingService;
   redis: RedisClient;
-  repo: { findActive: ReturnType<typeof vi.fn> };
+  repo: {
+    findActive: ReturnType<typeof vi.fn>;
+    findActiveByUnit: ReturnType<typeof vi.fn>;
+  };
   metrics: MetricsRecorder & { inc: ReturnType<typeof vi.fn> };
 }
 
@@ -30,7 +33,7 @@ function makePricingRow(overrides: Partial<Pricing> = {}): Pricing {
 
 function makeHarness(): Harness {
   const redis = new RedisMock() as unknown as RedisClient;
-  const repo = { findActive: vi.fn() };
+  const repo = { findActive: vi.fn(), findActiveByUnit: vi.fn() };
   const metrics: MetricsRecorder & { inc: ReturnType<typeof vi.fn> } = { inc: vi.fn() };
   const service = new PricingService({
     pricingRepo: repo as unknown as PricingRepo,
@@ -183,7 +186,7 @@ describe('PricingService', () => {
     it('respects custom cacheTtlSec and negativeCacheTtlSec', async () => {
       const redis = new RedisMock() as unknown as RedisClient;
       await redis.flushall();
-      const repo = { findActive: vi.fn() };
+      const repo = { findActive: vi.fn(), findActiveByUnit: vi.fn() };
       const metrics: MetricsRecorder = { inc: vi.fn() };
       const service = new PricingService({
         pricingRepo: repo as unknown as PricingRepo,
@@ -286,6 +289,83 @@ describe('PricingService', () => {
         numImagesOutput: 3,
       });
       expect(result.costUsd).toBe('3.70370367');
+    });
+  });
+
+  describe('calculateChatCost — two-rate token pricing', () => {
+    const chatPricing = {
+      inputRate: priceEntry('token_input', '0.0000003'),
+      outputRate: priceEntry('token_output', '0.0000025'),
+    };
+
+    it('sums input*rate_in + output*rate_out', () => {
+      const result = h.service.calculateChatCost(chatPricing, {
+        inputTokens: 1000,
+        outputTokens: 500,
+      });
+      // 1000*0.0000003 + 500*0.0000025 = 0.0003 + 0.00125 = 0.00155
+      expect(result).toEqual({ costUsd: '0.00155', isUnpriced: false, errorReason: null });
+    });
+
+    it('no_price when pricing is null (model missing a token rate)', () => {
+      expect(h.service.calculateChatCost(null, { inputTokens: 10, outputTokens: 5 })).toEqual({
+        costUsd: null,
+        isUnpriced: true,
+        errorReason: 'no_price',
+      });
+    });
+
+    it('zero tokens → zero cost (priced, not unpriced)', () => {
+      const result = h.service.calculateChatCost(chatPricing, {
+        inputTokens: 0,
+        outputTokens: 0,
+      });
+      expect(result).toEqual({ costUsd: '0', isUnpriced: false, errorReason: null });
+    });
+
+    it('Decimal-precise on tiny per-token rates (no float drift)', () => {
+      const result = h.service.calculateChatCost(
+        {
+          inputRate: priceEntry('token_input', '0.0000001'),
+          outputRate: priceEntry('token_output', '0.0000001'),
+        },
+        { inputTokens: 1_000_000, outputTokens: 1_000_000 },
+      );
+      // 0.0000001*1e6 + 0.0000001*1e6 = 0.1 + 0.1 = 0.2
+      expect(result.costUsd).toBe('0.2');
+    });
+  });
+
+  describe('getChatPricing — resolves both token rates', () => {
+    it('returns both rates when token_input and token_output exist', async () => {
+      h.repo.findActiveByUnit.mockImplementation(async (_p: string, _m: string, unit: string) =>
+        unit === 'token_input'
+          ? makePricingRow({ unit: 'token_input', unitPriceUsd: '0.00000030' })
+          : makePricingRow({ unit: 'token_output', unitPriceUsd: '0.00000250' }),
+      );
+      const pricing = await h.service.getChatPricing('google', 'gemini-3-flash');
+      expect(pricing?.inputRate.unit).toBe('token_input');
+      expect(pricing?.inputRate.unitPriceUsd).toBe('0.00000030');
+      expect(pricing?.outputRate.unit).toBe('token_output');
+      expect(pricing?.outputRate.unitPriceUsd).toBe('0.00000250');
+    });
+
+    it('returns null when the output rate is missing (half-priced → unpriced)', async () => {
+      h.repo.findActiveByUnit.mockImplementation(async (_p: string, _m: string, unit: string) =>
+        unit === 'token_input' ? makePricingRow({ unit: 'token_input' }) : null,
+      );
+      expect(await h.service.getChatPricing('google', 'gemini-3-flash')).toBeNull();
+    });
+
+    it('caches each rate under a unit-suffixed key (no collision with getPrice)', async () => {
+      h.repo.findActiveByUnit.mockImplementation(async (_p: string, _m: string, unit: string) =>
+        makePricingRow({ unit: unit as Pricing['unit'], unitPriceUsd: '0.00000010' }),
+      );
+      await h.service.getChatPricing('google', 'gemini-3-flash');
+      expect(await h.redis.get('pricing:google:gemini-3-flash:token_input')).not.toBeNull();
+      expect(await h.redis.get('pricing:google:gemini-3-flash:token_output')).not.toBeNull();
+      // getPrice's unit-blind key must NOT be populated by chat lookups.
+      expect(await h.redis.get('pricing:google:gemini-3-flash')).toBeNull();
     });
   });
 });

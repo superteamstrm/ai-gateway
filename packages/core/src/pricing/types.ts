@@ -1,6 +1,18 @@
 import { z } from 'zod';
 
-export const PriceUnit = z.enum(['image', 'megapixel', 'second', 'token']);
+export const PriceUnit = z.enum([
+  'image',
+  'megapixel',
+  'second',
+  // Single flat per-token rate (legacy/simple). LLM chat uses the two
+  // split units below — input and output tokens bill at DIFFERENT rates
+  // (output is typically several× input), so a single 'token' rate can't
+  // express chat economics. A chat model carries TWO pricing rows:
+  // (provider, model, 'token_input', rate_in) and (..., 'token_output', rate_out).
+  'token',
+  'token_input',
+  'token_output',
+]);
 export type PriceUnit = z.infer<typeof PriceUnit>;
 
 /**
@@ -43,6 +55,27 @@ export interface UsageMetrics {
   readonly seconds?: string;
   /** Whole-number token count for `unit: 'token'`. Integer in domain. */
   readonly tokens?: number;
+  /** Prompt/input token count for `unit: 'token_input'` (LLM chat). Integer. */
+  readonly inputTokens?: number;
+  /** Completion/output token count for `unit: 'token_output'` (LLM chat). Integer. */
+  readonly outputTokens?: number;
+}
+
+/**
+ * Two-rate pricing for an LLM chat model: the active `token_input` and
+ * `token_output` price rules resolved together. Both must exist for the
+ * model to be priced — a half-priced model (only input or only output)
+ * is treated as unpriced, since a partial cost would understate spend.
+ */
+export interface ChatPricing {
+  readonly inputRate: PriceEntry;
+  readonly outputRate: PriceEntry;
+}
+
+/** Token usage from an LLM chat response, fed to `calculateChatCost`. */
+export interface ChatUsage {
+  readonly inputTokens: number;
+  readonly outputTokens: number;
 }
 
 export type CostCalculation =
