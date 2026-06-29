@@ -1,7 +1,9 @@
 import {
   ApiKeyService,
+  ChatService,
   FalQueueProvider,
   FalStorageProvider,
+  GeminiChatProvider,
   JwtService,
   type Logger,
   type MetricsRecorder,
@@ -173,6 +175,29 @@ export function buildAppFromConfig(config: Config): BuiltApp {
     statsBuffer,
   });
 
+  // Chat (synchronous LLM) — opt-in via GEMINI_API_KEY. Built only when the
+  // key is present; otherwise the chat route is never mounted (fal-only
+  // deploys unaffected), mirroring the worker's FAL_ADMIN_API_KEY gate.
+  // Reuses the SAME pricingService + statsBuffer as the queue path, so chat
+  // cost/usage lands in the same ClickHouse request_events + Grafana.
+  const chatService = config.GEMINI_API_KEY
+    ? new ChatService({
+        provider: new GeminiChatProvider({ logger, metrics }),
+        defaultApiKey: config.GEMINI_API_KEY,
+        clock: systemClock,
+        pricingService,
+        statsBuffer,
+        metrics,
+        logger,
+      })
+    : undefined;
+  logger.info(
+    { chatEnabled: chatService !== undefined },
+    chatService !== undefined
+      ? 'chat endpoint enabled (provider: google/gemini)'
+      : 'chat endpoint NOT mounted — GEMINI_API_KEY is unset',
+  );
+
   const storageProvider = new FalStorageProvider({
     tokenCache: createRedisStorageTokenCache({ redis }),
     metrics,
@@ -191,6 +216,7 @@ export function buildAppFromConfig(config: Config): BuiltApp {
       loggerInstance: logger as unknown as FastifyBaseLogger,
       authServices: { jwtService, apiKeyService },
       queueService,
+      chatService,
       rateLimitService,
       storage: { provider: storageProvider, defaultFalApiKey: config.FAL_API_KEY },
       lifecycle: { db, redis, clickhouse },

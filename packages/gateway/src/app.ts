@@ -1,5 +1,6 @@
 import type {
   ApiKeyService,
+  ChatService,
   JwtService,
   MetricsRecorder,
   QueueService,
@@ -21,6 +22,7 @@ import { type ShutdownLifecycle, registerShutdownHooks } from './lifecycle.js';
 import { authPlugin } from './plugins/auth.js';
 import { errorHandlerPlugin } from './plugins/error.js';
 import { rateLimitPlugin } from './plugins/rate-limit.js';
+import { registerChatCompletionsRoute } from './routes/chat/completions.js';
 import { registerHealthRoutes } from './routes/health.js';
 import { registerQueueImagesUploadRoute } from './routes/images/upload.js';
 import { registerMetricsRoute } from './routes/metrics.js';
@@ -81,6 +83,13 @@ export interface AppOptions {
    * provider plumbing.
    */
   queueService?: QueueService;
+  /**
+   * Chat-domain service (synchronous LLM completions). When provided, the
+   * /v1 scope registers `POST /v1/chat/completions` (provider `google` /
+   * Gemini). Opt-in: di.ts only builds + passes it when GEMINI_API_KEY is
+   * set, so fal-only deploys never mount the route.
+   */
+  chatService?: Pick<ChatService, 'complete'>;
   /**
    * Rate-limit service. When provided, the rate-limit plugin is
    * registered in the /v1 scope (after auth). When omitted, no
@@ -170,6 +179,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
   if (options.authServices) {
     const authServices = options.authServices;
     const queueService = options.queueService;
+    const chatService = options.chatService;
     const storage = options.storage;
     const rateLimitService = options.rateLimitService;
     const statsService = options.statsService;
@@ -190,6 +200,9 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
           await registerQueueSubmitRoute(scope, { queueService });
           await registerQueueStatusRoute(scope, { queueService });
           await registerQueueResultRoute(scope, { queueService });
+        }
+        if (chatService) {
+          await registerChatCompletionsRoute(scope, { chatService });
         }
         if (storage) {
           // Multipart parser is registered INSIDE the upload route

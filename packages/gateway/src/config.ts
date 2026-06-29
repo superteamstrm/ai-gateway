@@ -32,6 +32,20 @@ const ConfigSchema = z.object({
   FAL_API_KEY: z.string().min(1, 'FAL_API_KEY is required'),
 
   /**
+   * Google Gemini API key for the LLM chat endpoint
+   * (`POST /v1/chat/completions`, provider `google`). OPTIONAL: chat is
+   * opt-in. When set, di.ts builds the GeminiChatProvider + ChatService and
+   * registers the route; when unset/empty, the chat route is NOT mounted
+   * (404) and fal-only deploys are unaffected — mirrors how the worker gates
+   * billing-sync on FAL_ADMIN_API_KEY.
+   *
+   * Empty-string → undefined preprocess (same as GIT_SHA) so a Compose
+   * `${GEMINI_API_KEY:-}` substitution producing '' can't crash boot.
+   * Sent to Gemini verbatim in the `x-goog-api-key` header.
+   */
+  GEMINI_API_KEY: z.preprocess((v) => (v === '' ? undefined : v), z.string().min(1).optional()),
+
+  /**
    * Connection string for the operational Postgres database. Required
    * because every authenticated request hits it (projects / api_keys
    * lookups, requests writes). docker-compose default in
