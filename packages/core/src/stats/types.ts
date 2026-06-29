@@ -26,6 +26,12 @@ export const RequestEventSchema = z.object({
   responseBytes: z.number(),
   numImagesInput: z.number().optional(),
   numImagesOutput: z.number().optional(),
+  /** Prompt/input token count for LLM chat (`/v1/chat/completions`). 0/absent
+   * for image jobs. Maps to CH `input_tokens UInt32`. */
+  inputTokens: z.number().optional(),
+  /** Completion/output token count for LLM chat. 0/absent for image jobs.
+   * Maps to CH `output_tokens UInt32`. */
+  outputTokens: z.number().optional(),
   /** Decimal string from `PricingService.calculateCost`, or null if unpriced. */
   costUsd: z.string().nullable().optional(),
   /** Empty string when not priced. */

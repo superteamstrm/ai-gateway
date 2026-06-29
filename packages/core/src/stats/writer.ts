@@ -32,6 +32,8 @@ interface ClickHouseRequestEventRow {
   readonly response_bytes: number;
   readonly num_images_input: number;
   readonly num_images_output: number;
+  readonly input_tokens: number;
+  readonly output_tokens: number;
   readonly cost_usd: string | null;
   readonly cost_unit: string;
   readonly is_unpriced: 0 | 1;
@@ -68,6 +70,8 @@ function toClickHouseRow(event: RequestEvent): ClickHouseRequestEventRow {
     responseBytes,
     numImagesInput,
     numImagesOutput,
+    inputTokens,
+    outputTokens,
     costUsd,
     costUnit,
     isUnpriced,
@@ -96,6 +100,8 @@ function toClickHouseRow(event: RequestEvent): ClickHouseRequestEventRow {
     response_bytes: responseBytes,
     num_images_input: numImagesInput ?? 0,
     num_images_output: numImagesOutput ?? 0,
+    input_tokens: inputTokens ?? 0,
+    output_tokens: outputTokens ?? 0,
     cost_usd: costUsd ?? null,
     cost_unit: costUnit,
     is_unpriced: isUnpriced,
