@@ -314,7 +314,7 @@
           "editorType": "sql",
           "queryType": "table",
           "format": 1,
-          "rawSql": "SELECT ts, project_name AS project, auth_source, model, status, endpoint, error_code, request_id, fal_request_id, latency_ms, round(cost_usd, 6) AS cost_usd FROM request_events WHERE $__timeFilter(ts) ORDER BY ts DESC LIMIT 500"
+          "rawSql": "SELECT ts, project_name AS project, auth_source, model, status, endpoint, error_code, request_id, fal_request_id, latency_ms, input_tokens, output_tokens, round(cost_usd, 6) AS cost_usd FROM request_events WHERE $__timeFilter(ts) ORDER BY ts DESC LIMIT 500"
         }
       ],
       "fieldConfig": {
