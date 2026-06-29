@@ -128,3 +128,41 @@ export interface StorageUploadResult {
 export interface StorageProvider {
   upload(input: StorageUploadInput): Promise<StorageUploadResult>;
 }
+
+/**
+ * Provider abstraction for SYNCHRONOUS LLM chat (Gemini today; Anthropic /
+ * OpenAI later). Distinct from `QueueProvider` — chat is request-in /
+ * response-out with NO queue lifecycle (no submit/status/result, no
+ * polling). One `complete` call returns the full provider output plus the
+ * token usage needed for inline two-rate cost accounting.
+ *
+ * Transparent proxy (CLAUDE.md §1): `input` is forwarded to the vendor
+ * unchanged; only the usage block is parsed out of the response for cost.
+ * Non-idempotent — NO retries (a retried completion is a double charge).
+ */
+export interface ChatCompleteInput {
+  /** Provider API key. Caller resolves project override vs env default. */
+  readonly apiKey: string;
+  /** Vendor model id, e.g. `gemini-3-flash`. Goes into the URL path for Gemini. */
+  readonly model: string;
+  /** Pass-through request body — forwarded to the vendor verbatim. */
+  readonly input: Record<string, unknown>;
+  /** External AbortSignal (request scope / shutdown). */
+  readonly signal?: AbortSignal;
+}
+
+/** Token usage parsed from a chat response — feeds two-rate cost. */
+export interface ChatProviderUsage {
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+}
+
+export interface ChatCompleteResult {
+  /** Raw vendor response body, forwarded to the client byte-for-byte. */
+  readonly output: unknown;
+  readonly usage: ChatProviderUsage;
+}
+
+export interface ChatProvider {
+  complete(input: ChatCompleteInput): Promise<ChatCompleteResult>;
+}

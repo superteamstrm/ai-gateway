@@ -17,7 +17,13 @@ export type {
   StorageTokenCache,
   StorageTokenCacheOptions,
 } from './fal/index.js';
+export { GeminiChatProvider } from './gemini/index.js';
+export type { GeminiChatProviderOptions, GeminiUsageMetadata } from './gemini/index.js';
 export type {
+  ChatCompleteInput,
+  ChatCompleteResult,
+  ChatProvider,
+  ChatProviderUsage,
   ProviderStatus,
   QueueFetchResultInput,
   QueueFetchResultOutput,
