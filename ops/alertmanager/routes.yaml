@@ -14,10 +14,12 @@
 #   routes never page".
 #
 # Secret wiring via env substitution:
-#   PagerDuty service_key + Slack webhook URLs come from env vars
-#   expanded by Alertmanager at startup. The Alertmanager container
-#   must be started with `--config.expand-env=true` (set in
-#   docker-compose.yml). Env vars live in `.env` on the host:
+#   PagerDuty service_key + Slack webhook URLs + Telegram bot_token/chat_id
+#   come from env vars. Alertmanager has NO native env expansion (there is no
+#   --config.expand-env flag), so ops/alertmanager/entrypoint.sh substitutes
+#   the ${ALERTMANAGER_*} placeholders below with `sed` at container startup,
+#   then execs alertmanager on the rendered file. Env vars live in `.env` on
+#   the host:
 #     ALERTMANAGER_PAGERDUTY_KEY       (PagerDuty Events API V2 integration key)
 #     ALERTMANAGER_SLACK_OPS_URL       (full Slack webhook URL for #ai-gateway-ops)
 #     ALERTMANAGER_SLACK_DEV_URL       (full Slack webhook URL for #ai-gateway-dev-alerts)
@@ -140,7 +142,7 @@ receivers:
 
   - name: telegram
     # Telegram delivery for submit-failure alerts (notify="telegram").
-    # bot_token / chat_id come from env (expand-env). Empty is invalid for
+    # bot_token / chat_id come from env (substituted by entrypoint.sh). Empty is invalid for
     # Telegram (Alertmanager rejects bot_token="" / chat_id=0 at config
     # load), so the compose env defaults are non-empty placeholders
     # ('disabled' / 1) — config loads, sends fail-loud until real values.

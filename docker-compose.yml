@@ -155,22 +155,21 @@ services:
     image: prom/alertmanager:v0.27.0
     container_name: ai-gateway-alertmanager
     profiles: ['observability']
-    command:
-      - '--config.file=/etc/alertmanager/routes.yaml'
-      - '--storage.path=/alertmanager'
-      # Expand ${ENV} placeholders in routes.yaml at startup. Without
-      # this flag, the literal strings ship to PagerDuty / Slack and
-      # deliveries fail with a non-obvious error. See routes.yaml
-      # header for the env-var list.
-      - '--config.expand-env=true'
+    # Alertmanager has NO native env expansion (there is no
+    # --config.expand-env flag — passing it crash-loops the container). So an
+    # entrypoint wrapper substitutes the ${ALERTMANAGER_*} placeholders in
+    # routes.yaml with the env values (sed), then execs alertmanager on the
+    # rendered file. See ops/alertmanager/entrypoint.sh.
+    entrypoint: ['/bin/sh', '/etc/alertmanager/entrypoint.sh']
     environment:
-      # Falsy defaults so dev (no .env entries) loads the config
-      # without error. Operator overrides in prod via the host's
-      # .env file. Empty webhooks cause Alertmanager to fail-loud on
-      # first firing — by design.
-      ALERTMANAGER_PAGERDUTY_KEY: ${ALERTMANAGER_PAGERDUTY_KEY:-}
-      ALERTMANAGER_SLACK_OPS_URL: ${ALERTMANAGER_SLACK_OPS_URL:-}
-      ALERTMANAGER_SLACK_DEV_URL: ${ALERTMANAGER_SLACK_DEV_URL:-}
+      # Non-empty DUMMY defaults (same values test:alertmanager uses) so the
+      # config LOADS when only Telegram is configured — Alertmanager rejects an
+      # empty pagerduty service_key / slack api_url at load time. Real values
+      # come from the host .env; these routes just fail-loud on send if they
+      # ever fire (gateway_submit_failure_any goes to Telegram only).
+      ALERTMANAGER_PAGERDUTY_KEY: ${ALERTMANAGER_PAGERDUTY_KEY:-dummy}
+      ALERTMANAGER_SLACK_OPS_URL: '${ALERTMANAGER_SLACK_OPS_URL:-https://hooks.slack.com/services/dummy/dummy/dummy}'
+      ALERTMANAGER_SLACK_DEV_URL: '${ALERTMANAGER_SLACK_DEV_URL:-https://hooks.slack.com/services/dummy/dummy/dummy}'
       # Telegram (submit-failure alerts). Defaults are NON-EMPTY/NON-ZERO on
       # purpose: Alertmanager rejects bot_token="" / chat_id=0 at config load,
       # so empty would break startup. With the placeholders the config loads
@@ -179,6 +178,7 @@ services:
       ALERTMANAGER_TELEGRAM_CHAT_ID: ${ALERTMANAGER_TELEGRAM_CHAT_ID:-1}
     volumes:
       - ./ops/alertmanager/routes.yaml:/etc/alertmanager/routes.yaml:ro
+      - ./ops/alertmanager/entrypoint.sh:/etc/alertmanager/entrypoint.sh:ro
       - alertmanager-data:/alertmanager
     ports:
       - '9093:9093'
