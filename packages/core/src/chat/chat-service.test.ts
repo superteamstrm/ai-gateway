@@ -1,4 +1,9 @@
-import { type Clock, ProviderAuthError, toProjectId } from '@ai-gateway/shared';
+import {
+  type Clock,
+  ProviderAuthError,
+  ProviderRateLimitError,
+  toProjectId,
+} from '@ai-gateway/shared';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ProjectSummary } from '../auth/types.js';
 import { ChatService } from './chat-service.js';
@@ -189,6 +194,12 @@ describe('ChatService.complete', () => {
       status: 'failed',
       auth_source: 'api_key',
     });
+    // reason-labelled chat-failure counter → gateway_chat_failure_any → Telegram.
+    // No providerErrorType here → reason falls back to the AppError code.
+    expect(metrics.inc).toHaveBeenCalledWith('gateway_chat_failed_total', {
+      provider: 'google',
+      reason: 'PROVIDER_AUTH_FAILED',
+    });
     expect(statsBuffer.emit).toHaveBeenCalledWith(
       expect.objectContaining({
         status: 'failed',
@@ -204,6 +215,28 @@ describe('ChatService.complete', () => {
     );
     // No cost work on the failure path.
     expect(pricing.getChatPricing).not.toHaveBeenCalled();
+  });
+
+  it('chat-failure metric reason uses the provider error status (e.g. RESOURCE_EXHAUSTED = no balance)', async () => {
+    // Gemini quota / no-balance surfaces as a rate-limit error whose
+    // providerErrorType carries the Google status enum — that becomes the
+    // metric reason (and error_code), so the Telegram alert names the cause.
+    provider.complete.mockRejectedValue(
+      new ProviderRateLimitError('gemini quota exceeded', {
+        providerErrorType: 'RESOURCE_EXHAUSTED',
+      }),
+    );
+    const svc = makeService({ provider, pricing, statsBuffer, metrics });
+
+    await expect(svc.complete(baseInput())).rejects.toBeInstanceOf(ProviderRateLimitError);
+
+    expect(metrics.inc).toHaveBeenCalledWith('gateway_chat_failed_total', {
+      provider: 'google',
+      reason: 'RESOURCE_EXHAUSTED',
+    });
+    expect(statsBuffer.emit).toHaveBeenCalledWith(
+      expect.objectContaining({ status: 'failed', errorCode: 'RESOURCE_EXHAUSTED' }),
+    );
   });
 
   it('works without a stats buffer (metrics only, no emit, no throw)', async () => {

@@ -172,7 +172,11 @@ export class GeminiChatProvider implements ChatProvider {
       detail !== null
         ? `${response.status}: ${detail}`
         : `${response.status} ${response.statusText}`;
-    const opts = { cause: body };
+    // Carry Gemini's machine-readable status (RESOURCE_EXHAUSTED = quota / no
+    // balance, PERMISSION_DENIED = billing/key, INVALID_ARGUMENT, …) so it
+    // reaches analytics (request_events.error_code) + the chat-failure metric
+    // label — mirrors how the fal path carries fal's error_type.
+    const opts = { cause: body, providerErrorType: extractGeminiErrorStatus(body) };
 
     if (response.status === 401 || response.status === 403) {
       return new ProviderAuthError(`gemini complete rejected our API key (${summary})`, opts);
@@ -221,4 +225,22 @@ function extractGeminiErrorMessage(body: unknown): string | null {
     }
   }
   return null;
+}
+
+/**
+ * Pulls Gemini's machine-readable `error.status` (e.g. `RESOURCE_EXHAUSTED`,
+ * `PERMISSION_DENIED`, `INVALID_ARGUMENT`, `UNAUTHENTICATED`) out of the error
+ * body — the canonical Google API status enum. Used as `providerErrorType`
+ * so alerts/analytics can name the cause. `undefined` when absent.
+ */
+function extractGeminiErrorStatus(body: unknown): string | undefined {
+  if (typeof body !== 'object' || body === null) return undefined;
+  if ('error' in body) {
+    const error = (body as { error: unknown }).error;
+    if (typeof error === 'object' && error !== null && 'status' in error) {
+      const status = (error as { status: unknown }).status;
+      if (typeof status === 'string' && status.length > 0) return status;
+    }
+  }
+  return undefined;
 }

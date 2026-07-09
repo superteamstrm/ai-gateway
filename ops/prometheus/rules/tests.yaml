@@ -379,3 +379,38 @@ tests:
       - eval_time: 5m
         alertname: gateway_submit_failure_any
         exp_alerts: []
+
+  # =====================================================================
+  # gateway_chat_failure_any — ANY LLM chat failure in 10m → Telegram
+  # =====================================================================
+  - name: gateway_chat_failure_any fires on any chat failure in the window
+    interval: 1m
+    input_series:
+      # One failure at t=2 (e.g. Gemini quota / no balance), then flat.
+      - series: 'gateway_chat_failed_total{provider="google",reason="RESOURCE_EXHAUSTED"}'
+        values: '0 0 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: gateway_chat_failure_any
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: gateway
+              notify: telegram
+              provider: google
+              reason: RESOURCE_EXHAUSTED
+              alertname: gateway_chat_failure_any
+            exp_annotations:
+              summary: 'Chat failures: RESOURCE_EXHAUSTED (provider google)'
+              description: "At least one /v1/chat/completions failed (reason RESOURCE_EXHAUSTED). Gemini RESOURCE_EXHAUSTED = quota / no balance, PERMISSION_DENIED = billing / API key, UNAUTHENTICATED = bad key. Check the provider console + the 'Chat failures' panel."
+              runbook: 'docs/operator-runbook.md#errors'
+
+  - name: gateway_chat_failure_any stays silent with no failures
+    interval: 1m
+    input_series:
+      - series: 'gateway_chat_failed_total{provider="google",reason="RESOURCE_EXHAUSTED"}'
+        values: '0x6'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: gateway_chat_failure_any
+        exp_alerts: []

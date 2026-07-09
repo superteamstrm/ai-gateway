@@ -739,6 +739,64 @@
           }
         }
       }
+    },
+    {
+      "id": 17,
+      "type": "timeseries",
+      "title": "Chat failures by reason (LLM chat - Gemini)",
+      "description": "Rate of /v1/chat/completions failures per reason (LLM chat, e.g. Gemini). reason = provider error status: RESOURCE_EXHAUSTED = quota / no balance, PERMISSION_DENIED = billing / API key, UNAUTHENTICATED = bad key, else the AppError code. Chat is stateless, so like submit failures these are otherwise only visible per-project in ClickHouse request_events. Powers the gateway_chat_failure_any Telegram alert. Bars = events per ~1min bucket.",
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 50
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ai-gateway-prom"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ai-gateway-prom"
+          },
+          "expr": "sum by (reason) (increase(gateway_chat_failed_total[$__rate_interval]))",
+          "legendFormat": "{{reason}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 70,
+            "lineWidth": 1,
+            "barAlignment": 0,
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          },
+          "decimals": 0,
+          "color": {
+            "mode": "thresholds"
+          }
+        }
+      }
     }
   ]
 }

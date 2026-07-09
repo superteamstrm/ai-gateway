@@ -158,5 +158,21 @@ describe('GeminiChatProvider.complete', () => {
         provider.complete({ apiKey: 'k', model: 'gemini-3-flash', input: {} }),
       ).rejects.toBeInstanceOf(ProviderError);
     });
+
+    it('carries Gemini error.status as providerErrorType (RESOURCE_EXHAUSTED = no balance)', async () => {
+      const fetchFn = vi.fn(async () =>
+        jsonResponse(
+          { error: { code: 429, message: 'quota exceeded', status: 'RESOURCE_EXHAUSTED' } },
+          429,
+        ),
+      );
+      const provider = new GeminiChatProvider({ fetchFn: fetchFn as unknown as typeof fetch });
+      await expect(
+        provider.complete({ apiKey: 'k', model: 'gemini-3-flash', input: {} }),
+      ).rejects.toMatchObject({
+        code: 'PROVIDER_RATE_LIMIT',
+        providerErrorType: 'RESOURCE_EXHAUSTED',
+      });
+    });
   });
 });

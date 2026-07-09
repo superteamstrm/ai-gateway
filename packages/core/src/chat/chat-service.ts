@@ -82,6 +82,11 @@ export class ChatService {
       const httpStatus = err instanceof AppError ? err.statusCode : 500;
       const latencyMs = this.elapsedMs(start);
       this.emitTerminalMetrics('failed', input, latencyMs);
+      // reason-labelled failure counter (parallel to fal's
+      // gateway_submit_failed_total) → gateway_chat_failure_any → Telegram.
+      // reason = Gemini error.status (RESOURCE_EXHAUSTED = no balance, …) when
+      // present, else the AppError code.
+      this.metrics.inc('gateway_chat_failed_total', { provider: input.provider, reason });
       await this.emitEvent({
         input,
         status: 'failed',

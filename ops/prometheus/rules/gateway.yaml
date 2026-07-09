@@ -158,3 +158,21 @@ groups:
           summary: "Submit failures: {{ $labels.reason }} (provider {{ $labels.provider }})"
           description: "At least one /v1/queue/submit failed before a request was created (reason {{ $labels.reason }}). Often fal account locked / exhausted balance. Check the fal balance + the 'Submit failures' panel."
           runbook: "docs/operator-runbook.md#errors"
+
+      - alert: gateway_chat_failure_any
+        # ANY LLM chat (/v1/chat/completions) failure → Telegram, per-(provider,
+        # reason). reason carries the provider error status (Gemini
+        # RESOURCE_EXHAUSTED = quota / no balance, PERMISSION_DENIED = billing /
+        # API key). Mirrors gateway_submit_failure_any for the chat path — chat
+        # failures land in gateway_requests_total{status="failed"} too, but that
+        # metric has no reason label, so this dedicated one names the cause.
+        expr: increase(gateway_chat_failed_total[10m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+          service: gateway
+          notify: telegram
+        annotations:
+          summary: "Chat failures: {{ $labels.reason }} (provider {{ $labels.provider }})"
+          description: "At least one /v1/chat/completions failed (reason {{ $labels.reason }}). Gemini RESOURCE_EXHAUSTED = quota / no balance, PERMISSION_DENIED = billing / API key, UNAUTHENTICATED = bad key. Check the provider console + the 'Chat failures' panel."
+          runbook: "docs/operator-runbook.md#errors"

@@ -108,6 +108,11 @@ export const METRIC_SCHEMA: Readonly<Record<string, MetricSpec>> = {
     help: 'Requests that reached COMPLETED at fal (ran → billed) but returned no usable output on result fetch — content blocked / no media generated. The request_events row is already `completed`, so this is the ONLY signal that money was spent for no result. reason = fal error_type (content_policy_violation | no_media_generated | ...).',
     labelNames: ['provider', 'reason'],
   },
+  gateway_chat_failed_total: {
+    type: 'counter',
+    help: 'Failed /v1/chat/completions attempts (LLM chat, e.g. Gemini). reason = provider error status when available (Gemini error.status: RESOURCE_EXHAUSTED = quota / no balance, PERMISSION_DENIED = billing / API key, INVALID_ARGUMENT, …), else AppError code | UNKNOWN. Chat is stateless (no requests row), so — like submit failures — these are otherwise only visible per-project in ClickHouse request_events. Powers gateway_chat_failure_any → Telegram.',
+    labelNames: ['provider', 'reason'],
+  },
   gateway_requests_total: {
     type: 'counter',
     help: 'Terminal-status request count per (provider, status, auth_source). Emitted exactly once per request via the metric-emit lock (§11.2).',
