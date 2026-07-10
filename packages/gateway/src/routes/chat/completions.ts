@@ -4,10 +4,14 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 
 /**
- * Chat request bodies (full message histories) routinely exceed the 1 MB
- * default. 4 MB headroom; the provider's own limits still apply upstream.
+ * Chat request bodies (full histories + inline base64 images for vision
+ * models) routinely exceed the 1 MB default. 20 MB matches Gemini's own
+ * inline-request cap AND the /v1/images/upload limit (CLAUDE.md §8.6) —
+ * larger media must use the provider's File API, which Gemini would reject
+ * inline anyway. Base64 inflates raw bytes ~33%, so a ~15 MB photo already
+ * approaches this ceiling.
  */
-const CHAT_BODY_LIMIT = 4 * 1024 * 1024;
+const CHAT_BODY_LIMIT = 20 * 1024 * 1024;
 
 /**
  * Body validator for `POST /v1/chat/completions`.
