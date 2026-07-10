@@ -38,14 +38,14 @@
       },
       "options": {
         "mode": "markdown",
-        "content": "`spend_usd` is **our estimate** from the `pricing` table (operator CSV import via `pnpm sync:pricing-from-csv`), stamped per request \u2014 NOT a charge returned by fal. If pricing isn't loaded, `cost_usd` is NULL and rows show up under `unpriced`.\n\n`actual_spend_usd` is **fal's exact per-request charge**, pulled by the worker's `billing-sync` job (fal billing-events API \u2192 ClickHouse `request_billing`, TODO #40). It is blank when `FAL_ADMIN_API_KEY` isn't configured, or while fal hasn't billed a request yet (sync runs ~5 min after completion). fal's invoice is also reconciled globally via `pnpm reconcile:enter-manual`. Range = the dashboard time picker (top-right)."
+        "content": "`spend_usd` is **our estimate** from the `pricing` table (operator CSV import via `pnpm sync:pricing-from-csv`), stamped per request \u2014 NOT a charge returned by fal. If pricing isn't loaded, `cost_usd` is NULL and rows show up under `unpriced` — but ONLY while fal also hasn't billed them: once billing-sync writes the request's exact cost to `request_billing`, it stops counting as unpriced (the real cost is known, just not in `cost_usd`). So `unpriced` = neither our table nor fal gave a price.\n\n`actual_spend_usd` is **fal's exact per-request charge**, pulled by the worker's `billing-sync` job (fal billing-events API \u2192 ClickHouse `request_billing`, TODO #40). It is blank when `FAL_ADMIN_API_KEY` isn't configured, or while fal hasn't billed a request yet (sync runs ~5 min after completion). fal's invoice is also reconciled globally via `pnpm reconcile:enter-manual`. Range = the dashboard time picker (top-right)."
       }
     },
     {
       "id": 2,
       "type": "table",
       "title": "Per-project usage & spend (selected range)",
-      "description": "One row per project over the selected range: total requests (split by auth source \u2014 JWT/Firebase vs API key/agw_), terminal-status counts, our estimated spend, fal's actual billed spend, and how many requests were unpriced.",
+      "description": "One row per project over the selected range: total requests (split by auth source \u2014 JWT/Firebase vs API key/agw_), terminal-status counts, our estimated spend, fal's actual billed spend, and how many requests were truly unpriced (no price in our table AND fal never billed them via request_billing).",
       "gridPos": {
         "h": 11,
         "w": 24,
@@ -66,7 +66,7 @@
           "editorType": "sql",
           "queryType": "table",
           "format": 1,
-          "rawSql": "SELECT any(e.project_name) AS project, e.project_id AS project_id, count() AS requests, countIf(e.auth_source = 'jwt') AS jwt_requests, countIf(e.auth_source = 'api_key') AS apikey_requests, countIf(e.status = 'completed') AS completed, countIf(e.status = 'failed') AS failed, countIf(e.status = 'timeout') AS timeout, round(sum(e.cost_usd), 4) AS spend_usd, round(any(b.actual_spend_usd), 4) AS actual_spend_usd, countIf(e.is_unpriced = 1) AS unpriced FROM request_events e LEFT JOIN (SELECT project_id, sum(fal_cost_usd) AS actual_spend_usd FROM request_billing FINAL WHERE $__timeFilter(billed_ts) GROUP BY project_id) b ON e.project_id = b.project_id WHERE $__timeFilter(e.ts) GROUP BY e.project_id ORDER BY requests DESC"
+          "rawSql": "SELECT any(e.project_name) AS project, e.project_id AS project_id, count() AS requests, countIf(e.auth_source = 'jwt') AS jwt_requests, countIf(e.auth_source = 'api_key') AS apikey_requests, countIf(e.status = 'completed') AS completed, countIf(e.status = 'failed') AS failed, countIf(e.status = 'timeout') AS timeout, round(sum(e.cost_usd), 4) AS spend_usd, round(any(b.actual_spend_usd), 4) AS actual_spend_usd, countIf(e.is_unpriced = 1 AND e.fal_request_id NOT IN (SELECT fal_request_id FROM request_billing)) AS unpriced FROM request_events e LEFT JOIN (SELECT project_id, sum(fal_cost_usd) AS actual_spend_usd FROM request_billing FINAL WHERE $__timeFilter(billed_ts) GROUP BY project_id) b ON e.project_id = b.project_id WHERE $__timeFilter(e.ts) GROUP BY e.project_id ORDER BY requests DESC"
         }
       ],
       "fieldConfig": {
