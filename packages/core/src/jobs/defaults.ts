@@ -87,6 +87,23 @@ export const WORKER_DEFAULTS = Object.freeze({
   billingSyncIntervalMs: 5 * 60 * 1_000,
 
   /**
+   * Scheduler tick interval for `pika-billing-settle`. 60s, an order of
+   * magnitude tighter than `billing-sync` because it exists ONLY to
+   * re-read charges Pika reported as not-yet-durable, and Pika documents
+   * `pending` as clearing in well under a second. Almost every tick is a
+   * no-op skip; only scheduled when `PIKA_API_KEY` is set.
+   */
+  pikaSettleIntervalMs: 60 * 1_000,
+  /** Max rows re-read per `pika-billing-settle` tick. */
+  pikaSettleBatchLimit: 50,
+  /**
+   * Deferred reads before a charge is abandoned as unrecoverable. With
+   * the 1s (`pending`) / 30s (`unavailable`) ladder, 20 attempts spans
+   * well past the ~10 minutes Pika says `pending` should never exceed.
+   */
+  pikaSettleMaxAttempts: 20,
+
+  /**
    * Wall-clock cap on the whole shutdown sequence. Per the existing
    * gateway convention (`packages/gateway/src/shutdown.ts`). After
    * this, `process.exit(1)` — accept some pending work being dropped

@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm';
-import { index, jsonb, pgTable, text, timestamp, uuid } from 'drizzle-orm/pg-core';
+import { bigint, index, integer, jsonb, pgTable, text, timestamp, uuid } from 'drizzle-orm/pg-core';
 import { projects } from './projects.js';
 
 /**
@@ -72,6 +72,46 @@ export const requests = pgTable(
      * still pending → the sync job re-checks it on the next tick.
      */
     billedSyncedAt: timestamp('billed_synced_at', { withTimezone: true }),
+    /**
+     * Authoritative charge reported INLINE by the provider on the terminal
+     * poll, in micro-USD (1_000_000 = $1). Pika returns this on
+     * `GET /v1/media/jobs/{id}`; fal does not (its exact cost is fetched
+     * separately by billing-sync from the fal platform API), so this stays
+     * NULL for every fal row.
+     *
+     * `0` is a REAL value, not "missing" — a failed job collects nothing
+     * and a completed job reads 0 when billing was disabled or the quote
+     * was $0. Readers must branch on `provider_billing_state`, never on
+     * `provider_charge_micro_usd IS NULL` alone.
+     *
+     * bigint: the ledger unit is micro-USD, so a $2,000 job is 2e9 — past
+     * int4. Drizzle `mode: 'number'` is safe here (Number.MAX_SAFE_INTEGER
+     * is ~9e15 micro-USD ≈ $9bn per single job).
+     */
+    providerChargeMicroUsd: bigint('provider_charge_micro_usd', { mode: 'number' }),
+    /**
+     * Provider's own settle state for the charge above:
+     * `settled` (durable, final) | `pending` (terminal but not durable
+     * yet) | `unavailable` (the provider's billing read failed — says
+     * nothing about the charge). NULL for providers that report no
+     * inline charge at all.
+     */
+    providerBillingState: text('provider_billing_state', {
+      enum: ['settled', 'pending', 'unavailable'],
+    }),
+    /**
+     * How many times the settle job has re-read this row's charge. A
+     * plain `billed_synced_at IS NULL` boolean cannot express a retry
+     * ladder, and `pending` / `unavailable` explicitly ask for one at
+     * different cadences.
+     */
+    billingAttempts: integer('billing_attempts').notNull().default(0),
+    /**
+     * Earliest time the settle job may re-read this row's charge. NULL
+     * means "no deferred read owed" — either already settled, or this
+     * provider reports no inline charge.
+     */
+    billingNextAttemptAt: timestamp('billing_next_attempt_at', { withTimezone: true }),
   },
   (table) => [
     index('idx_requests_status')
@@ -86,6 +126,11 @@ export const requests = pgTable(
       .where(
         sql`${table.billedSyncedAt} IS NULL AND ${table.status} IN ('completed', 'failed', 'timeout')`,
       ),
+    // Drives the inline-charge settle sweep: rows owing a deferred
+    // billing re-read, oldest due first.
+    index('idx_requests_billing_next_attempt')
+      .on(table.billingNextAttemptAt)
+      .where(sql`${table.billingNextAttemptAt} IS NOT NULL`),
   ],
 );
 

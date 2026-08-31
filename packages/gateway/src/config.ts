@@ -46,6 +46,40 @@ const ConfigSchema = z.object({
   GEMINI_API_KEY: z.preprocess((v) => (v === '' ? undefined : v), z.string().min(1).optional()),
 
   /**
+   * Pika API key for the second queue provider (`provider: 'pika'` on
+   * `POST /v1/queue/submit`). OPTIONAL and opt-in, exactly like
+   * GEMINI_API_KEY: when set, di.ts builds a PikaQueueProvider and adds a
+   * `pika` binding to the provider registry; when unset, `provider:
+   * 'pika'` is rejected with a 400 naming the enabled providers, and
+   * fal-only deploys are byte-for-byte unaffected.
+   *
+   * Sent verbatim in the `X-API-Key` header. Empty-string → undefined
+   * preprocess so a Compose `${PIKA_API_KEY:-}` substitution producing ''
+   * cannot crash boot.
+   *
+   * NOTE: unsetting this is the ONLY kill switch for Pika traffic, and it
+   * requires an env edit plus a container restart. There is no per-project
+   * enable and no spend cap — see docs/pika-api-notes.md.
+   */
+  PIKA_API_KEY: z.preprocess((v) => (v === '' ? undefined : v), z.string().min(1).optional()),
+
+  /**
+   * Pika API base URL. Defaults to the only host its OpenAPI document
+   * declares. Configurable because that host is named `dev` and a
+   * production host, if one exists, must be switchable without a code
+   * change — see docs/pika-api-notes.md (open question).
+   *
+   * Empty-string → undefined preprocess, same as PIKA_API_KEY / GEMINI_API_KEY
+   * / GIT_SHA. Without it a declared-but-blank `PIKA_BASE_URL=` would be a
+   * MALFORMED URL rather than "unset" (`.default()` fires only on undefined),
+   * turning a harmless empty assignment into a boot crash-loop.
+   */
+  PIKA_BASE_URL: z.preprocess(
+    (v) => (v === '' ? undefined : v),
+    z.string().url('PIKA_BASE_URL must be a valid URL').default('https://api.dev.pika.art'),
+  ),
+
+  /**
    * Connection string for the operational Postgres database. Required
    * because every authenticated request hits it (projects / api_keys
    * lookups, requests writes). docker-compose default in

@@ -1304,3 +1304,62 @@ should bring it back into scope.
   the gateway DI wiring.
 - **Current impact**: nil for queue traffic (route + sweeper cover it).
   Only uploads are missing from the ClickHouse per-project view.
+
+## #51 [OPEN] Pika — verify the live API before widening usage
+
+Everything about Pika in `docs/pika-api-notes.md` was derived from its
+OpenAPI document and public catalog. These items were **never exercised
+against the live API with a real key** and each one changes scope if the
+answer is unfavourable:
+
+- **Is `api.dev.pika.art` production?** It is the ONLY server the document
+  declares, the host is named `dev`, `info.version` is `"1.0.0"` and there
+  is no versioning or deprecation policy anywhere. Ask Pika for a prod
+  host + SLA. `PIKA_BASE_URL` exists so the answer needs no code change.
+- **Does Pika fetch a fal-storage URL?** The ~92 media-input fields
+  constrain only `pattern: ^https?://` with no documented host allowlist.
+  If foreign hosts are rejected, a whole `PikaStorageProvider` workstream
+  reappears (`POST /v1/media/uploads`), and it is the only way to unlock
+  the ~60 endpoints needing a hosted asset — plus ALL audio/video inputs,
+  which the image-only `/v1/images/upload` cannot produce anyway.
+- **`/billing` auth.** `BearerApiKey` says `/billing` and `/v1/webhooks`
+  take a *console session JWT*, and the document exposes no login/session/
+  token endpoint at all. If true, `GET /billing/spend/daily` is not
+  obtainable headlessly and automated aggregate reconciliation is
+  impossible — which matters because there is no job-list endpoint either,
+  so it would have been the only orphan backstop (see #15).
+- **`Idempotency-Key`.** Mentioned only in prose; zero header parameters
+  are declared across all 130 paths. We deliberately do not send it.
+- **Asset URL lifetime.** `MediaAsset` has no expiry field. Safe for a fal
+  image; unproven for a video an app fetches an hour later. We store
+  nothing and hand the URL to the client.
+- **Watermark defaults.** Five watermark fields exist across the request
+  schemas; no default was checked. Product-visible, per model.
+- **The `bytedance/seedance-*/reference-to-video` price anomaly** — the
+  public comparison shows Pika ~50× fal on the `video_output_token` unit,
+  almost certainly a unit-normalisation artifact. Do not wire those
+  endpoints without checking a real `POST /catalog/apis/{id}/quote`.
+
+- **Current impact**: Pika is opt-in (`PIKA_API_KEY` unset ⇒ 400 naming the
+  enabled providers), so nil until someone enables it.
+
+## #52 [OPEN] Spend controls — there are none
+
+Raised during the Pika integration and **explicitly accepted by the repo
+owner** as a known exposure, not an oversight.
+
+- `projects` carries exactly one throttle: `rate_limit_rpm` (default 60).
+  There is no spend cap, no per-project provider allowlist, and `api_keys`
+  has no scopes — so a key cannot be issued for fal-but-not-pika.
+- Pika has **no cancel endpoint** (verified: zero DELETE operations, zero
+  cancel paths), so an in-flight burst cannot be stopped by the client, an
+  operator, or a deploy.
+- 60 rpm of fal image generation is a rounding error; 60 rpm of video
+  generation is five figures an hour.
+- The only kill switch is unsetting `PIKA_API_KEY` + restarting.
+- **Plan when this bites**: a `projects.spend_cap_usd_daily` column checked
+  against the ClickHouse per-project aggregate at submit time, plus
+  per-key provider scopes. Cheapest useful first step is an alert on
+  per-project daily spend crossing a threshold — the data is already in
+  `request_billing`.
+- **Current impact**: real but bounded by Pika being opt-in and unset.

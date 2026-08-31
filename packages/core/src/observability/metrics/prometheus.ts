@@ -100,7 +100,7 @@ export const METRIC_SCHEMA: Readonly<Record<string, MetricSpec>> = {
   },
   gateway_submit_failed_total: {
     type: 'counter',
-    help: 'Failed /v1/queue/submit attempts BEFORE a request row exists — fal rejected our key / account locked / exhausted balance, provider down/timeout, or DB persist failed (orphan). These never enter the tracked lifecycle (no requests/request_events row), so they are otherwise INVISIBLE in gateway_requests_total. reason = fal error_type when available, else AppError code | ORPHAN | UNKNOWN.',
+    help: 'Failed /v1/queue/submit attempts BEFORE a request row exists — the provider rejected our key / account locked / exhausted balance, provider down/timeout, or DB persist failed (orphan). These never enter the tracked lifecycle (no requests/request_events row), so they are otherwise INVISIBLE in gateway_requests_total. reason = the provider error type when available (fal error_type, pika ModelErrorCode), else AppError code | ORPHAN | UNKNOWN. Asking for a provider this deployment does not serve is NOT counted here — it is a 400 raised before the provider call.',
     labelNames: ['provider', 'reason'],
   },
   gateway_result_empty_total: {
@@ -270,7 +270,12 @@ export const METRIC_SCHEMA: Readonly<Record<string, MetricSpec>> = {
   },
   worker_poll_stale_outcomes_total: {
     type: 'counter',
-    help: 'poll-stale-jobs row outcomes. outcome ∈ {polled, terminated, timeout, error}.',
+    help: 'poll-stale-jobs row outcomes. outcome ∈ {polled, terminated, timeout, error}. NOTE: not split by provider — a fal outage and a pika outage share this series.',
+    labelNames: ['outcome'],
+  },
+  worker_pika_settle_outcomes_total: {
+    type: 'counter',
+    help: 'pika-billing-settle row outcomes. outcome ∈ {settled, deferred, abandoned, error}. `abandoned` is REAL SPEND WE FAILED TO RECORD — a Pika charge that never became durable within the retry ladder; it should alert, not sit on a dashboard.',
     labelNames: ['outcome'],
   },
   worker_pricing_sync_outcomes_total: {

@@ -46,6 +46,17 @@ export interface StatsEventProduction {
    * image/megapixel/token-priced models (→ recorded `is_unpriced`).
    */
   readonly inferenceTimeSec?: string;
+  /**
+   * Provider's machine-readable failure code for a terminal `failed`
+   * status (Pika's `ModelErrorCode`; absent for fal, whose queue status
+   * carries no error body, and for non-failed outcomes).
+   *
+   * Persisted to `request_events.error_code` so a failed request is
+   * diagnosable. The provider's human `message` is deliberately NOT
+   * carried here — it is provider-influenced text that can echo the
+   * prompt, and `error_message` stays empty by design (CLAUDE.md §6.3).
+   */
+  readonly failureCode?: string;
   readonly logger?: Logger;
 }
 
@@ -175,7 +186,9 @@ async function produceRequestEvent(
       // analytics row carries BOTH ids. Distinct from falRequestId.
       requestId: input.requestId,
       falRequestId: s.falRequestId,
-      errorCode: '',
+      errorCode: s.failureCode ?? '',
+      // Intentionally always empty: the provider's diagnostic text can
+      // contain prompt content, which must never reach analytics.
       errorMessage: '',
     };
     await s.statsBuffer.emit(event);

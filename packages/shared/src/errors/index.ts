@@ -6,6 +6,7 @@ export {
   NotFoundError,
   RateLimitError,
   ProviderError,
+  ProviderAccountError,
   ProviderAuthError,
   ProviderContentError,
   ProviderRateLimitError,

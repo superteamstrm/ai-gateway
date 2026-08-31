@@ -630,4 +630,540 @@ describe.skipIf(!POSTGRES_TEST_URL)('RequestsRepo (integration)', () => {
       expect(rows).toHaveLength(2);
     });
   });
+
+  describe('provider-scoped billing', () => {
+    // Fixture for the Stage 9 billing paths: a terminal request carrying the
+    // billing bookkeeping columns. Unlike `insertWithTimes` above, no
+    // follow-up raw UPDATE is needed — every billing column has plain
+    // NULL/DEFAULT semantics and is writable straight through the insert.
+    const COMPLETED_AT = new Date('2026-06-01T00:00:00Z');
+    /** Any `completedBefore` at/after this includes a default fixture row. */
+    const AFTER_COMPLETION = new Date('2026-06-02T00:00:00Z');
+
+    async function insertBillingRow(opts: {
+      projectId?: ProjectId;
+      provider?: string;
+      model?: string;
+      externalId?: string | null;
+      status?: 'queued' | 'in_progress' | 'completed' | 'failed' | 'timeout';
+      createdAt?: Date;
+      completedAt?: Date | null;
+      billedSyncedAt?: Date | null;
+      providerChargeMicroUsd?: number | null;
+      providerBillingState?: 'settled' | 'pending' | 'unavailable' | null;
+      billingAttempts?: number;
+      billingNextAttemptAt?: Date | null;
+    }) {
+      const row = await repo.insert({
+        ...validBase(),
+        projectId: opts.projectId ?? projectA,
+        provider: opts.provider ?? 'fal',
+        model: opts.model ?? 'fal-ai/flux/dev',
+        status: opts.status ?? 'completed',
+        externalId: opts.externalId === undefined ? 'ext-default' : opts.externalId,
+        completedAt: opts.completedAt === undefined ? COMPLETED_AT : opts.completedAt,
+        ...(opts.createdAt !== undefined ? { createdAt: opts.createdAt } : {}),
+        billedSyncedAt: opts.billedSyncedAt ?? null,
+        providerChargeMicroUsd: opts.providerChargeMicroUsd ?? null,
+        providerBillingState: opts.providerBillingState ?? null,
+        billingAttempts: opts.billingAttempts ?? 0,
+        billingNextAttemptAt: opts.billingNextAttemptAt ?? null,
+      });
+      return toRequestId(row.id);
+    }
+
+    describe('findUnbilledTerminal — provider scoping', () => {
+      it('returns ONLY fal rows for provider: fal', async () => {
+        // THE regression this suite exists to prevent. fal's billing-sync
+        // queries fal's billing-events API by `external_id`. Handed a Pika
+        // job id it gets nothing back, the row stays unbilled, and the
+        // abandon window eventually writes off real spend as "never
+        // billed" — silent money loss in reconciliation.
+        const falId = await insertBillingRow({ provider: 'fal', externalId: 'fal-req-1' });
+        await insertBillingRow({ provider: 'pika', externalId: 'pika-job-1' });
+
+        const rows = await repo.findUnbilledTerminal({
+          completedBefore: AFTER_COMPLETION,
+          limit: 50,
+          provider: 'fal',
+        });
+
+        expect(rows.map((r) => r.id)).toEqual([falId]);
+        expect(rows[0]?.externalId).toBe('fal-req-1');
+      });
+
+      it('returns ONLY pika rows for provider: pika (symmetric case)', async () => {
+        // Same failure in the other direction: Pika's settle job must never
+        // be handed a fal request id.
+        await insertBillingRow({ provider: 'fal', externalId: 'fal-req-1' });
+        const pikaId = await insertBillingRow({ provider: 'pika', externalId: 'pika-job-1' });
+
+        const rows = await repo.findUnbilledTerminal({
+          completedBefore: AFTER_COMPLETION,
+          limit: 50,
+          provider: 'pika',
+        });
+
+        expect(rows.map((r) => r.id)).toEqual([pikaId]);
+        expect(rows[0]?.externalId).toBe('pika-job-1');
+      });
+
+      it('scoping partitions rather than drops: each row surfaces under its own provider', async () => {
+        // Guards the opposite mistake — a filter so tight that rows fall out
+        // of BOTH sweeps and never get billed at all.
+        const falId = await insertBillingRow({ provider: 'fal', externalId: 'fal-req-1' });
+        const pikaId = await insertBillingRow({ provider: 'pika', externalId: 'pika-job-1' });
+
+        const fal = await repo.findUnbilledTerminal({
+          completedBefore: AFTER_COMPLETION,
+          limit: 50,
+          provider: 'fal',
+        });
+        const pika = await repo.findUnbilledTerminal({
+          completedBefore: AFTER_COMPLETION,
+          limit: 50,
+          provider: 'pika',
+        });
+
+        expect([...fal, ...pika].map((r) => r.id).sort()).toEqual([falId, pikaId].sort());
+      });
+    });
+
+    describe('markBillingAbandoned — provider scoping', () => {
+      const ANCIENT = new Date('2026-01-01T00:00:00Z');
+      const ABANDON_CUTOFF = new Date('2026-02-01T00:00:00Z');
+
+      it('a fal sweep does NOT write off an ancient unbilled pika row', async () => {
+        const falId = await insertBillingRow({
+          provider: 'fal',
+          externalId: 'fal-req-1',
+          createdAt: ANCIENT,
+        });
+        const pikaId = await insertBillingRow({
+          provider: 'pika',
+          externalId: 'pika-job-1',
+          createdAt: ANCIENT,
+        });
+
+        const abandoned = await repo.markBillingAbandoned({
+          olderThan: ABANDON_CUTOFF,
+          provider: 'fal',
+        });
+        expect(abandoned).toBe(1);
+
+        expect((await repo.findById(falId, projectA))?.billedSyncedAt).toBeInstanceOf(Date);
+        // The pika row is still owed to Pika's own settle job. Writing it off
+        // on fal's schedule would drop real spend from reconciliation with
+        // no error anywhere.
+        expect((await repo.findById(pikaId, projectA))?.billedSyncedAt).toBeNull();
+      });
+
+      it('a pika sweep does NOT write off an ancient unbilled fal row (symmetric)', async () => {
+        const falId = await insertBillingRow({
+          provider: 'fal',
+          externalId: 'fal-req-1',
+          createdAt: ANCIENT,
+        });
+        const pikaId = await insertBillingRow({
+          provider: 'pika',
+          externalId: 'pika-job-1',
+          createdAt: ANCIENT,
+        });
+
+        const abandoned = await repo.markBillingAbandoned({
+          olderThan: ABANDON_CUTOFF,
+          provider: 'pika',
+        });
+        expect(abandoned).toBe(1);
+
+        expect((await repo.findById(pikaId, projectA))?.billedSyncedAt).toBeInstanceOf(Date);
+        expect((await repo.findById(falId, projectA))?.billedSyncedAt).toBeNull();
+      });
+
+      it('the returned count reflects only the scoped rows', async () => {
+        // The count is what the job logs and alerts on — an unscoped count
+        // would report a fal write-off of rows fal never owned.
+        for (let i = 0; i < 2; i++) {
+          await insertBillingRow({
+            provider: 'fal',
+            externalId: `fal-req-${i}`,
+            createdAt: ANCIENT,
+          });
+        }
+        for (let i = 0; i < 3; i++) {
+          await insertBillingRow({
+            provider: 'pika',
+            externalId: `pika-job-${i}`,
+            createdAt: ANCIENT,
+          });
+        }
+
+        expect(
+          await repo.markBillingAbandoned({ olderThan: ABANDON_CUTOFF, provider: 'fal' }),
+        ).toBe(2);
+        expect(
+          await repo.markBillingAbandoned({ olderThan: ABANDON_CUTOFF, provider: 'pika' }),
+        ).toBe(3);
+        // Idempotent: the rows are now billing-resolved, so a repeat sweep
+        // abandons nothing.
+        expect(
+          await repo.markBillingAbandoned({ olderThan: ABANDON_CUTOFF, provider: 'fal' }),
+        ).toBe(0);
+      });
+    });
+
+    describe('recordProviderCharge', () => {
+      it('writes state + amount + next-attempt in one statement', async () => {
+        const id = await insertBillingRow({ provider: 'pika', externalId: 'pika-job-1' });
+        const nextAttemptAt = new Date('2026-06-01T01:00:00Z');
+
+        await repo.recordProviderCharge({
+          id,
+          state: 'pending',
+          microUsd: 1234,
+          nextAttemptAt,
+        });
+
+        const row = await repo.findById(id, projectA);
+        expect(row?.providerBillingState).toBe('pending');
+        expect(row?.providerChargeMicroUsd).toBe(1234);
+        expect(row?.billingNextAttemptAt?.toISOString()).toBe(nextAttemptAt.toISOString());
+        // Untouched by this call — only the settle job bumps attempts.
+        expect(row?.billingAttempts).toBe(0);
+        expect(row?.billedSyncedAt).toBeNull();
+      });
+
+      it('clears next-attempt on settle (nothing owed) while keeping the amount', async () => {
+        const id = await insertBillingRow({
+          provider: 'pika',
+          externalId: 'pika-job-1',
+          providerBillingState: 'pending',
+          billingNextAttemptAt: new Date('2026-06-01T01:00:00Z'),
+        });
+
+        await repo.recordProviderCharge({
+          id,
+          state: 'settled',
+          microUsd: 4200,
+          nextAttemptAt: null,
+        });
+
+        const row = await repo.findById(id, projectA);
+        expect(row?.providerBillingState).toBe('settled');
+        expect(row?.providerChargeMicroUsd).toBe(4200);
+        // NULL is the "no deferred read owed" signal the settle sweep filters
+        // on — a settled row must drop out of findPendingProviderCharges.
+        expect(row?.billingNextAttemptAt).toBeNull();
+      });
+
+      it('persists microUsd: 0 as 0, not NULL (a zero charge is a real settled charge)', async () => {
+        // A failed job collects nothing, and a completed one reads 0 when the
+        // quote was $0. If 0 fell through the `!== undefined` guard as
+        // "missing", the row would look unread forever and the settle sweep
+        // would re-poll it until the abandon window.
+        const id = await insertBillingRow({ provider: 'pika', externalId: 'pika-job-1' });
+
+        await repo.recordProviderCharge({ id, state: 'settled', microUsd: 0, nextAttemptAt: null });
+
+        const row = await repo.findById(id, projectA);
+        expect(row?.providerChargeMicroUsd).toBe(0);
+        expect(row?.providerChargeMicroUsd).not.toBeNull();
+        expect(typeof row?.providerChargeMicroUsd).toBe('number');
+        expect(row?.providerBillingState).toBe('settled');
+      });
+
+      it('omitting microUsd does NOT erase a previously stored amount', async () => {
+        // Sequence that happens in production: the terminal poll settles a
+        // charge, then a later bookkeeping write records a `pending` state
+        // with no figure attached. The settled number must survive — losing
+        // it would under-report spend with no trace.
+        const id = await insertBillingRow({ provider: 'pika', externalId: 'pika-job-1' });
+
+        await repo.recordProviderCharge({
+          id,
+          state: 'settled',
+          microUsd: 500,
+          nextAttemptAt: null,
+        });
+        await repo.recordProviderCharge({
+          id,
+          state: 'pending',
+          nextAttemptAt: new Date('2026-06-01T01:00:00Z'),
+        });
+
+        const row = await repo.findById(id, projectA);
+        expect(row?.providerChargeMicroUsd).toBe(500);
+        expect(row?.providerBillingState).toBe('pending');
+      });
+
+      it('incrementAttempts: true bumps billing_attempts by exactly 1 per call', async () => {
+        // Read-modify-write in JS would lose increments between concurrent
+        // settle ticks; the repo does it in SQL. Two calls => exactly 2.
+        const id = await insertBillingRow({ provider: 'pika', externalId: 'pika-job-1' });
+        const nextAttemptAt = new Date('2026-06-01T01:00:00Z');
+
+        await repo.recordProviderCharge({
+          id,
+          state: 'pending',
+          nextAttemptAt,
+          incrementAttempts: true,
+        });
+        expect((await repo.findById(id, projectA))?.billingAttempts).toBe(1);
+
+        await repo.recordProviderCharge({
+          id,
+          state: 'pending',
+          nextAttemptAt,
+          incrementAttempts: true,
+        });
+        expect((await repo.findById(id, projectA))?.billingAttempts).toBe(2);
+      });
+
+      it('omitting incrementAttempts leaves billing_attempts unchanged', async () => {
+        // The route records the terminal-poll charge without consuming a
+        // retry budget — only the settle job pays into the ladder.
+        const id = await insertBillingRow({
+          provider: 'pika',
+          externalId: 'pika-job-1',
+          billingAttempts: 3,
+        });
+
+        await repo.recordProviderCharge({
+          id,
+          state: 'pending',
+          nextAttemptAt: new Date('2026-06-01T01:00:00Z'),
+        });
+        expect((await repo.findById(id, projectA))?.billingAttempts).toBe(3);
+
+        await repo.recordProviderCharge({
+          id,
+          state: 'pending',
+          nextAttemptAt: new Date('2026-06-01T02:00:00Z'),
+          incrementAttempts: false,
+        });
+        expect((await repo.findById(id, projectA))?.billingAttempts).toBe(3);
+      });
+
+      it('round-trips a value past int4 (bigint column, micro-USD ledger unit)', async () => {
+        // $9,000 = 9e9 micro-USD, well past int4's 2.1e9 ceiling. If the
+        // column (or the Drizzle mode) ever narrows to integer, this fails
+        // loudly instead of silently truncating a large invoice.
+        const id = await insertBillingRow({ provider: 'pika', externalId: 'pika-job-1' });
+
+        await repo.recordProviderCharge({
+          id,
+          state: 'settled',
+          microUsd: 9_000_000_000,
+          nextAttemptAt: null,
+        });
+
+        const row = await repo.findById(id, projectA);
+        expect(row?.providerChargeMicroUsd).toBe(9_000_000_000);
+        expect(typeof row?.providerChargeMicroUsd).toBe('number');
+      });
+
+      it('is a no-op for an unknown id (no row matches WHERE)', async () => {
+        await expect(
+          repo.recordProviderCharge({
+            id: toRequestId('44444444-4444-4444-4444-444444444444'),
+            state: 'settled',
+            microUsd: 10,
+            nextAttemptAt: null,
+          }),
+        ).resolves.toBeUndefined();
+      });
+    });
+
+    describe('findPendingProviderCharges', () => {
+      const DUE_EARLY = new Date('2026-06-01T01:00:00Z');
+      const DUE_MID = new Date('2026-06-01T02:00:00Z');
+      const DUE_LATE = new Date('2026-06-01T03:00:00Z');
+      const SWEEP_AT = new Date('2026-06-01T04:00:00Z');
+      const NOT_YET_DUE = new Date('2026-06-01T09:00:00Z');
+
+      /** A row that satisfies every filter — tests mutate one field at a time. */
+      function duePika(overrides: Parameters<typeof insertBillingRow>[0] = {}) {
+        return insertBillingRow({
+          provider: 'pika',
+          externalId: 'pika-job-1',
+          providerBillingState: 'pending',
+          billingNextAttemptAt: DUE_EARLY,
+          ...overrides,
+        });
+      }
+
+      it('returns only rows for the requested provider', async () => {
+        const pikaId = await duePika();
+        await insertBillingRow({
+          provider: 'fal',
+          externalId: 'fal-req-1',
+          providerBillingState: 'pending',
+          billingNextAttemptAt: DUE_EARLY,
+        });
+
+        const rows = await repo.findPendingProviderCharges({
+          provider: 'pika',
+          dueBefore: SWEEP_AT,
+          limit: 50,
+        });
+        expect(rows.map((r) => r.id)).toEqual([pikaId]);
+      });
+
+      it('excludes a row whose next attempt is in the FUTURE (backoff not elapsed)', async () => {
+        const dueId = await duePika();
+        await duePika({ externalId: 'pika-job-2', billingNextAttemptAt: NOT_YET_DUE });
+
+        const rows = await repo.findPendingProviderCharges({
+          provider: 'pika',
+          dueBefore: SWEEP_AT,
+          limit: 50,
+        });
+        expect(rows.map((r) => r.id)).toEqual([dueId]);
+      });
+
+      it('includes a row due exactly at dueBefore (boundary is inclusive)', async () => {
+        // `lte`, not `lt` — an exclusive bound would leave a row that came
+        // due on the tick boundary waiting a whole extra cycle.
+        const id = await duePika({ billingNextAttemptAt: SWEEP_AT });
+        const rows = await repo.findPendingProviderCharges({
+          provider: 'pika',
+          dueBefore: SWEEP_AT,
+          limit: 50,
+        });
+        expect(rows.map((r) => r.id)).toEqual([id]);
+      });
+
+      it('excludes a row with NULL billing_next_attempt_at (nothing owed)', async () => {
+        const dueId = await duePika();
+        await duePika({
+          externalId: 'pika-job-settled',
+          providerBillingState: 'settled',
+          billingNextAttemptAt: null,
+        });
+
+        const rows = await repo.findPendingProviderCharges({
+          provider: 'pika',
+          dueBefore: SWEEP_AT,
+          limit: 50,
+        });
+        expect(rows.map((r) => r.id)).toEqual([dueId]);
+      });
+
+      it('excludes an already billing-resolved row (billed_synced_at set)', async () => {
+        const dueId = await duePika();
+        await duePika({
+          externalId: 'pika-job-2',
+          billedSyncedAt: new Date('2026-06-01T00:30:00Z'),
+        });
+
+        const rows = await repo.findPendingProviderCharges({
+          provider: 'pika',
+          dueBefore: SWEEP_AT,
+          limit: 50,
+        });
+        expect(rows.map((r) => r.id)).toEqual([dueId]);
+      });
+
+      it('excludes a row with NULL external_id (nothing to re-read the charge by)', async () => {
+        const dueId = await duePika();
+        await duePika({ externalId: null });
+
+        const rows = await repo.findPendingProviderCharges({
+          provider: 'pika',
+          dueBefore: SWEEP_AT,
+          limit: 50,
+        });
+        expect(rows.map((r) => r.id)).toEqual([dueId]);
+      });
+
+      it('excludes non-terminal rows (the charge is not final yet)', async () => {
+        const dueId = await duePika();
+        await duePika({ externalId: 'pika-job-2', status: 'queued' });
+        await duePika({ externalId: 'pika-job-3', status: 'in_progress' });
+
+        const rows = await repo.findPendingProviderCharges({
+          provider: 'pika',
+          dueBefore: SWEEP_AT,
+          limit: 50,
+        });
+        expect(rows.map((r) => r.id)).toEqual([dueId]);
+      });
+
+      it('includes every terminal status (failed / timeout jobs can still be charged)', async () => {
+        const completedId = await duePika({ externalId: 'pika-job-1', status: 'completed' });
+        const failedId = await duePika({ externalId: 'pika-job-2', status: 'failed' });
+        const timeoutId = await duePika({ externalId: 'pika-job-3', status: 'timeout' });
+
+        const rows = await repo.findPendingProviderCharges({
+          provider: 'pika',
+          dueBefore: SWEEP_AT,
+          limit: 50,
+        });
+        expect(rows.map((r) => r.id).sort()).toEqual([completedId, failedId, timeoutId].sort());
+      });
+
+      it('orders by billing_next_attempt_at ASC and honours the limit', async () => {
+        // Oldest due first: under backlog the longest-overdue charge gets the
+        // slot, so no row starves behind fresher ones.
+        const lateId = await duePika({ externalId: 'pika-job-3', billingNextAttemptAt: DUE_LATE });
+        const earlyId = await duePika({ externalId: 'pika-job-1' });
+        const midId = await duePika({ externalId: 'pika-job-2', billingNextAttemptAt: DUE_MID });
+
+        const all = await repo.findPendingProviderCharges({
+          provider: 'pika',
+          dueBefore: SWEEP_AT,
+          limit: 50,
+        });
+        expect(all.map((r) => r.id)).toEqual([earlyId, midId, lateId]);
+
+        const capped = await repo.findPendingProviderCharges({
+          provider: 'pika',
+          dueBefore: SWEEP_AT,
+          limit: 2,
+        });
+        expect(capped.map((r) => r.id)).toEqual([earlyId, midId]);
+      });
+
+      it('joins project name and carries attempts + state through the projection', async () => {
+        // The settle job needs the project name for the per-project
+        // `request_events` row and the attempt count to pick the next backoff
+        // step — both must ride along, no N+1 follow-up SELECT.
+        const id = await duePika({
+          model: 'pika/v2/turbo',
+          billingAttempts: 4,
+          providerBillingState: 'unavailable',
+        });
+
+        const [row] = await repo.findPendingProviderCharges({
+          provider: 'pika',
+          dueBefore: SWEEP_AT,
+          limit: 50,
+        });
+
+        expect(row?.id).toBe(id);
+        expect(row?.projectId).toBe(projectA);
+        expect(row?.projectName).toBe('Project A');
+        expect(row?.externalId).toBe('pika-job-1');
+        expect(row?.model).toBe('pika/v2/turbo');
+        expect(row?.provider).toBe('pika');
+        expect(row?.statusUrl).toBe(validBase().statusUrl);
+        expect(row?.completedAt?.toISOString()).toBe(COMPLETED_AT.toISOString());
+        expect(row?.billingAttempts).toBe(4);
+        expect(row?.billingState).toBe('unavailable');
+        // Branded ids, same contract as findStaleInFlight.
+        expect(typeof row?.id).toBe('string');
+        expect(row?.id).toMatch(/^[0-9a-f-]{36}$/);
+      });
+
+      it('returns [] when nothing is due (settle sweep short-circuit)', async () => {
+        await duePika({ billingNextAttemptAt: NOT_YET_DUE });
+        const rows = await repo.findPendingProviderCharges({
+          provider: 'pika',
+          dueBefore: SWEEP_AT,
+          limit: 50,
+        });
+        expect(rows).toEqual([]);
+      });
+    });
+  });
 });

@@ -1,16 +1,18 @@
 import type { RequestId } from '@ai-gateway/shared';
 import type { AuthSource, ProjectSummary } from '../auth/types.js';
+import type { QueueProviderLabel } from '../providers/registry.js';
 import type { RequestStatus } from '../repositories/requests-repo.js';
 
 /**
  * Caller-facing input to `QueueService.submit`. The route handler
  * builds this from validated body + the authenticated context.
  *
- * Stage 5 supports only `provider: 'fal'`. A second provider value
- * (e.g. 'replicate') is a Stage post-MVP change that adds a second
- * branch in `QueueService.submit` for `apiKey` resolution. We use a
- * literal type rather than `string` so the type-checker enforces
- * exhaustiveness when that branch arrives.
+ * `provider` is the bounded `QueueProviderLabel` union rather than
+ * `string`, so the type-checker enforces exhaustiveness wherever a
+ * provider is switched on. Dispatch itself lives in `ProviderRegistry`
+ * (providers/registry.ts) — a label present in the type but absent from
+ * the registry means "valid provider, not enabled on this deployment"
+ * and surfaces as a 400, not a provider error.
  */
 export interface SubmitInput {
   /**
@@ -21,7 +23,7 @@ export interface SubmitInput {
    */
   readonly project: ProjectSummary;
   readonly authSource: AuthSource;
-  readonly provider: 'fal';
+  readonly provider: QueueProviderLabel;
   readonly model: string;
   /**
    * Pass-through payload for the model. Gateway is transparent
@@ -70,8 +72,13 @@ export interface GetResultOutput {
   readonly output: unknown;
 }
 
-/** Bounded set of provider labels we track in metrics. */
-export type ProviderLabel = 'fal';
+/**
+ * Bounded set of provider labels we track in metrics.
+ *
+ * Re-exported from `providers/registry.ts` so the metric label set and
+ * the dispatch key set can never drift apart.
+ */
+export type ProviderLabel = QueueProviderLabel;
 
 /**
  * Helper: is this status a terminal one (for emit-lock + metric purposes)?

@@ -1,3 +1,4 @@
+import { QUEUE_PROVIDER_LABELS } from '@ai-gateway/core';
 import type { ApiKeyService, JwtService, QueueService } from '@ai-gateway/core';
 import {
   AuthError,
@@ -6,6 +7,7 @@ import {
   ProviderAuthError,
   ProviderUnavailableError,
   TimeoutError,
+  ValidationError,
   toApiKeyId,
   toProjectId,
   toRequestId,
@@ -462,5 +464,278 @@ describe('POST /v1/queue/submit — response info-leak regression guard', () => 
     // bodies. Those are guarded in error.test.ts; we re-spot-check
     // the envelope shape here.
     expect(body.error.code).toBe('PROVIDER_AUTH_FAILED');
+  });
+});
+
+/**
+ * Multi-provider dispatch. The body schema moved from `z.literal('fal')`
+ * to `z.enum(QUEUE_PROVIDER_LABELS)`, so the route now admits every label
+ * core knows about and forwards it untouched. Two invariants are worth
+ * pinning here because both are easy to "helpfully" break later:
+ *
+ * 1. The route is provider-AGNOSTIC. It validates the label against the
+ *    enum and nothing else — not the model shape, not whether this
+ *    deployment actually has a binding for that label. Model allowlists
+ *    belong to the provider; enablement belongs to `ProviderRegistry`.
+ * 2. Being IN the enum is not the same as being ENABLED. A deployment
+ *    without PIKA_API_KEY has no `pika` binding, and `ProviderRegistry.get`
+ *    answers with a `ValidationError` → 400, deliberately not a 5xx.
+ */
+const PIKA_BODY = {
+  provider: 'pika',
+  model: 'pika/pika-2.5/image-to-video',
+  input: { image_url: 'https://example.test/cat.png', promptText: 'a cat, dancing' },
+};
+
+const ACCEPTED_RESULT = {
+  requestId: REQUEST_ID,
+  status: 'queued',
+  statusUrl: `/v1/queue/status/${REQUEST_ID}`,
+  resultUrl: `/v1/queue/result/${REQUEST_ID}`,
+};
+
+describe('POST /v1/queue/submit — provider enum (multi-provider dispatch)', () => {
+  let handles: AppHandles;
+
+  beforeEach(async () => {
+    handles = await setup();
+  });
+
+  afterEach(async () => {
+    await handles.app.close();
+  });
+
+  it("202 for provider='pika'; the label reaches the service verbatim", async () => {
+    handles.queueService.submit.mockResolvedValue(ACCEPTED_RESULT);
+
+    const res = await handles.app.inject({
+      method: 'POST',
+      url: '/v1/queue/submit',
+      headers: { authorization: 'Bearer eyJ-fake-jwt' },
+      payload: PIKA_BODY,
+    });
+
+    expect(res.statusCode).toBe(202);
+    expect(res.json()).toEqual({
+      request_id: REQUEST_ID,
+      status: 'queued',
+      status_url: `/v1/queue/status/${REQUEST_ID}`,
+      result_url: `/v1/queue/result/${REQUEST_ID}`,
+    });
+    expect(handles.queueService.submit).toHaveBeenCalledTimes(1);
+    expect(handles.queueService.submit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        project: JWT_CONTEXT.project,
+        authSource: 'jwt',
+        provider: 'pika',
+        model: 'pika/pika-2.5/image-to-video',
+        input: PIKA_BODY.input,
+      }),
+    );
+    // The route must not translate, normalize or default the label —
+    // it is the registry's map key AND a Prometheus/ClickHouse label.
+    expect(handles.queueService.submit.mock.calls[0]?.[0].provider).toBe('pika');
+  });
+
+  it("202 for provider='fal' with an unchanged call shape (regression guard)", async () => {
+    // The z.literal('fal') → z.enum widening must be purely additive:
+    // the fal path keeps the exact status code, DTO and service-call
+    // shape it had before pika existed.
+    handles.queueService.submit.mockResolvedValue(ACCEPTED_RESULT);
+
+    const res = await handles.app.inject({
+      method: 'POST',
+      url: '/v1/queue/submit',
+      headers: { authorization: 'Bearer eyJ-fake-jwt' },
+      payload: VALID_BODY,
+    });
+
+    expect(res.statusCode).toBe(202);
+    expect(handles.queueService.submit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        provider: 'fal',
+        model: 'fal-ai/flux/dev',
+        input: { prompt: 'a cat' },
+      }),
+    );
+    expect(handles.queueService.submit.mock.calls[0]?.[0]).not.toHaveProperty('signal');
+  });
+
+  it.each(QUEUE_PROVIDER_LABELS)(
+    'every QUEUE_PROVIDER_LABELS entry is accepted by the body schema: %s',
+    async (label) => {
+      // Table-driven off the core constant so adding a label there
+      // without teaching the route about it fails here rather than in
+      // production. The route accepting it says nothing about the
+      // deployment serving it — that is the registry's answer.
+      handles.queueService.submit.mockResolvedValue(ACCEPTED_RESULT);
+      const res = await handles.app.inject({
+        method: 'POST',
+        url: '/v1/queue/submit',
+        headers: { authorization: 'Bearer eyJ-fake-jwt' },
+        payload: { ...VALID_BODY, provider: label },
+      });
+      expect(res.statusCode).toBe(202);
+      expect(handles.queueService.submit).toHaveBeenCalledWith(
+        expect.objectContaining({ provider: label }),
+      );
+    },
+  );
+
+  it.each(['replicate', 'FAL', 'Pika', 'pika ', '', 'fal,pika'])(
+    '400 VALIDATION for unknown provider %j; the service is never reached',
+    async (bad) => {
+      // Case-sensitivity matters: 'FAL' must NOT be coerced. The label
+      // is a metric/column value — a second casing would silently split
+      // every dashboard series in two.
+      const res = await handles.app.inject({
+        method: 'POST',
+        url: '/v1/queue/submit',
+        headers: { authorization: 'Bearer eyJ-fake-jwt' },
+        payload: { ...VALID_BODY, provider: bad },
+      });
+      expect(res.statusCode).toBe(400);
+      expect(res.json().error.code).toBe('VALIDATION');
+      expect(handles.queueService.submit).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([undefined, null, 42, ['fal'], { name: 'fal' }])(
+    '400 VALIDATION when provider is a non-string %j',
+    async (bad) => {
+      const res = await handles.app.inject({
+        method: 'POST',
+        url: '/v1/queue/submit',
+        headers: { authorization: 'Bearer eyJ-fake-jwt' },
+        payload: { ...VALID_BODY, provider: bad },
+      });
+      expect(res.statusCode).toBe(400);
+      expect(res.json().error.code).toBe('VALIDATION');
+      expect(handles.queueService.submit).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(QUEUE_PROVIDER_LABELS)(
+    '.strict() still rejects an unknown top-level key for provider=%s',
+    async (label) => {
+      // The enum widening must not have relaxed strict mode: a client
+      // that puts its own config next to `input` gets a 400, never a
+      // silent drop.
+      const res = await handles.app.inject({
+        method: 'POST',
+        url: '/v1/queue/submit',
+        headers: { authorization: 'Bearer eyJ-fake-jwt' },
+        payload: { ...VALID_BODY, provider: label, webhook_url: 'https://example.test/hook' },
+      });
+      expect(res.statusCode).toBe(400);
+      expect(res.json().error.code).toBe('VALIDATION');
+      expect(handles.queueService.submit).not.toHaveBeenCalled();
+    },
+  );
+});
+
+describe('POST /v1/queue/submit — model is opaque to the route', () => {
+  let handles: AppHandles;
+
+  beforeEach(async () => {
+    handles = await setup();
+  });
+
+  afterEach(async () => {
+    await handles.app.close();
+  });
+
+  it.each(QUEUE_PROVIDER_LABELS)(
+    "forwards a pika-shaped model id verbatim for provider=%s (allowlist is the provider's job)",
+    async (label) => {
+      // 'pika/pika-2.5/image-to-video' is only meaningful to pika, and
+      // the route knows nothing about that. Cross-pairing it with fal
+      // must still reach the service untouched — fal answers with a real
+      // 422 diagnostic, which beats a generic 400 invented here.
+      handles.queueService.submit.mockResolvedValue(ACCEPTED_RESULT);
+      const res = await handles.app.inject({
+        method: 'POST',
+        url: '/v1/queue/submit',
+        headers: { authorization: 'Bearer eyJ-fake-jwt' },
+        payload: { provider: label, model: 'pika/pika-2.5/image-to-video', input: {} },
+      });
+      expect(res.statusCode).toBe(202);
+      expect(handles.queueService.submit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          provider: label,
+          model: 'pika/pika-2.5/image-to-video',
+        }),
+      );
+    },
+  );
+
+  it.each([
+    'fal-ai/flux/dev',
+    'pika/pika-2.5/image-to-video',
+    'not-an-allowlisted-model',
+    'a',
+    'vendor/model/function/with/extra/segments',
+    '  leading-and-trailing-space  ',
+  ])('forwards model %j untouched — no shape check, no trimming', async (model) => {
+    handles.queueService.submit.mockResolvedValue(ACCEPTED_RESULT);
+    const res = await handles.app.inject({
+      method: 'POST',
+      url: '/v1/queue/submit',
+      headers: { authorization: 'Bearer eyJ-fake-jwt' },
+      payload: { ...PIKA_BODY, model },
+    });
+    expect(res.statusCode).toBe(202);
+    expect(handles.queueService.submit).toHaveBeenCalledWith(expect.objectContaining({ model }));
+  });
+});
+
+describe('POST /v1/queue/submit — provider known but not enabled on this deployment', () => {
+  let handles: AppHandles;
+
+  afterEach(async () => {
+    await handles.app.close();
+  });
+
+  it("400 VALIDATION when the registry has no binding for 'pika' (no PIKA_API_KEY)", async () => {
+    // ProviderRegistry.get throws ValidationError, NOT a provider error:
+    // the client asked this deployment for something it does not serve.
+    // Retrying will not help and no upstream is unhealthy — so it must
+    // stay a 4xx and out of `gateway_submit_failed_total`, or a client
+    // typo pages the on-call about a perfectly healthy fal.
+    handles = await setup();
+    handles.queueService.submit.mockRejectedValue(
+      new ValidationError('provider "pika" is not enabled on this gateway (enabled: fal)'),
+    );
+
+    const res = await handles.app.inject({
+      method: 'POST',
+      url: '/v1/queue/submit',
+      headers: { authorization: 'Bearer eyJ-fake-jwt' },
+      payload: PIKA_BODY,
+    });
+
+    expect(res.statusCode).toBe(400);
+    const body = res.json();
+    expect(body.error.code).toBe('VALIDATION');
+    // Anti-regression pin on the status class itself: any 5xx here
+    // means someone re-typed the registry miss as a provider fault.
+    expect(res.statusCode).toBeLessThan(500);
+    expect(body.error.message).toContain('pika');
+  });
+
+  it('the not-enabled 400 uses the standard error envelope (code + message only)', async () => {
+    handles = await setup();
+    handles.queueService.submit.mockRejectedValue(
+      new ValidationError('provider "pika" is not enabled on this gateway (enabled: fal)'),
+    );
+    const res = await handles.app.inject({
+      method: 'POST',
+      url: '/v1/queue/submit',
+      headers: { authorization: 'Bearer eyJ-fake-jwt' },
+      payload: PIKA_BODY,
+    });
+    const body = res.json();
+    expect(Object.keys(body).sort()).toEqual(['error']);
+    expect(Object.keys(body.error).sort()).toEqual(['code', 'message']);
   });
 });

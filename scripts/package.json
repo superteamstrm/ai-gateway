@@ -10,6 +10,7 @@
     "migrate-clickhouse": "tsx --env-file-if-exists=../.env migrate-clickhouse.ts",
     "migrate-clickhouse:test": "tsx --env-file-if-exists=../.env migrate-clickhouse.ts --test",
     "sync-pricing-from-csv": "tsx --env-file-if-exists=../.env sync-pricing-from-csv.ts",
+    "sync-pika-routes": "tsx --env-file-if-exists=../.env sync-pika-routes.ts",
     "reconcile-enter-manual": "tsx --env-file-if-exists=../.env reconcile-enter-manual.ts"
   },
   "dependencies": {

@@ -179,4 +179,104 @@ describe('loadConfig', () => {
       expect(config.GIT_SHA).toBeUndefined();
     });
   });
+
+  describe('PIKA_API_KEY (opt-in second queue provider)', () => {
+    it('is undefined when unset, and its absence does NOT fail parsing', () => {
+      // Pika is opt-in exactly like chat's GEMINI_API_KEY: a fal-only
+      // deployment must boot with no pika env at all. If this ever
+      // becomes required, every existing deployment crash-loops.
+      const config = loadConfig(VALID);
+      expect(config.PIKA_API_KEY).toBeUndefined();
+      expect(() => loadConfig(VALID)).not.toThrow();
+    });
+
+    // Same class of bug as GIT_SHA's regression test above: a Compose
+    // `${PIKA_API_KEY:-}` substitution yields '' when the operator's
+    // shell doesn't set it. `.min(1).optional()` alone rejects '' —
+    // optional() only catches undefined — so without the preprocess the
+    // container crash-loops at boot on a var nobody meant to set.
+    it('empty string coerces to undefined, does not throw', () => {
+      const config = loadConfig({ ...VALID, PIKA_API_KEY: '' });
+      expect(config.PIKA_API_KEY).toBeUndefined();
+    });
+
+    it('a real value is preserved verbatim (sent as-is in the X-API-Key header)', () => {
+      const config = loadConfig({ ...VALID, PIKA_API_KEY: 'pk-live-AbC123_x/y+z=' });
+      expect(config.PIKA_API_KEY).toBe('pk-live-AbC123_x/y+z=');
+    });
+
+    it('does not disturb the mandatory fields when present', () => {
+      const config = loadConfig({ ...VALID, PIKA_API_KEY: 'pk-live-abc' });
+      expect(config.FAL_API_KEY).toBe(VALID.FAL_API_KEY);
+      expect(config.PIKA_BASE_URL).toBe('https://api.dev.pika.art');
+    });
+  });
+
+  describe('PIKA_BASE_URL', () => {
+    it("defaults to 'https://api.dev.pika.art' when unset", () => {
+      // The only host Pika's OpenAPI document declares. Pinned because
+      // a silent default change would point live traffic elsewhere.
+      const config = loadConfig(VALID);
+      expect(config.PIKA_BASE_URL).toBe('https://api.dev.pika.art');
+    });
+
+    it('default applies even when PIKA_API_KEY is set (no coupling between the two)', () => {
+      const config = loadConfig({ ...VALID, PIKA_API_KEY: 'pk-live-abc' });
+      expect(config.PIKA_BASE_URL).toBe('https://api.dev.pika.art');
+    });
+
+    it.each(['not-a-url', 'api.dev.pika.art', '/v1/generate', 'https://', 'http://?'])(
+      'rejects malformed PIKA_BASE_URL=%j at boot — no on-the-fly fallback',
+      (bad) => {
+        // CLAUDE.md §11.1: an invalid env value must kill the process at
+        // startup, never silently fall back to the default.
+        expect(() => loadConfig({ ...VALID, PIKA_BASE_URL: bad })).toThrow(ValidationError);
+      },
+    );
+
+    it("treats an explicitly-empty PIKA_BASE_URL='' as unset and applies the default", () => {
+      // Empty-string → undefined preprocess, matching PIKA_API_KEY /
+      // GEMINI_API_KEY / GIT_SHA. Without it `.default()` (which fires only
+      // on undefined) would never run and a blank `PIKA_BASE_URL=` line in
+      // .env would be a MALFORMED URL — turning a harmless empty assignment
+      // into a boot crash-loop. This is NOT the on-the-fly fallback §11.1
+      // forbids: '' carries no operator intent to express, whereas
+      // 'not-a-url' does and still fails loudly above.
+      expect(loadConfig({ ...VALID, PIKA_BASE_URL: '' }).PIKA_BASE_URL).toBe(
+        'https://api.dev.pika.art',
+      );
+    });
+
+    it('surrounding whitespace is accepted and kept verbatim (WHATWG URL trims it)', () => {
+      // Documenting, not endorsing: z.string().url() delegates to
+      // `new URL()`, which strips leading/trailing spaces before parsing —
+      // so ` https://host ` passes validation, and Zod then hands back the
+      // ORIGINAL string, spaces included. Harmless downstream (the
+      // provider's own `new URL()` trims again), but it means the config
+      // layer is not a whitespace normalizer. Pinned so a future `.trim()`
+      // is a deliberate change rather than a silent one.
+      const padded = ' https://api.dev.pika.art ';
+      expect(loadConfig({ ...VALID, PIKA_BASE_URL: padded }).PIKA_BASE_URL).toBe(padded);
+    });
+
+    it('names PIKA_BASE_URL in the failure message', () => {
+      try {
+        loadConfig({ ...VALID, PIKA_BASE_URL: 'not-a-url' });
+        expect.fail('expected throw');
+      } catch (err) {
+        expect(err).toBeInstanceOf(ValidationError);
+        expect((err as Error).message).toContain('PIKA_BASE_URL');
+      }
+    });
+
+    it.each([
+      'https://api.pika.art',
+      'https://api.dev.pika.art/',
+      'http://localhost:8080',
+      'https://pika.internal.example:8443/api',
+    ])('preserves a valid custom PIKA_BASE_URL=%j verbatim', (url) => {
+      const config = loadConfig({ ...VALID, PIKA_BASE_URL: url });
+      expect(config.PIKA_BASE_URL).toBe(url);
+    });
+  });
 });

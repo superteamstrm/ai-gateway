@@ -9,12 +9,14 @@ import {
   type RequestId,
   RequestTimedOutError,
   TooEarlyError,
+  ValidationError,
   toProjectId,
   toRequestId,
 } from '@ai-gateway/shared';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ProjectSummary } from '../auth/types.js';
 import type { RequestRow } from '../db/schema/requests.js';
+import { type ProviderBinding, ProviderRegistry } from '../providers/registry.js';
 import type { QueueProvider } from '../providers/types.js';
 import type { RequestsRepo } from '../repositories/requests-repo.js';
 import { QueueService } from './queue-service.js';
@@ -1101,5 +1103,470 @@ describe('QueueService — clock usage', () => {
     repo.updateStatusAndPolled.mockResolvedValue(true);
     await service.getStatus({ requestId: REQUEST_ID_BRANDED, project: makeProject() });
     expect(now).toHaveBeenCalledTimes(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Multi-provider dispatch (ProviderRegistry).
+//
+// Every describe above builds the service through the pre-registry
+// `{ provider, defaultFalApiKey }` shorthand — which is exactly what makes the
+// back-compat block below load-bearing: the day that shorthand stops resolving
+// `project.falApiKey ?? defaultFalApiKey`, all of them keep passing while
+// production bills the wrong fal account.
+// ---------------------------------------------------------------------------
+
+const PIKA_STATUS_URL = 'https://api.pika.art/generate/pika-req-1/status';
+const PIKA_RESPONSE_URL = 'https://api.pika.art/generate/pika-req-1';
+
+/** Provider text that echoes the prompt — must never reach analytics (§6.3). */
+const PROMPT_ECHOING_FAILURE = {
+  code: 'content_moderation',
+  message: 'blocked prompt: "a cat wearing a crown"',
+};
+
+/**
+ * Registry with the two binding shapes that matter: fal carries a per-project
+ * key override, Pika deliberately does NOT (registry.ts — widening
+ * ProjectSummary would cost a rolling-deploy cache-miss storm).
+ */
+function makeRegistry(bindings: { fal?: QueueProvider; pika?: QueueProvider }): ProviderRegistry {
+  const map = new Map<string, ProviderBinding>();
+  if (bindings.fal) {
+    map.set('fal', {
+      provider: bindings.fal,
+      defaultApiKey: 'env-fal-key',
+      resolveProjectKey: (project) => project.falApiKey,
+    });
+  }
+  if (bindings.pika) {
+    map.set('pika', { provider: bindings.pika, defaultApiKey: 'env-pika-key' });
+  }
+  return new ProviderRegistry(map);
+}
+
+/** `makeRepo()` plus the charge writer the inline-charge path calls. */
+function makeChargeRepo() {
+  return Object.assign(makeRepo(), { recordProviderCharge: vi.fn(async () => {}) });
+}
+
+/** Minimal pricing stub — enough for the RequestEvent producer to run. */
+function makePricing() {
+  return {
+    getPrice: vi.fn(async () => ({
+      provider: 'pika',
+      model: 'pika-2.2',
+      unit: 'second' as const,
+      unitPriceUsd: '0.01',
+    })),
+    calculateCost: vi.fn(() => ({
+      costUsd: '0.05',
+      isUnpriced: false as const,
+      errorReason: null,
+    })),
+  };
+}
+
+describe('QueueService — constructor forms', () => {
+  it('back-compat: {provider, defaultFalApiKey} still resolves project.falApiKey ?? defaultFalApiKey', async () => {
+    const provider = makeProvider();
+    const repo = makeRepo();
+    provider.submit.mockResolvedValue({
+      requestId: 'x',
+      statusUrl: STATUS_URL,
+      responseUrl: RESPONSE_URL,
+    });
+    repo.insert.mockResolvedValue(makeRow());
+    const service = new QueueService({
+      provider,
+      requestsRepo: repo,
+      defaultFalApiKey: 'env-default-key',
+      clock: fixedClock,
+    });
+
+    await service.submit({
+      project: makeProject({ falApiKey: null }),
+      authSource: 'jwt',
+      provider: 'fal',
+      model: 'fal-ai/flux/dev',
+      input: {},
+    });
+    expect(provider.submit).toHaveBeenLastCalledWith(
+      expect.objectContaining({ apiKey: 'env-default-key' }),
+    );
+
+    await service.submit({
+      project: makeProject({ falApiKey: 'project-key' }),
+      authSource: 'jwt',
+      provider: 'fal',
+      model: 'fal-ai/flux/dev',
+      input: {},
+    });
+    expect(provider.submit).toHaveBeenLastCalledWith(
+      expect.objectContaining({ apiKey: 'project-key' }),
+    );
+
+    // ...and the same shorthand still serves the poll path.
+    repo.findById.mockResolvedValue(makeRow({ status: 'in_progress' }));
+    provider.pollStatus.mockResolvedValue({ status: 'in_progress', metrics: {} });
+    repo.updateStatusAndPolled.mockResolvedValue(true);
+    await service.getStatus({
+      requestId: REQUEST_ID_BRANDED,
+      project: makeProject({ falApiKey: 'project-key' }),
+    });
+    expect(provider.pollStatus).toHaveBeenCalledWith(
+      expect.objectContaining({ apiKey: 'project-key' }),
+    );
+  });
+
+  it('throws ValidationError when neither `providers` nor the {provider, defaultFalApiKey} pair is supplied', () => {
+    const repo = makeRepo();
+    expect(() => new QueueService({ requestsRepo: repo, clock: fixedClock })).toThrow(
+      ValidationError,
+    );
+    // Half a pair is not a pair. A provider with no key would forward
+    // `undefined` upstream and surface as a 401 storm at runtime instead of
+    // failing at construction time.
+    expect(
+      () => new QueueService({ provider: makeProvider(), requestsRepo: repo, clock: fixedClock }),
+    ).toThrow(ValidationError);
+    expect(
+      () => new QueueService({ requestsRepo: repo, defaultFalApiKey: 'k', clock: fixedClock }),
+    ).toThrow(ValidationError);
+  });
+});
+
+describe('QueueService — multi-provider dispatch (registry)', () => {
+  let fal: ReturnType<typeof makeProvider>;
+  let pika: ReturnType<typeof makeProvider>;
+  let repo: ReturnType<typeof makeRepo>;
+  let metrics: { inc: ReturnType<typeof vi.fn>; observe: ReturnType<typeof vi.fn> };
+
+  beforeEach(() => {
+    fal = makeProvider();
+    pika = makeProvider();
+    repo = makeRepo();
+    metrics = { inc: vi.fn(), observe: vi.fn() };
+  });
+
+  function makeService(providers: ProviderRegistry): QueueService {
+    return new QueueService({
+      providers,
+      requestsRepo: repo,
+      clock: fixedClock,
+      metrics: metrics as unknown as Parameters<typeof QueueService>[0]['metrics'],
+    });
+  }
+
+  it('submit dispatches to the binding for the requested provider and never touches the other', async () => {
+    pika.submit.mockResolvedValue({
+      requestId: 'pika-req-1',
+      statusUrl: PIKA_STATUS_URL,
+      responseUrl: PIKA_RESPONSE_URL,
+    });
+    repo.insert.mockResolvedValue(makeRow({ provider: 'pika' }));
+
+    await makeService(makeRegistry({ fal, pika })).submit({
+      project: makeProject(),
+      authSource: 'jwt',
+      provider: 'pika',
+      model: 'pika-2.2',
+      input: { prompt: 'a cat' },
+    });
+
+    expect(pika.submit).toHaveBeenCalledWith({
+      apiKey: 'env-pika-key',
+      model: 'pika-2.2',
+      input: { prompt: 'a cat' },
+      signal: undefined,
+    });
+    expect(fal.submit).not.toHaveBeenCalled();
+    expect(repo.insert).toHaveBeenCalledWith(expect.objectContaining({ provider: 'pika' }));
+  });
+
+  it('submit for a provider NOT in the registry throws ValidationError and records NO metric', async () => {
+    // Dispatch happens BEFORE the try, so a client typo (or a deployment that
+    // simply does not enable Pika) is a 400 and stays out of
+    // gateway_submit_failed_total — that counter pages the on-call, and a
+    // healthy provider must not be blamed for a caller's mistake.
+    const service = makeService(makeRegistry({ fal }));
+
+    await expect(
+      service.submit({
+        project: makeProject(),
+        authSource: 'jwt',
+        provider: 'pika',
+        model: 'pika-2.2',
+        input: {},
+      }),
+    ).rejects.toBeInstanceOf(ValidationError);
+
+    expect(metrics.inc).not.toHaveBeenCalled();
+    expect(metrics.observe).not.toHaveBeenCalled();
+    expect(fal.submit).not.toHaveBeenCalled();
+    expect(repo.insert).not.toHaveBeenCalled();
+  });
+
+  it('getStatus dispatches on the ROW provider, not on anything the caller passes', async () => {
+    repo.findById.mockResolvedValue(
+      makeRow({ provider: 'pika', status: 'in_progress', statusUrl: PIKA_STATUS_URL }),
+    );
+    pika.pollStatus.mockResolvedValue({ status: 'in_progress', metrics: {} });
+    repo.updateStatusAndPolled.mockResolvedValue(true);
+
+    const result = await makeService(makeRegistry({ fal, pika })).getStatus({
+      requestId: REQUEST_ID_BRANDED,
+      project: makeProject(),
+    });
+
+    expect(pika.pollStatus).toHaveBeenCalledWith(
+      expect.objectContaining({ apiKey: 'env-pika-key', statusUrl: PIKA_STATUS_URL }),
+    );
+    expect(fal.pollStatus).not.toHaveBeenCalled();
+    expect(result.status).toBe('in_progress');
+  });
+
+  it('getResult dispatches on the ROW provider', async () => {
+    repo.findById.mockResolvedValue(
+      makeRow({ provider: 'pika', status: 'completed', responseUrl: PIKA_RESPONSE_URL }),
+    );
+    const payload = { video: { url: 'https://cdn.pika.art/v/abc.mp4' } };
+    pika.fetchResult.mockResolvedValue({ output: payload });
+
+    const result = await makeService(makeRegistry({ fal, pika })).getResult({
+      requestId: REQUEST_ID_BRANDED,
+      project: makeProject(),
+    });
+
+    expect(pika.fetchResult).toHaveBeenCalledWith(
+      expect.objectContaining({ apiKey: 'env-pika-key', responseUrl: PIKA_RESPONSE_URL }),
+    );
+    expect(fal.fetchResult).not.toHaveBeenCalled();
+    expect(result.output).toBe(payload);
+  });
+
+  it('per-provider key resolution: fal uses project.falApiKey, pika always uses its env default', async () => {
+    const project = makeProject({ falApiKey: 'project-fal-key' });
+    fal.submit.mockResolvedValue({
+      requestId: 'f',
+      statusUrl: STATUS_URL,
+      responseUrl: RESPONSE_URL,
+    });
+    pika.submit.mockResolvedValue({
+      requestId: 'p',
+      statusUrl: PIKA_STATUS_URL,
+      responseUrl: PIKA_RESPONSE_URL,
+    });
+    repo.insert.mockResolvedValue(makeRow());
+    const service = makeService(makeRegistry({ fal, pika }));
+
+    await service.submit({
+      project,
+      authSource: 'jwt',
+      provider: 'fal',
+      model: 'fal-ai/flux/dev',
+      input: {},
+    });
+    await service.submit({
+      project,
+      authSource: 'jwt',
+      provider: 'pika',
+      model: 'pika-2.2',
+      input: {},
+    });
+
+    expect(fal.submit).toHaveBeenCalledWith(expect.objectContaining({ apiKey: 'project-fal-key' }));
+    // The Pika binding has no resolveProjectKey — a fal credential must NEVER
+    // leak into a Pika request, whatever the project row carries.
+    expect(pika.submit).toHaveBeenCalledWith(expect.objectContaining({ apiKey: 'env-pika-key' }));
+  });
+});
+
+describe('QueueService.getStatus — provider failureCode threading (analytics)', () => {
+  let provider: ReturnType<typeof makeProvider>;
+  let repo: ReturnType<typeof makeChargeRepo>;
+  let statsBuffer: { emit: ReturnType<typeof vi.fn> };
+  let service: QueueService;
+
+  beforeEach(() => {
+    provider = makeProvider();
+    repo = makeChargeRepo();
+    statsBuffer = { emit: vi.fn(async (_event: Record<string, unknown>) => {}) };
+    service = new QueueService({
+      providers: makeRegistry({ pika: provider }),
+      requestsRepo: repo,
+      clock: fixedClock,
+      pricingService: makePricing() as unknown as Parameters<
+        typeof QueueService
+      >[0]['pricingService'],
+      statsBuffer: statsBuffer as unknown as Parameters<typeof QueueService>[0]['statsBuffer'],
+    });
+    repo.findById.mockResolvedValue(
+      makeRow({
+        provider: 'pika',
+        model: 'pika-2.2',
+        status: 'in_progress',
+        statusUrl: PIKA_STATUS_URL,
+        externalId: 'pika-req-1',
+      }),
+    );
+    repo.updateStatusAndPolled.mockResolvedValue(true);
+    repo.acquireMetricEmitLock.mockResolvedValue(true);
+  });
+
+  it('failed with a provider failure code → RequestEvent.errorCode is the code, errorMessage stays EMPTY', async () => {
+    provider.pollStatus.mockResolvedValue({
+      status: 'failed',
+      metrics: {},
+      failure: PROMPT_ECHOING_FAILURE,
+    });
+
+    await service.getStatus({ requestId: REQUEST_ID_BRANDED, project: makeProject() });
+
+    expect(statsBuffer.emit).toHaveBeenCalledTimes(1);
+    const event = statsBuffer.emit.mock.calls[0]?.[0];
+    expect(event).toMatchObject({
+      status: 'failed',
+      httpStatus: 502,
+      provider: 'pika',
+      falRequestId: 'pika-req-1',
+      errorCode: 'content_moderation',
+    });
+    // Both halves of the contract. The code makes the failure diagnosable;
+    // the message is provider-influenced text that can echo the prompt
+    // (CLAUDE.md §6.3) and must never be persisted — not in error_message,
+    // not smuggled into any other column.
+    expect(event?.errorMessage).toBe('');
+    expect(JSON.stringify(event)).not.toContain('a cat wearing a crown');
+  });
+
+  it('failed WITHOUT a failure code (fal — no error body on queue status) → errorCode is empty', async () => {
+    provider.pollStatus.mockResolvedValue({ status: 'failed', metrics: {} });
+
+    await service.getStatus({ requestId: REQUEST_ID_BRANDED, project: makeProject() });
+
+    expect(statsBuffer.emit).toHaveBeenCalledWith(
+      expect.objectContaining({ status: 'failed', errorCode: '', errorMessage: '' }),
+    );
+  });
+});
+
+describe('QueueService.getStatus — inline provider charge (Pika)', () => {
+  let provider: ReturnType<typeof makeProvider>;
+  let repo: ReturnType<typeof makeChargeRepo>;
+  let logger: ReturnType<typeof makeLogger>;
+  let service: QueueService;
+
+  beforeEach(() => {
+    provider = makeProvider();
+    repo = makeChargeRepo();
+    logger = makeLogger();
+    service = new QueueService({
+      providers: makeRegistry({ pika: provider }),
+      requestsRepo: repo,
+      clock: fixedClock,
+      logger,
+    });
+    repo.findById.mockResolvedValue(
+      makeRow({ provider: 'pika', status: 'in_progress', statusUrl: PIKA_STATUS_URL }),
+    );
+    repo.updateStatusAndPolled.mockResolvedValue(true);
+    repo.acquireMetricEmitLock.mockResolvedValue(true);
+  });
+
+  it('settled charge → persisted with its amount and NO retry (nextAttemptAt null)', async () => {
+    provider.pollStatus.mockResolvedValue({
+      status: 'completed',
+      metrics: {},
+      charge: { state: 'settled', microUsd: 42 },
+    });
+
+    await service.getStatus({ requestId: REQUEST_ID_BRANDED, project: makeProject() });
+
+    expect(repo.recordProviderCharge).toHaveBeenCalledWith({
+      id: REQUEST_ID_BRANDED,
+      state: 'settled',
+      microUsd: 42,
+      nextAttemptAt: null,
+    });
+  });
+
+  it('pending charge → retried ~1s out (Pika settles well under a second)', async () => {
+    provider.pollStatus.mockResolvedValue({
+      status: 'completed',
+      metrics: {},
+      charge: { state: 'pending' },
+    });
+
+    await service.getStatus({ requestId: REQUEST_ID_BRANDED, project: makeProject() });
+
+    expect(repo.recordProviderCharge).toHaveBeenCalledWith({
+      id: REQUEST_ID_BRANDED,
+      state: 'pending',
+      nextAttemptAt: new Date(FIXED_NOW.getTime() + 1_000),
+    });
+  });
+
+  it('unavailable charge → backed off ~30s (their billing read itself failed)', async () => {
+    provider.pollStatus.mockResolvedValue({
+      status: 'failed',
+      metrics: {},
+      charge: { state: 'unavailable' },
+    });
+
+    await service.getStatus({ requestId: REQUEST_ID_BRANDED, project: makeProject() });
+
+    expect(repo.recordProviderCharge).toHaveBeenCalledWith({
+      id: REQUEST_ID_BRANDED,
+      state: 'unavailable',
+      nextAttemptAt: new Date(FIXED_NOW.getTime() + 30_000),
+    });
+  });
+
+  it('provider reports no charge (fal) → recordProviderCharge is NOT called at all', async () => {
+    provider.pollStatus.mockResolvedValue({ status: 'completed', metrics: {} });
+
+    await service.getStatus({ requestId: REQUEST_ID_BRANDED, project: makeProject() });
+
+    expect(repo.recordProviderCharge).not.toHaveBeenCalled();
+  });
+
+  it('non-terminal poll → no charge write even if the provider volunteers one', async () => {
+    provider.pollStatus.mockResolvedValue({
+      status: 'in_progress',
+      metrics: {},
+      charge: { state: 'pending' },
+    });
+
+    await service.getStatus({ requestId: REQUEST_ID_BRANDED, project: makeProject() });
+
+    expect(repo.recordProviderCharge).not.toHaveBeenCalled();
+  });
+
+  it('a throwing recordProviderCharge is swallowed — the client still gets its status', async () => {
+    // Best-effort by design: the settle job re-reads the charge. A Postgres
+    // hiccup on a billing side-write must not turn a completed generation
+    // into a 5xx for the client.
+    repo.recordProviderCharge.mockRejectedValue(new Error('Postgres pool exhausted'));
+    provider.pollStatus.mockResolvedValue({
+      status: 'completed',
+      metrics: {},
+      charge: { state: 'settled', microUsd: 7 },
+    });
+
+    const result = await service.getStatus({
+      requestId: REQUEST_ID_BRANDED,
+      project: makeProject(),
+    });
+
+    expect(result.status).toBe('completed');
+    expect(logger.error).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: 'provider_charge_record_failed',
+        requestId: REQUEST_ID_BRANDED,
+        chargeState: 'settled',
+      }),
+      expect.stringContaining('provider charge'),
+    );
   });
 });

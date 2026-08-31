@@ -48,6 +48,25 @@ const ConfigSchema = z.object({
    */
   FAL_ADMIN_API_KEY: z.preprocess((v) => (v === '' ? undefined : v), z.string().min(1).optional()),
 
+  /**
+   * Pika API key. Empty/unset → the worker binds no `pika` provider, so
+   * the stale-jobs sweeper cannot poll Pika rows and `pika-billing-settle`
+   * is NOT scheduled. MUST mirror the gateway's PIKA_API_KEY: if the
+   * gateway accepts pika submits and the worker has no key, pika rows are
+   * swept as per-row errors and their charges are never settled.
+   */
+  PIKA_API_KEY: z.preprocess((v) => (v === '' ? undefined : v), z.string().min(1).optional()),
+
+  /**
+   * Pika API base URL. MUST match the gateway's PIKA_BASE_URL. Empty-string
+   * → undefined preprocess so a blank `PIKA_BASE_URL=` reads as "unset"
+   * rather than as a malformed URL that crash-loops the worker at boot.
+   */
+  PIKA_BASE_URL: z.preprocess(
+    (v) => (v === '' ? undefined : v),
+    z.string().url('PIKA_BASE_URL must be a valid URL').default('https://api.dev.pika.art'),
+  ),
+
   /** Postgres connection string. Reads in-flight requests, updates statuses. */
   POSTGRES_URL: z.string().url('POSTGRES_URL must be a valid URL'),
   /** Redis connection string. Source of the stats:buffer drained into ClickHouse. */
@@ -150,6 +169,17 @@ const ConfigSchema = z.object({
     .int()
     .positive()
     .default(WORKER_DEFAULTS.billingSyncIntervalMs),
+
+  /**
+   * Tick interval for `pika-billing-settle` — the deferred re-read of
+   * Pika charges that were `pending` / `unavailable` when the job went
+   * terminal. Only scheduled when PIKA_API_KEY is set.
+   */
+  WORKER_PIKA_SETTLE_INTERVAL_MS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(WORKER_DEFAULTS.pikaSettleIntervalMs),
 
   /**
    * TCP port for the Prometheus `/metrics` scrape target (Stage 11

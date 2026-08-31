@@ -8,7 +8,10 @@ import {
   type Logger,
   type MetricsRecorder,
   type MetricsRegistry,
+  PikaQueueProvider,
   PricingService,
+  type ProviderBinding,
+  ProviderRegistry,
   QueueService,
   RateLimitService,
   type SentryHandle,
@@ -149,8 +152,44 @@ export function buildAppFromConfig(config: Config): BuiltApp {
   const jwtService = new JwtService({ redis, projectsRepo });
   const apiKeyService = new ApiKeyService({ apiKeysRepo, redis });
 
-  // Provider gets metrics so `provider_retry_*` lands in Prometheus.
+  // Providers get metrics so `provider_retry_*` lands in Prometheus.
   const provider = new FalQueueProvider({ logger, metrics });
+
+  // Provider registry — fal is always bound; pika is opt-in via
+  // PIKA_API_KEY, exactly like chat is opt-in via GEMINI_API_KEY. A
+  // `provider: 'pika'` submit against a deployment without the key gets a
+  // 400 naming the enabled providers, NOT a 5xx: the client asked for
+  // something this deployment does not serve, and that must not page the
+  // on-call about a healthy provider.
+  const providerBindings = new Map<string, ProviderBinding>([
+    [
+      'fal',
+      {
+        provider,
+        defaultApiKey: config.FAL_API_KEY,
+        // Per-project fal accounts are load-bearing (billing is
+        // account-scoped). Pika has no equivalent yet — see
+        // ProviderRegistry's JSDoc for why widening ProjectSummary is
+        // deliberately deferred.
+        resolveProjectKey: (project) => project.falApiKey,
+      },
+    ],
+  ]);
+  if (config.PIKA_API_KEY) {
+    providerBindings.set('pika', {
+      provider: new PikaQueueProvider({
+        baseUrl: config.PIKA_BASE_URL,
+        logger,
+        metrics,
+      }),
+      defaultApiKey: config.PIKA_API_KEY,
+    });
+  }
+  const providers = new ProviderRegistry(providerBindings);
+  logger.info(
+    { enabledProviders: providers.enabled(), pikaBaseUrl: config.PIKA_BASE_URL },
+    'queue provider registry built',
+  );
 
   // Per-request analytics: PricingService computes cost from the
   // provider's inference time + the pricing table; StatsBuffer pushes
@@ -166,9 +205,8 @@ export function buildAppFromConfig(config: Config): BuiltApp {
   const statsBuffer = new StatsBuffer({ redis, metrics });
 
   const queueService = new QueueService({
-    provider,
+    providers,
     requestsRepo,
-    defaultFalApiKey: config.FAL_API_KEY,
     clock: systemClock,
     metrics,
     pricingService,

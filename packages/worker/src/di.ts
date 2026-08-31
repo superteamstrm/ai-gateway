@@ -10,8 +10,12 @@ import {
   type Logger,
   type MetricsRecorder,
   type MetricsRegistry,
+  PikaBillingSettleJob,
+  PikaQueueProvider,
   PollStaleJobsJob,
   PricingService,
+  type ProviderBinding,
+  ProviderRegistry,
   type RedisClient,
   Scheduler,
   type SentryHandle,
@@ -156,6 +160,32 @@ export function buildWorkerDeps(config: WorkerConfig): WorkerDeps {
 
   const provider = new FalQueueProvider({ logger, metrics });
 
+  // Provider registry — mirrors the gateway's. The sweeper polls rows for
+  // WHICHEVER provider submitted them, so a worker missing a binding the
+  // gateway has would turn every such row into a per-row sweeper error.
+  const providerBindings = new Map<string, ProviderBinding>([
+    [
+      'fal',
+      {
+        provider,
+        defaultApiKey: config.FAL_API_KEY,
+        resolveProjectKey: (project) => project.falApiKey,
+      },
+    ],
+  ]);
+  if (config.PIKA_API_KEY) {
+    providerBindings.set('pika', {
+      provider: new PikaQueueProvider({
+        baseUrl: config.PIKA_BASE_URL,
+        logger,
+        metrics,
+      }),
+      defaultApiKey: config.PIKA_API_KEY,
+    });
+  }
+  const providers = new ProviderRegistry(providerBindings);
+  logger.info({ enabledProviders: providers.enabled() }, 'worker provider registry built');
+
   // Analytics producer for the sweeper (TODO #50): records a per-project
   // `request_events` row for requests a client never polled to
   // completion. Pushes to the SAME Redis `stats:buffer` the flush-stats
@@ -170,8 +200,7 @@ export function buildWorkerDeps(config: WorkerConfig): WorkerDeps {
 
   const pollStaleJobsJob = new PollStaleJobsJob({
     requestsRepo,
-    provider,
-    defaultFalApiKey: config.FAL_API_KEY,
+    providers,
     clock: systemClock,
     logger,
     metrics,
@@ -210,6 +239,26 @@ export function buildWorkerDeps(config: WorkerConfig): WorkerDeps {
     });
   } else {
     logger.info('billing-sync NOT scheduled — FAL_ADMIN_API_KEY is unset');
+  }
+
+  // pika-billing-settle is opt-in on PIKA_API_KEY. It only re-reads
+  // charges Pika reported as not-yet-durable — the common case is already
+  // captured inline on the terminal poll, so most ticks are no-op skips.
+  if (config.PIKA_API_KEY) {
+    const pikaSettleJob = new PikaBillingSettleJob({
+      requestsRepo,
+      billingRepo: createRequestBillingRepo({ clickhouse: clickhouse.client }),
+      providers,
+      clock: systemClock,
+      logger,
+      metrics,
+    });
+    scheduledJobs.push({
+      job: pikaSettleJob,
+      intervalMs: config.WORKER_PIKA_SETTLE_INTERVAL_MS,
+    });
+  } else {
+    logger.info('pika-billing-settle NOT scheduled — PIKA_API_KEY is unset');
   }
 
   return {

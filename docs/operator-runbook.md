@@ -851,6 +851,128 @@ Recipes live in `docs/server-setup.md §11.6`:
 |---|---|---|---|---|---|
 | _first entry will land on the 1st of the month after pilot launch_ | | | | | |
 
+## Errors
+
+Alert anchor target for `gateway_submit_failure_any`,
+`gateway_chat_failure_any` and `pika_charge_abandoned`.
+
+### `gateway_submit_failed_total{provider, reason}`
+
+A submit that failed BEFORE a `requests` row existed, so it is invisible in
+`gateway_requests_total`. `reason` carries the provider's own error type when
+available (fal `error_type`, pika `ModelErrorCode`), else our `AppError` code,
+else `ORPHAN` / `UNKNOWN`.
+
+| reason | Meaning | Action |
+|---|---|---|
+| `PROVIDER_AUTH_FAILED` | The provider rejected our key | fal: check `FAL_API_KEY` / `projects.fal_api_key`. pika: check `PIKA_API_KEY`. |
+| `insufficient_balance`, `cycle_limit_exceeded` | Pika account cannot pay | Top up. Every pika submit fails until then. |
+| `admission_suspended` | Pika stopped the account administratively | Not a balance problem — contact Pika. |
+| `membership_required` | Model needs a plan we do not have | Subscribe, or stop routing to that model. |
+| `PROVIDER_UNAVAILABLE`, `TIMEOUT` | Upstream down or slow | Check the provider status page; usually self-resolving. |
+| `ORPHAN` | Provider accepted the job but our INSERT failed | Real money spent on an untracked job. Grep `event: 'orphan_request'`. TODO #15. |
+
+**Not counted here:** asking for a provider this deployment does not serve
+(e.g. `provider: 'pika'` with no `PIKA_API_KEY`). That is a 400 raised before
+the provider call, on purpose — a client typo must not page the on-call about
+a provider that is perfectly healthy. It appears as a 400 in the access log,
+not in this counter.
+
+### `pika_charge_abandoned`
+
+`pika-billing-settle` gave up re-reading a Pika charge that never became
+durable. **This is real spend we failed to record** — the job ran and Pika
+billed us, but no `request_billing` row exists, so per-project cost is
+understated.
+
+```bash
+# On the host — find the abandoned rows:
+docker compose logs worker | grep pika_charge_abandoned
+```
+
+Each line carries `requestId`, `externalId` (Pika's job id), `projectId`,
+`attempts` and `lastState`. Read the charge by hand and reconcile:
+
+```bash
+curl -s -H "X-API-Key: $PIKA_API_KEY" \
+  "https://api.dev.pika.art/v1/media/jobs/<externalId>" | jq .billing
+```
+
+Pika documents `pending` as clearing in well under a second and never
+persisting past ~10 minutes. Repeated firing means their billing plane is
+degraded — contact Pika.
+
+### Provider error taxonomies
+
+- fal — `docs/fal-api-notes.md`
+- Pika — `docs/pika-api-notes.md`. Note the trap: a FAILED Pika job can
+  arrive with HTTP 200, 403, 429 or 503. The body shape, not the status
+  code, decides whether a durable job exists.
+
+## Latency
+
+Alert anchor target for `gateway_p95_latency_high`.
+
+`gateway_request_duration_seconds` measures wall time from `created_at` to
+the terminal transition WE observed. It includes time the job sat in the
+provider's queue and time between the job finishing and a client polling —
+it is NOT provider inference time.
+
+1. Split by `provider` and `model` first. A single slow model is a provider
+   capacity issue, not ours.
+2. Compare against `runtime_s` (pika) / `inference_time` (fal) in
+   `request_events`. If OUR duration is much larger, the gap is polling
+   latency, and the `poll-stale-jobs` interval is the lever.
+3. Video models are inherently minutes-long. A pika video endpoint at a p95
+   that would be alarming for fal image generation is normal — the current
+   threshold was calibrated on image traffic and will likely need a
+   per-provider split before pika video volume grows.
+
+## Worker state
+
+Alert anchor target for `pika_settle_backlog` and the worker job alerts.
+
+### Scheduled jobs and their gates
+
+| Job | Interval | Scheduled only when |
+|---|---|---|
+| `flush-stats` | 5s | always |
+| `poll-stale-jobs` | 5min | always |
+| `billing-sync` | 5min | `FAL_ADMIN_API_KEY` set |
+| `pika-billing-settle` | 60s | `PIKA_API_KEY` set |
+
+On boot the worker logs `enabledProviders` and one line per unscheduled job
+naming the missing env var. Check that first:
+
+```bash
+docker compose logs worker | grep -E "provider registry|NOT scheduled"
+```
+
+### `pika_settle_backlog`
+
+Deferred:settled ratio above 5:1 for 15 minutes. Pika's billing read is
+failing (`billing.state = unavailable`) or charges are stuck `pending`.
+Rows will start being **abandoned — and their spend lost** — once they
+exhaust the retry ladder (20 attempts). Escalate to Pika before that
+happens: after abandonment the only recovery is reading the charge back by
+job id, by hand.
+
+### The single-worker invariant
+
+`poll-stale-jobs` and `pika-billing-settle` both assume exactly ONE worker
+replica (TODO #27 — no distributed lock). Two replicas double-poll the
+provider and race on the same rows. Scale the gateway freely; never scale
+the worker.
+
+### Provider key symmetry
+
+`PIKA_API_KEY` must be set on BOTH gateway and worker (they share `.env`, so
+one line does it). Gateway-only means pika submits are accepted but the
+sweeper cannot poll them — those rows surface as
+`worker_poll_stale_outcomes_total{outcome="error"}` and their charges are
+never settled.
+
+
 ## Cross-references
 
 - `ARCHITECTURE.md` §8.1 — pricing manual workflow design
@@ -858,6 +980,10 @@ Recipes live in `docs/server-setup.md §11.6`:
 - `ARCHITECTURE.md` §6.6 — `/v1/stats/me` contract + cache design
 - `docs/fal-api-notes.md` — fal API surface notes including the
   Stage 9 C4 "pricing/usage API doesn't exist" discovery
+  (superseded: fal shipped billing-events, see TODO #40)
+- `docs/pika-api-notes.md` — Pika API surface, the route allowlist, the
+  inline-charge billing model, and the open questions (dev-vs-prod host,
+  `/billing` auth, fal-URL acceptance, watermark defaults)
 - `docs/integration-lessons.md` Lesson 5 — Stage 9 pivot
   decisions
 - `TODO.md` #40 — "fal Pricing/Usage API когда появится"

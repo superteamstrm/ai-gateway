@@ -8,13 +8,15 @@ import {
   type RequestId,
   RequestTimedOutError,
   TooEarlyError,
+  ValidationError,
   toRequestId,
 } from '@ai-gateway/shared';
 import type { Logger } from '../observability/logger.js';
 import { noopMetricsRecorder } from '../observability/metrics/noop.js';
 import type { MetricsRecorder } from '../observability/metrics/recorder.js';
 import type { PricingService } from '../pricing/pricing-service.js';
-import type { QueueProvider } from '../providers/types.js';
+import { type ProviderRegistry, createFalOnlyRegistry } from '../providers/registry.js';
+import type { QueueProvider, QueueStatusResult } from '../providers/types.js';
 import type { RequestsRepo } from '../repositories/requests-repo.js';
 import type { RequestEvent } from '../stats/types.js';
 import { type RequestEventEmitter, emitTerminalMetricsIfFirst } from './terminal-metrics.js';
@@ -29,13 +31,23 @@ import {
 } from './types.js';
 
 export interface QueueServiceOptions {
-  readonly provider: QueueProvider;
+  /**
+   * Multi-provider dispatch table. Preferred over the `provider` /
+   * `defaultFalApiKey` pair below, which is kept so the pre-registry
+   * construction (and every existing unit test) still compiles.
+   * Exactly one of `providers` or `provider` + `defaultFalApiKey`
+   * must be supplied.
+   */
+  readonly providers?: ProviderRegistry;
+  /** @deprecated Supply `providers` instead. fal-only shorthand. */
+  readonly provider?: QueueProvider;
   readonly requestsRepo: RequestsRepo;
   /**
-   * Default fal.ai API key from `config.FAL_API_KEY` (mandatory env).
-   * Used when the project doesn't carry its own `falApiKey` override.
+   * @deprecated Supply `providers` instead.
+   * Default fal.ai API key from `config.FAL_API_KEY`. Used when the
+   * project doesn't carry its own `falApiKey` override.
    */
-  readonly defaultFalApiKey: string;
+  readonly defaultFalApiKey?: string;
   readonly clock: Clock;
   readonly logger?: Logger;
   /**
@@ -71,9 +83,8 @@ export interface QueueServiceOptions {
  * already-resolved key.
  */
 export class QueueService {
-  private readonly provider: QueueProvider;
+  private readonly providers: ProviderRegistry;
   private readonly requestsRepo: RequestsRepo;
-  private readonly defaultFalApiKey: string;
   private readonly clock: Clock;
   private readonly logger: Logger | undefined;
   // Reserved for S9 — emit-lock + counter/histogram wiring. Stored now
@@ -84,9 +95,16 @@ export class QueueService {
   private readonly statsBuffer: RequestEventEmitter | undefined;
 
   constructor(options: QueueServiceOptions) {
-    this.provider = options.provider;
+    if (options.providers) {
+      this.providers = options.providers;
+    } else if (options.provider && options.defaultFalApiKey) {
+      this.providers = createFalOnlyRegistry(options.provider, options.defaultFalApiKey);
+    } else {
+      throw new ValidationError(
+        'QueueService: supply either `providers` or both `provider` and `defaultFalApiKey`',
+      );
+    }
     this.requestsRepo = options.requestsRepo;
-    this.defaultFalApiKey = options.defaultFalApiKey;
     this.clock = options.clock;
     this.logger = options.logger;
     this.metrics = options.metrics ?? noopMetricsRecorder;
@@ -106,11 +124,15 @@ export class QueueService {
    * simpler version first.
    */
   async submit(input: SubmitInput): Promise<SubmitOutput> {
-    const apiKey = this.resolveApiKey(input.project);
+    // Dispatch BEFORE the try: an unknown / not-enabled provider is a
+    // 400 for the caller, not an upstream failure, and must not land in
+    // `gateway_submit_failed_total` (which pages the on-call).
+    const binding = this.providers.get(input.provider);
+    const apiKey = this.providers.resolveApiKey(input.provider, input.project);
 
     let upstream: Awaited<ReturnType<QueueProvider['submit']>>;
     try {
-      upstream = await this.provider.submit({
+      upstream = await binding.provider.submit({
         apiKey,
         model: input.model,
         input: input.input,
@@ -284,9 +306,12 @@ export class QueueService {
       return this.toStatusDto(input.requestId, row.status);
     }
 
-    // Non-terminal: sync-poll upstream.
-    const apiKey = this.resolveApiKey(input.project);
-    const upstream = await this.provider.pollStatus({
+    // Non-terminal: sync-poll upstream. Dispatch on the ROW's provider —
+    // the request was submitted to whichever provider the row records,
+    // regardless of what the caller is submitting to now.
+    const binding = this.providers.get(row.provider);
+    const apiKey = this.providers.resolveApiKey(row.provider, input.project);
+    const upstream = await binding.provider.pollStatus({
       apiKey,
       statusUrl: row.statusUrl,
       signal: input.signal,
@@ -361,10 +386,68 @@ export class QueueService {
         projectName: input.project.name,
         falRequestId: row.externalId ?? '',
         inferenceTimeSec: upstream.metrics.inferenceTimeSec,
+        failureCode: upstream.failure?.code,
       });
+
+      // Providers that report their own authoritative charge inline
+      // (Pika) hand it to us on this very poll. Persist it so the
+      // worker's settle job can move it into ClickHouse
+      // `request_billing` — the gateway has no ClickHouse writer and
+      // must not grow one on a client-facing path.
+      await this.recordProviderCharge(input.requestId, upstream.charge);
     }
 
     return this.toStatusDto(input.requestId, upstream.status);
+  }
+
+  /**
+   * Persists a provider-reported inline charge observed on the terminal
+   * poll (Pika). No-op when the provider reports none (fal).
+   *
+   * Deliberately writes only to Postgres. The authoritative ClickHouse
+   * `request_billing` row is written by the WORKER's settle job: the
+   * gateway has no ClickHouse writer (its CH client is a readiness
+   * probe), and adding a synchronous CH insert to `/v1/queue/status`
+   * would put a second datastore on a client-facing path — exactly what
+   * the Redis-buffer → worker-drain stats pipeline exists to avoid.
+   *
+   * Best-effort: a failure here must not fail the client's status call.
+   * The row simply keeps `billing_next_attempt_at` from a previous pass
+   * (or none), and the settle job's own scan is the backstop.
+   *
+   * Retry cadence follows Pika's documented guidance: `pending` is
+   * usually durable in well under a second, `unavailable` means their
+   * billing read failed and asks for >= 30s.
+   */
+  private async recordProviderCharge(
+    requestId: RequestId,
+    charge: QueueStatusResult['charge'],
+  ): Promise<void> {
+    if (!charge) return;
+    try {
+      const now = this.clock.now();
+      const nextAttemptAt =
+        charge.state === 'settled'
+          ? null
+          : new Date(now.getTime() + (charge.state === 'pending' ? 1_000 : 30_000));
+      await this.requestsRepo.recordProviderCharge({
+        id: requestId,
+        state: charge.state,
+        ...(charge.microUsd !== undefined ? { microUsd: charge.microUsd } : {}),
+        nextAttemptAt,
+      });
+    } catch (err) {
+      this.logger?.error(
+        {
+          event: 'provider_charge_record_failed',
+          requestId,
+          chargeState: charge.state,
+          err,
+          cause: err,
+        },
+        'queue getStatus: failed to persist provider charge (settle job will retry)',
+      );
+    }
   }
 
   /**
@@ -389,6 +472,7 @@ export class QueueService {
     readonly projectName: string;
     readonly falRequestId: string;
     readonly inferenceTimeSec: string | undefined;
+    readonly failureCode: string | undefined;
   }): Promise<void> {
     await emitTerminalMetricsIfFirst({
       repo: this.requestsRepo,
@@ -413,6 +497,7 @@ export class QueueService {
               endpoint: '/v1/queue/submit',
               falRequestId: args.falRequestId,
               inferenceTimeSec: args.inferenceTimeSec,
+              failureCode: args.failureCode,
               logger: this.logger,
             },
           }
@@ -456,10 +541,11 @@ export class QueueService {
       throw new RequestTimedOutError(`Request ${input.requestId} timed out; no result available`);
     }
 
-    const apiKey = this.resolveApiKey(input.project);
+    const binding = this.providers.get(row.provider);
+    const apiKey = this.providers.resolveApiKey(row.provider, input.project);
     let upstream: Awaited<ReturnType<QueueProvider['fetchResult']>>;
     try {
-      upstream = await this.provider.fetchResult({
+      upstream = await binding.provider.fetchResult({
         apiKey,
         responseUrl: row.responseUrl,
         signal: input.signal,
@@ -557,15 +643,6 @@ export class QueueService {
         'getResult: failed to persist empty-result history row (analytics best-effort; request unaffected)',
       );
     }
-  }
-
-  /**
-   * Resolves the per-call provider API key. Per-project override wins;
-   * otherwise the env default loaded by `config.FAL_API_KEY`
-   * (mandatory in `gateway/config.ts` since S1).
-   */
-  protected resolveApiKey(project: { readonly falApiKey: string | null }): string {
-    return project.falApiKey ?? this.defaultFalApiKey;
   }
 
   private toStatusDto(requestId: RequestId, status: GetStatusOutput['status']): GetStatusOutput {

@@ -9,17 +9,32 @@ import { toClickHouseTimestamp } from '../clickhouse/timestamp.js';
  * so a re-sync of the same request overwrites rather than double-counts.
  */
 export interface RequestBillingRow {
+  /**
+   * The PROVIDER's request id — `requests.external_id`. Named `fal*`
+   * for historical reasons only; see migrations/clickhouse/0004 for why
+   * the column is not renamed.
+   */
   readonly falRequestId: string;
   readonly projectId: string;
   readonly projectName: string;
   readonly endpoint: string;
-  /** Decimal string — fal's exact USD cost (`nano / 1e9`). */
+  /** Decimal string — the provider's exact USD charge. */
   readonly falCostUsd: string;
   readonly outputUnits: number | null;
   readonly unitPrice: number | null;
   readonly percentDiscount: number | null;
-  /** ISO timestamp fal recorded the billing event at. */
+  /** ISO timestamp the charge was recorded at by the provider. */
   readonly billedAt: string;
+  /**
+   * Which provider this charge belongs to. Optional so existing fal
+   * call sites are unchanged; the column DEFAULTs to 'fal'.
+   */
+  readonly provider?: string;
+  /**
+   * How the charge was obtained: `fal_billing_events` (fal platform API)
+   * or `pika_inline` (the job envelope's `billing.charge_micro_usd`).
+   */
+  readonly chargeSource?: string;
 }
 
 export interface RequestBillingRepo {
@@ -48,6 +63,8 @@ export function createRequestBillingRepo(options: RequestBillingRepoOptions): Re
             unit_price: r.unitPrice,
             percent_discount: r.percentDiscount,
             billed_ts: toClickHouseTimestamp(r.billedAt),
+            provider: r.provider ?? 'fal',
+            charge_source: r.chargeSource ?? 'fal_billing_events',
           })),
           format: 'JSONEachRow',
         });

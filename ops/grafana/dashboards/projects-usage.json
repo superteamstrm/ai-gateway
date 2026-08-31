@@ -38,7 +38,7 @@
       },
       "options": {
         "mode": "markdown",
-        "content": "`spend_usd` is **our estimate** from the `pricing` table (operator CSV import via `pnpm sync:pricing-from-csv`), stamped per request \u2014 NOT a charge returned by fal. If pricing isn't loaded, `cost_usd` is NULL and rows show up under `unpriced` — but ONLY while fal also hasn't billed them: once billing-sync writes the request's exact cost to `request_billing`, it stops counting as unpriced (the real cost is known, just not in `cost_usd`). So `unpriced` = neither our table nor fal gave a price.\n\n`actual_spend_usd` is **fal's exact per-request charge**, pulled by the worker's `billing-sync` job (fal billing-events API \u2192 ClickHouse `request_billing`, TODO #40). It is blank when `FAL_ADMIN_API_KEY` isn't configured, or while fal hasn't billed a request yet (sync runs ~5 min after completion). fal's invoice is also reconciled globally via `pnpm reconcile:enter-manual`. Range = the dashboard time picker (top-right)."
+        "content": "`spend_usd` is **our estimate** from the `pricing` table (operator CSV import via `pnpm sync:pricing-from-csv`), stamped per request \u2014 NOT a charge returned by a provider. In practice the CSV only carries Gemini chat rows, so queue requests are normally unpriced here. Rows count as `unpriced` ONLY while the provider also hasn't billed them: once the provider's exact cost lands in `request_billing`, they stop counting as unpriced (the real cost is known, just not in `cost_usd`). So `unpriced` = neither our table nor the provider gave a price.\n\n`actual_spend_usd` is **the provider's own exact per-request charge**, split by provider:\n\n- **fal** \u2014 pulled by the worker's `billing-sync` job from fal's billing-events API (needs `FAL_ADMIN_API_KEY`; runs ~5 min after completion).\n- **pika** \u2014 reported inline on the terminal job poll we already make, and written by `pika-billing-settle` (needs `PIKA_API_KEY`). Charges Pika reports as `pending` / `unavailable` are re-read until durable; ones that never settle fire the `pika_charge_abandoned` alert and are **missing spend**, not zero spend.\n\nInvoices are reconciled globally via `pnpm reconcile:enter-manual`. Range = the dashboard time picker (top-right)."
       }
     },
     {
@@ -254,8 +254,8 @@
     {
       "id": 5,
       "type": "timeseries",
-      "title": "Actual fal spend over time (by project)",
-      "description": "Sum of fal's billed cost (request_billing) bucketed over the range, one series per project. Empty until billing-sync has run (needs FAL_ADMIN_API_KEY).",
+      "title": "Actual provider spend over time (by project & provider)",
+      "description": "Sum of the PROVIDER's own billed charge (request_billing) bucketed over the range, one series per project+provider. `fal_cost_usd` is a misnomer \u2014 it holds whichever provider's charge the row carries (see migrations/clickhouse/0004). fal rows arrive via billing-sync (needs FAL_ADMIN_API_KEY); pika rows arrive inline on the terminal job poll via pika-billing-settle (needs PIKA_API_KEY). Split by provider so pika video spend can never be read as fal spend.",
       "gridPos": {
         "h": 9,
         "w": 24,
@@ -276,7 +276,7 @@
           "editorType": "sql",
           "queryType": "timeseries",
           "format": 0,
-          "rawSql": "SELECT $__timeInterval(billed_ts) AS time, project_name AS project, round(sum(fal_cost_usd), 6) AS actual_spend_usd FROM request_billing FINAL WHERE $__timeFilter(billed_ts) GROUP BY time, project ORDER BY time"
+          "rawSql": "SELECT $__timeInterval(billed_ts) AS time, concat(project_name, ' / ', provider) AS project, round(sum(fal_cost_usd), 6) AS actual_spend_usd FROM request_billing FINAL WHERE $__timeFilter(billed_ts) GROUP BY time, project ORDER BY time"
         }
       ],
       "fieldConfig": {

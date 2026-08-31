@@ -1,4 +1,4 @@
-import type { QueueService } from '@ai-gateway/core';
+import { QUEUE_PROVIDER_LABELS, type QueueService } from '@ai-gateway/core';
 import { ValidationError } from '@ai-gateway/shared';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
@@ -6,13 +6,17 @@ import { z } from 'zod';
 /**
  * Body validator for `POST /v1/queue/submit` per ARCHITECTURE.md §6.2.
  *
- * - `provider`: literal `'fal'` for Stage 5. A second variant lands
- *   when Replicate ships post-MVP — at that point this becomes a
- *   union and the apiKey resolution in QueueService grows a branch.
+ * - `provider`: one of `QUEUE_PROVIDER_LABELS`, imported from core so the
+ *   HTTP contract cannot drift from the dispatch table and the metric
+ *   label set. Being IN this enum only means the label is known — whether
+ *   this deployment actually serves it is the registry's call, and an
+ *   unbound provider comes back as a 400 naming the enabled ones.
  * - `model`: any non-empty string. We intentionally don't enforce a
- *   `fal-ai/...` shape: a typo in the prefix surfaces as a 422 from
- *   fal with a real diagnostic, far better than a generic 400 from
- *   us that hides the actual failure.
+ *   shape here: for fal, a typo in the prefix surfaces as a 422 from fal
+ *   with a real diagnostic, far better than a generic 400 from us. For
+ *   pika the model must additionally be an allowlisted
+ *   `vendor/model/function` id, but that check lives in the provider —
+ *   the route stays provider-agnostic.
  * - `input`: opaque object (`z.record`). Gateway is a transparent
  *   proxy (CLAUDE.md §1) — content is forwarded to the provider as-is.
  *   `.passthrough()` is the default for `z.record`, but spelling it
@@ -20,7 +24,7 @@ import { z } from 'zod';
  */
 const BodySchema = z
   .object({
-    provider: z.literal('fal'),
+    provider: z.enum(QUEUE_PROVIDER_LABELS),
     model: z.string().min(1, 'model must be non-empty'),
     input: z.record(z.unknown()),
   })

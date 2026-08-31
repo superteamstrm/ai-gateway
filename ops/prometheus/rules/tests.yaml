@@ -367,7 +367,7 @@ tests:
               alertname: gateway_submit_failure_any
             exp_annotations:
               summary: 'Submit failures: PROVIDER_AUTH_FAILED (provider fal)'
-              description: "At least one /v1/queue/submit failed before a request was created (reason PROVIDER_AUTH_FAILED). Often fal account locked / exhausted balance. Check the fal balance + the 'Submit failures' panel."
+              description: "At least one /v1/queue/submit failed before a request was created (reason PROVIDER_AUTH_FAILED). Often a provider account locked / exhausted balance — for fal check the fal balance, for pika check GET /billing/balance. See the 'Submit failures' panel. NOTE: asking for a provider this deployment does not serve is NOT counted here (it is a 400 raised before the provider call)."
               runbook: 'docs/operator-runbook.md#errors'
 
   - name: gateway_submit_failure_any stays silent with no failures
@@ -378,6 +378,71 @@ tests:
     alert_rule_test:
       - eval_time: 5m
         alertname: gateway_submit_failure_any
+        exp_alerts: []
+
+  # =====================================================================
+  # pika_charge_abandoned — a Pika charge we never managed to record
+  # =====================================================================
+  - name: pika_charge_abandoned fires on a single abandoned charge
+    interval: 1m
+    input_series:
+      # One abandonment at t=2, counter then flat — increase[1h] > 0.
+      - series: 'worker_pika_settle_outcomes_total{outcome="abandoned"}'
+        values: '0 0 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: pika_charge_abandoned
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: worker
+              notify: telegram
+              outcome: abandoned
+              alertname: pika_charge_abandoned
+            exp_annotations:
+              summary: 'Pika charge abandoned — spend is unrecorded'
+              description: 'pika-billing-settle gave up re-reading at least one Pika charge. Grep the worker log for event=pika_charge_abandoned to get the request/job ids, then reconcile by hand. Pika says `pending` should clear in well under a second and never persist past ~10 minutes — if this fires repeatedly, contact Pika.'
+              runbook: 'docs/operator-runbook.md#errors'
+
+  - name: pika_charge_abandoned stays silent while charges settle normally
+    interval: 1m
+    input_series:
+      # Healthy traffic: charges settling, nothing abandoned.
+      - series: 'worker_pika_settle_outcomes_total{outcome="settled"}'
+        values: '0 5 10 15 20 25'
+      - series: 'worker_pika_settle_outcomes_total{outcome="abandoned"}'
+        values: '0x6'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: pika_charge_abandoned
+        exp_alerts: []
+
+  # =====================================================================
+  # pika_settle_backlog — deferring far more than settling
+  # =====================================================================
+  - name: pika_settle_backlog stays silent when settles keep pace
+    interval: 1m
+    input_series:
+      # 1 deferred : 1 settled per minute — well under the 5:1 threshold.
+      - series: 'worker_pika_settle_outcomes_total{outcome="deferred"}'
+        values: '0+1x30'
+      - series: 'worker_pika_settle_outcomes_total{outcome="settled"}'
+        values: '0+1x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: pika_settle_backlog
+        exp_alerts: []
+
+  - name: pika_settle_backlog stays silent when nothing is deferred (no-traffic guard)
+    interval: 1m
+    input_series:
+      - series: 'worker_pika_settle_outcomes_total{outcome="deferred"}'
+        values: '0x30'
+      - series: 'worker_pika_settle_outcomes_total{outcome="settled"}'
+        values: '0x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: pika_settle_backlog
         exp_alerts: []
 
   # =====================================================================

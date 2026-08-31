@@ -10,19 +10,24 @@
 
 AI Gateway — единый прокси-сервер для AI-запросов из приложений компании к fal.ai (и в перспективе другим провайдерам).
 
-- **Полный контекст** → `ARCHITECTURE.md`
+- **Полный контекст** → `ARCHITECTURE.md`. Наблюдённые формы API провайдеров → `docs/fal-api-notes.md`, `docs/pika-api-notes.md`.
 - **Стек**: TypeScript, Node.js 22, Fastify, pnpm workspaces, Postgres, Redis, ClickHouse
 - **Цели MVP** → раздел 1 в `ARCHITECTURE.md`
 
 ### Ключевые особенности, которые важно помнить
 
 - **Два механизма авторизации**: Firebase JWT для мобилок, API-ключи `agw_live_*` для бэкендов. Маршрутизация по префиксу токена.
-- **Прозрачное проксирование**: клиент указывает `provider`, `model`, `input` — мы передаём `input` в fal.ai как есть. Не валидируем содержимое `input`.
+- **Прозрачное проксирование**: клиент указывает `provider`, `model`, `input` — мы передаём `input` провайдеру как есть. Не валидируем содержимое `input`. Единственное исключение — `webhook_url` у Pika: его мы отклоняем с 400 (клиент не должен перенаправлять подписанный нашим секретом колбэк).
+- **Три провайдера, два контракта.** Queue (асинхронный): `fal` и `pika` — диспатч через `ProviderRegistry` (`core/providers/registry.ts`), по одному binding'у на провайдера. Chat (синхронный): `google`/Gemini на `POST /v1/chat/completions`. `pika` и `google` — opt-in по наличию ключа в env; без ключа `pika` отдаёт 400 со списком включённых провайдеров, а chat-роут просто не монтируется.
 - **Только queue API** fal.ai. Никакого sync-режима.
-- **Pricing — operator-curated CSV-импорт** (`pnpm sync:pricing-from-csv`), НЕ автосинк: fal не экспонирует Pricing API (Stage 9 C4 discovery, TODO #40).
-- **Биллинг — ручная сверка оператором** через CLI (`pnpm reconcile:enter-manual`) против ClickHouse-агрегата; не daily и не через fal Usage API (которого нет).
-- **Загрузка изображений** идёт через fal storage (HTTP API). У нас своего хранилища нет.
-- **Только HTTP к fal.** Никаких SDK / клиентов fal (`@fal-ai/client`). Всё через нативный `fetch`.
+- **Модель у Pika — это путь.** 117 эндпоинтов `POST /v1/media/{vendor}/{model}/{function}`, поэтому клиентский `model` строит наш исходящий URL и обязан пройти сгенерированный allowlist (`pnpm sync:pika-routes` → `core/providers/pika/pika-routes.ts`). Регулярки по форме НЕ достаточно: `/v1/media/jobs/{id}/content` сам трёхсегментный.
+- **Стоимость запроса — со стороны провайдера, а не из прайс-листа.** У обоих queue-провайдеров цену сообщает сам провайдер:
+  - `fal` — отдельным billing-events API (`api.fal.ai`, отдельный **admin**-ключ), тянет крон `BillingSyncJob` → ClickHouse `request_billing`;
+  - `pika` — инлайном в терминальном `GET /v1/media/jobs/{id}`, который мы и так делаем; недозревшие (`pending`/`unavailable`) дочитывает `PikaBillingSettleJob`.
+- **CSV-прайсинг (`pnpm sync:pricing-from-csv`) — только для Gemini.** В `ops/pricing/` лежит ровно один файл, `gemini.csv`. Chat синхронный: биллить постфактум нечего, Google отдаёт лишь счётчики токенов, отсюда двухставочная тарификация. Для queue-провайдеров CSV не нужен.
+- **`pnpm reconcile:enter-manual`** — агрегатная сверка оператором, а НЕ основной путь получения стоимости запроса.
+- **Загрузка изображений** идёт через fal storage (HTTP API). У нас своего хранилища нет. Pika принимает любой публичный `https://`-URL, поэтому отдельного хранилища под неё нет (не проверено живьём — см. `docs/pika-api-notes.md`).
+- **Только HTTP к провайдерам.** Никаких SDK / клиентов (`@fal-ai/client` и подобных). Всё через нативный `fetch`.
 
 ---
 

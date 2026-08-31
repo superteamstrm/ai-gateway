@@ -5,11 +5,12 @@ import {
   toProjectId,
   toRequestId,
 } from '@ai-gateway/shared';
-import { and, asc, eq, inArray, isNotNull, isNull, lt, or, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNotNull, isNull, lt, lte, or, sql } from 'drizzle-orm';
 import type { DbClient } from '../db/client.js';
 import type * as schema from '../db/schema/index.js';
 import { projects } from '../db/schema/projects.js';
 import { type NewRequestRow, type RequestRow, requests } from '../db/schema/requests.js';
+import type { QueueProviderLabel } from '../providers/registry.js';
 
 /**
  * Repo insert input — narrows Drizzle's `NewRequestRow.projectId` (raw
@@ -129,6 +130,53 @@ export interface FindUnbilledTerminalInput {
   /** Only requests completed before this (the billing-lag buffer). */
   readonly completedBefore: Date;
   readonly limit: number;
+  /**
+   * Which provider's rows to return. REQUIRED, and deliberately not
+   * defaulted: billing back-ends are per-provider and mutually
+   * unintelligible. Without this filter fal's billing-sync would hand
+   * Pika job ids to fal's billing-events API, get nothing back, and
+   * leave those rows pending until the abandon window silently wrote
+   * them off as unbilled — losing real spend from reconciliation.
+   */
+  readonly provider: QueueProviderLabel;
+}
+
+/**
+ * Projection for the inline-charge settle sweep: a terminal request whose
+ * provider reports its charge on the job itself, and whose charge is not
+ * durable yet (`pending` / `unavailable`) or was never read.
+ */
+export interface PendingChargeRequest {
+  readonly id: RequestId;
+  readonly externalId: string;
+  readonly projectId: ProjectId;
+  readonly projectName: string;
+  readonly model: string;
+  readonly provider: string;
+  readonly statusUrl: string;
+  readonly completedAt: Date;
+  readonly billingAttempts: number;
+  readonly billingState: 'settled' | 'pending' | 'unavailable' | null;
+}
+
+export interface FindPendingProviderChargesInput {
+  readonly provider: QueueProviderLabel;
+  /** Only rows whose deferred re-read is due at or before this instant. */
+  readonly dueBefore: Date;
+  readonly limit: number;
+}
+
+export interface RecordProviderChargeInput {
+  readonly id: RequestId;
+  readonly state: 'settled' | 'pending' | 'unavailable';
+  /** Present only for `settled`. `0` is a real charge, not "missing". */
+  readonly microUsd?: number;
+  /**
+   * When the settle job may re-read. NULL for `settled` (nothing owed).
+   */
+  readonly nextAttemptAt: Date | null;
+  /** True to bump `billing_attempts` — set by the settle job, not the route. */
+  readonly incrementAttempts?: boolean;
 }
 
 export interface RequestsRepo {
@@ -243,7 +291,27 @@ export interface RequestsRepo {
    * `external_id` is NULL. Sets `billed_synced_at = now()` so the sync
    * job stops retrying. Returns the count abandoned.
    */
-  markBillingAbandoned(input: { readonly olderThan: Date }): Promise<number>;
+  markBillingAbandoned(input: {
+    readonly olderThan: Date;
+    /** Scope the write-off to one provider — see FindUnbilledTerminalInput.provider. */
+    readonly provider: QueueProviderLabel;
+  }): Promise<number>;
+
+  /**
+   * Stores the authoritative charge a provider reported inline on the
+   * terminal poll, plus the retry bookkeeping for a non-durable one.
+   * No-op for providers that report no inline charge.
+   */
+  recordProviderCharge(input: RecordProviderChargeInput): Promise<void>;
+
+  /**
+   * Rows owing a deferred charge re-read: terminal, provider-scoped,
+   * not yet billing-resolved, and either never read or last read as
+   * `pending` / `unavailable` with `billing_next_attempt_at` now due.
+   */
+  findPendingProviderCharges(
+    input: FindPendingProviderChargesInput,
+  ): Promise<PendingChargeRequest[]>;
 }
 
 export function createRequestsRepo(client: RequestsRepoDbClient): RequestsRepo {
@@ -407,6 +475,7 @@ export function createRequestsRepo(client: RequestsRepoDbClient): RequestsRepo {
             isNotNull(requests.externalId),
             isNotNull(requests.completedAt),
             lt(requests.completedAt, input.completedBefore),
+            eq(requests.provider, input.provider),
           ),
         )
         .orderBy(asc(requests.completedAt))
@@ -441,10 +510,71 @@ export function createRequestsRepo(client: RequestsRepoDbClient): RequestsRepo {
             inArray(requests.status, ['completed', 'failed', 'timeout']),
             isNull(requests.billedSyncedAt),
             lt(requests.createdAt, input.olderThan),
+            eq(requests.provider, input.provider),
           ),
         )
         .returning({ id: requests.id });
       return updated.length;
+    },
+
+    async recordProviderCharge(input) {
+      await client.db
+        .update(requests)
+        .set({
+          providerBillingState: input.state,
+          // Only overwrite the amount when one was actually reported.
+          // A later `pending` read must not erase a settled amount.
+          ...(input.microUsd !== undefined ? { providerChargeMicroUsd: input.microUsd } : {}),
+          billingNextAttemptAt: input.nextAttemptAt,
+          ...(input.incrementAttempts === true
+            ? { billingAttempts: sql`${requests.billingAttempts} + 1` }
+            : {}),
+        })
+        .where(eq(requests.id, input.id));
+    },
+
+    async findPendingProviderCharges(input) {
+      const rows = await client.db
+        .select({
+          id: requests.id,
+          externalId: requests.externalId,
+          projectId: requests.projectId,
+          projectName: projects.name,
+          model: requests.model,
+          provider: requests.provider,
+          statusUrl: requests.statusUrl,
+          completedAt: requests.completedAt,
+          billingAttempts: requests.billingAttempts,
+          billingState: requests.providerBillingState,
+        })
+        .from(requests)
+        .innerJoin(projects, eq(requests.projectId, projects.id))
+        .where(
+          and(
+            eq(requests.provider, input.provider),
+            inArray(requests.status, ['completed', 'failed', 'timeout']),
+            isNull(requests.billedSyncedAt),
+            isNotNull(requests.externalId),
+            isNotNull(requests.completedAt),
+            isNotNull(requests.billingNextAttemptAt),
+            lte(requests.billingNextAttemptAt, input.dueBefore),
+          ),
+        )
+        .orderBy(asc(requests.billingNextAttemptAt))
+        .limit(input.limit);
+
+      return rows.map((r) => ({
+        id: toRequestId(r.id),
+        externalId: r.externalId as string,
+        projectId: toProjectId(r.projectId),
+        projectName: r.projectName,
+        model: r.model,
+        provider: r.provider,
+        statusUrl: r.statusUrl,
+        completedAt: r.completedAt as Date,
+        billingAttempts: r.billingAttempts,
+        billingState: r.billingState,
+      }));
     },
   };
 }

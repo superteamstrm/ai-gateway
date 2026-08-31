@@ -156,8 +156,42 @@ groups:
           notify: telegram
         annotations:
           summary: "Submit failures: {{ $labels.reason }} (provider {{ $labels.provider }})"
-          description: "At least one /v1/queue/submit failed before a request was created (reason {{ $labels.reason }}). Often fal account locked / exhausted balance. Check the fal balance + the 'Submit failures' panel."
+          description: "At least one /v1/queue/submit failed before a request was created (reason {{ $labels.reason }}). Often a provider account locked / exhausted balance — for fal check the fal balance, for pika check GET /billing/balance. See the 'Submit failures' panel. NOTE: asking for a provider this deployment does not serve is NOT counted here (it is a 400 raised before the provider call)."
           runbook: "docs/operator-runbook.md#errors"
+
+      - alert: pika_charge_abandoned
+        # A Pika charge that never became durable within the settle job's retry
+        # ladder. This is REAL SPEND WE FAILED TO RECORD: the job ran and Pika
+        # billed us, but `billing.state` never reached `settled`, so no
+        # request_billing row exists and per-project cost is understated.
+        # Deliberately a page-grade Telegram alert, not a dashboard number —
+        # it is silently lost money and nothing else will surface it.
+        expr: increase(worker_pika_settle_outcomes_total{outcome="abandoned"}[1h]) > 0
+        for: 0m
+        labels:
+          severity: warning
+          service: worker
+          notify: telegram
+        annotations:
+          summary: "Pika charge abandoned — spend is unrecorded"
+          description: "pika-billing-settle gave up re-reading at least one Pika charge. Grep the worker log for event=pika_charge_abandoned to get the request/job ids, then reconcile by hand. Pika says `pending` should clear in well under a second and never persist past ~10 minutes — if this fires repeatedly, contact Pika."
+          runbook: "docs/operator-runbook.md#errors"
+
+      - alert: pika_settle_backlog
+        # The settle job is deferring far more than it settles — Pika's billing
+        # plane is degraded (`unavailable`) or charges are stuck `pending`.
+        # Catches the problem BEFORE rows age into pika_charge_abandoned.
+        expr: |
+          sum(rate(worker_pika_settle_outcomes_total{outcome="deferred"}[15m]))
+            > 5 * sum(rate(worker_pika_settle_outcomes_total{outcome="settled"}[15m]))
+        for: 15m
+        labels:
+          severity: warning
+          service: worker
+        annotations:
+          summary: "Pika charges are deferring far more than settling"
+          description: "Deferred:settled ratio above 5:1 for 15m. Pika's billing read is likely failing (billing.state=unavailable) or charges are stuck pending. Rows will start being abandoned — and their spend lost — once they exhaust the retry ladder."
+          runbook: "docs/operator-runbook.md#worker-state"
 
       - alert: gateway_chat_failure_any
         # ANY LLM chat (/v1/chat/completions) failure → Telegram, per-(provider,

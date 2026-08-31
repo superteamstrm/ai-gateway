@@ -57,6 +57,13 @@
       "when": 1782139112921,
       "tag": "0007_illegal_iron_patriot",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1788206115443,
+      "tag": "0008_ambitious_gateway",
+      "breakpoints": true
     }
   ]
 }

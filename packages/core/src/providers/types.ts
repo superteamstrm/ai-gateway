@@ -53,6 +53,43 @@ export interface QueuePollStatusInput {
   readonly signal?: AbortSignal;
 }
 
+/**
+ * Provider-reported failure detail on a terminal `failed` poll.
+ *
+ * Exists because a provider can report WHY a job failed in a machine-
+ * readable way (Pika's 12-value `ModelErrorCode`), and until this was
+ * threaded through, a terminal failure reached `request_events` with
+ * `error_code: ''` — the status endpoint told a client "failed" and
+ * nothing anywhere said why.
+ *
+ * `message` is provider-influenced free text and can echo the prompt,
+ * so it is for logs and mapping decisions only — never persisted to
+ * analytics (CLAUDE.md §6.3).
+ */
+export interface ProviderFailureDetail {
+  /** Stable machine-readable code, e.g. `content_moderation`. */
+  readonly code: string;
+  /** Diagnostic text. NOT persisted — may contain prompt content. */
+  readonly message: string;
+}
+
+/**
+ * Authoritative charge a provider reports for a job, in micro-USD
+ * (1_000_000 = $1).
+ *
+ * Only `settled` carries a durable amount. `microUsd` of 0 on a settled
+ * charge is a REAL value (failed jobs collect nothing; a completed job
+ * reads 0 when billing was disabled or the quote was $0) and must never
+ * be treated as absent. `pending` means "terminal but not durable yet"
+ * (retry soon); `unavailable` means the provider's own billing read
+ * failed and says nothing about the charge (retry later).
+ */
+export interface ProviderCharge {
+  readonly state: 'settled' | 'pending' | 'unavailable';
+  /** Present if and only if `state === 'settled'`. */
+  readonly microUsd?: number;
+}
+
 export interface QueueStatusResult {
   readonly status: ProviderStatus;
   /** Optional metrics surfaced by the provider — used for cost math. */
@@ -60,6 +97,18 @@ export interface QueueStatusResult {
     /** Inference wall-time in seconds, fractional. Maps to `unit: 'second'` pricing. */
     readonly inferenceTimeSec?: string;
   };
+  /**
+   * Set when the provider reported a machine-readable reason for a
+   * terminal `failed` status. Absent for fal (its queue status carries
+   * no error body) and for every non-failed status.
+   */
+  readonly failure?: ProviderFailureDetail;
+  /**
+   * Set when the provider returns its own authoritative charge inline
+   * on the terminal poll (Pika). Absent for fal, whose exact cost is
+   * pulled separately by the billing-sync job from its platform API.
+   */
+  readonly charge?: ProviderCharge;
 }
 
 export interface QueueFetchResultInput {

@@ -19,11 +19,38 @@ export type {
 } from './fal/index.js';
 export { GeminiChatProvider } from './gemini/index.js';
 export type { GeminiChatProviderOptions, GeminiUsageMetadata } from './gemini/index.js';
+export {
+  ProviderRegistry,
+  QUEUE_PROVIDER_LABELS,
+  createFalOnlyRegistry,
+  isQueueProviderLabel,
+} from './registry.js';
+export type { ProviderBinding, ProviderKeyContext, QueueProviderLabel } from './registry.js';
+export {
+  PIKA_ERROR_CODES,
+  PIKA_ROUTES,
+  PikaJobEnvelopeSchema,
+  PikaQueueProvider,
+  extractPikaRoutes,
+  isKnownPikaRoute,
+  renderPikaRoutesModule,
+} from './pika/index.js';
+export type {
+  PikaCatalogRoute,
+  PikaErrorCode,
+  PikaJobBilling,
+  PikaJobEnvelope,
+  PikaJobError,
+  PikaJobUsage,
+  PikaQueueProviderOptions,
+} from './pika/index.js';
 export type {
   ChatCompleteInput,
   ChatCompleteResult,
   ChatProvider,
   ChatProviderUsage,
+  ProviderCharge,
+  ProviderFailureDetail,
   ProviderStatus,
   QueueFetchResultInput,
   QueueFetchResultOutput,

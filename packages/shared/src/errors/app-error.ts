@@ -148,6 +148,42 @@ export class ProviderAuthError extends AppError {
 }
 
 /**
+ * The provider refused the job because OUR account cannot pay for it —
+ * `insufficient_balance`, `cycle_limit_exceeded`, `admission_suspended`
+ * or `membership_required` from Pika's admission check. The specific
+ * value rides on `providerErrorType`.
+ *
+ * ### Why 500 and NOT 402 (anti-refactor guard)
+ *
+ * **DO NOT change `statusCode` to 402 Payment Required.** Same reasoning
+ * as `ProviderAuthError`: the incoming request was fine — it is our
+ * upstream billing relationship that is broken. 402 would tell the
+ * client to pay something, which they neither owe nor can act on. 500
+ * says "the gateway is broken, not you"; the `PROVIDER_ACCOUNT` code
+ * lets operators filter for exactly this class.
+ *
+ * ### Why it is not folded into `ProviderAuthError`
+ *
+ * A revoked key and an empty balance need different remediation and
+ * different alert routing — one is a rotation, the other is a top-up —
+ * and conflating them means the on-call reads "auth failed" and goes
+ * looking for a key that is perfectly valid.
+ *
+ * ### Operator runbook
+ * 1. `GET https://api.dev.pika.art/billing/balance` for the org. Prepaid
+ *    orgs spend `balance_micro_usd`; invoiced orgs spend
+ *    `postpaid.cycle.remaining_micro_usd`.
+ * 2. Empty balance → top up. Every submit is failing until then, and the
+ *    failures cost nothing but are 100% of traffic for that provider.
+ * 3. `admission_suspended` is not a balance problem — contact the
+ *    provider; the account has been administratively stopped.
+ */
+export class ProviderAccountError extends AppError {
+  readonly statusCode = 500;
+  readonly code = 'PROVIDER_ACCOUNT';
+}
+
+/**
  * Upstream provider returned 5xx (after retry exhaustion) or otherwise
  * indicated it's not available. Distinguished from `ProviderError`
  * (catch-all) so dashboards can split "provider down" from other proxy
