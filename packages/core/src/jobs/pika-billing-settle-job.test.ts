@@ -67,6 +67,7 @@ function pendingRow(n: number, over: Partial<PendingChargeRequest> = {}): Pendin
     completedAt: COMPLETED_AT,
     billingAttempts: 0,
     billingState: 'pending',
+    chargeMicroUsd: null,
     ...over,
   };
 }
@@ -178,6 +179,78 @@ function insertedRows(mocks: Mocks, call = 0): RequestBillingRow[] {
 function chargeCall(mocks: Mocks, call = 0): RecordProviderChargeInput {
   return mocks.requestsRepo.recordProviderCharge.mock.calls[call]?.[0] as RecordProviderChargeInput;
 }
+
+describe('PikaBillingSettleJob — charge already settled inline (the common case)', () => {
+  it('writes ClickHouse from the stored amount WITHOUT re-polling Pika', async () => {
+    // A charge that came back `settled` on the very first terminal poll is
+    // stored on the requests row with nextAttemptAt = NULL. It still owes
+    // the ClickHouse write — and re-reading it from Pika would be a wasted
+    // API call on every completed request.
+    const { job, mocks } = makeJob({
+      pending: [
+        pendingRow(1, {
+          billingState: 'settled',
+          chargeMicroUsd: 1_234_567,
+          billingAttempts: 0,
+        }),
+      ],
+    });
+
+    const result = await job.run();
+
+    expect(mocks.provider.pollStatus).not.toHaveBeenCalled();
+    expect(insertedRows(mocks)[0]).toMatchObject({
+      falCostUsd: '1.234567000',
+      falRequestId: 'pika-job-1',
+      provider: 'pika',
+      chargeSource: 'pika_inline',
+    });
+    expect(mocks.requestsRepo.markBilledSynced).toHaveBeenCalledWith(['req-id-1']);
+    expect(result).toMatchObject({ status: 'success', details: { settled: 1 } });
+  });
+
+  it('treats a stored 0 as a real settled charge, not a missing one', async () => {
+    const { job, mocks } = makeJob({
+      pending: [pendingRow(1, { billingState: 'settled', chargeMicroUsd: 0 })],
+    });
+
+    await job.run();
+
+    expect(mocks.provider.pollStatus).not.toHaveBeenCalled();
+    expect(insertedRows(mocks)[0]?.falCostUsd).toBe('0.000000000');
+  });
+
+  it('re-polls when the state is settled but no amount was stored', async () => {
+    // Defensive: `settled` without an amount is not usable, so the job must
+    // fall back to reading it rather than writing a NULL cost.
+    const { job, mocks } = makeJob({
+      pending: [pendingRow(1, { billingState: 'settled', chargeMicroUsd: null })],
+      polls: { [statusUrlOf(1)]: pollResult({ state: 'settled', microUsd: 99 }) },
+    });
+
+    await job.run();
+
+    expect(mocks.provider.pollStatus).toHaveBeenCalledTimes(1);
+    expect(insertedRows(mocks)[0]?.falCostUsd).toBe('0.000099000');
+  });
+
+  it('re-polls a terminal row whose charge was never recorded at all', async () => {
+    // state NULL + nextAttempt NULL — the route died (or its best-effort
+    // charge write failed) between the terminal poll and recordProviderCharge.
+    // This row is why the scan includes NULL next-attempt: without it the
+    // spend would be lost silently.
+    const { job, mocks } = makeJob({
+      pending: [pendingRow(1, { billingState: null, chargeMicroUsd: null })],
+      polls: { [statusUrlOf(1)]: pollResult({ state: 'settled', microUsd: 2_000_000 }) },
+    });
+
+    const result = await job.run();
+
+    expect(mocks.provider.pollStatus).toHaveBeenCalledTimes(1);
+    expect(insertedRows(mocks)[0]?.falCostUsd).toBe('2.000000000');
+    expect(result).toMatchObject({ status: 'success', details: { settled: 1 } });
+  });
+});
 
 describe('PikaBillingSettleJob — construction', () => {
   it('refuses to construct when the registry has no `pika` binding', () => {

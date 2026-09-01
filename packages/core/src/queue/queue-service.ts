@@ -412,8 +412,14 @@ export class QueueService {
    * the Redis-buffer → worker-drain stats pipeline exists to avoid.
    *
    * Best-effort: a failure here must not fail the client's status call.
-   * The row simply keeps `billing_next_attempt_at` from a previous pass
-   * (or none), and the settle job's own scan is the backstop.
+   * The settle job IS the backstop — its scan deliberately includes
+   * terminal rows with a NULL `billing_next_attempt_at`, so a row whose
+   * charge write never landed is still picked up and re-read rather than
+   * silently losing the spend.
+   *
+   * Note this write does NOT complete the accounting even on success: a
+   * `settled` charge lands in Postgres here and is moved to ClickHouse
+   * `request_billing` by the settle job, which is the only writer.
    *
    * Retry cadence follows Pika's documented guidance: `pending` is
    * usually durable in well under a second, `unavailable` means their

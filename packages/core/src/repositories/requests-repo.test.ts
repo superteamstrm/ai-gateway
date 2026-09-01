@@ -976,7 +976,6 @@ describe.skipIf(!POSTGRES_TEST_URL)('RequestsRepo (integration)', () => {
 
     describe('findPendingProviderCharges', () => {
       const DUE_EARLY = new Date('2026-06-01T01:00:00Z');
-      const DUE_MID = new Date('2026-06-01T02:00:00Z');
       const DUE_LATE = new Date('2026-06-01T03:00:00Z');
       const SWEEP_AT = new Date('2026-06-01T04:00:00Z');
       const NOT_YET_DUE = new Date('2026-06-01T09:00:00Z');
@@ -1033,11 +1032,17 @@ describe.skipIf(!POSTGRES_TEST_URL)('RequestsRepo (integration)', () => {
         expect(rows.map((r) => r.id)).toEqual([id]);
       });
 
-      it('excludes a row with NULL billing_next_attempt_at (nothing owed)', async () => {
+      it('INCLUDES a settled-inline row with NULL billing_next_attempt_at (owes only the ClickHouse write)', async () => {
+        // The COMMON case, and the one that was silently broken: a charge
+        // that came back `settled` on the very first terminal poll is
+        // stored with nextAttemptAt = NULL. If the scan required
+        // `IS NOT NULL`, that row would never reach ClickHouse
+        // `request_billing` at all — pika spend would read as zero.
         const dueId = await duePika();
-        await duePika({
+        const settledId = await duePika({
           externalId: 'pika-job-settled',
           providerBillingState: 'settled',
+          providerChargeMicroUsd: 1_234_567,
           billingNextAttemptAt: null,
         });
 
@@ -1046,7 +1051,35 @@ describe.skipIf(!POSTGRES_TEST_URL)('RequestsRepo (integration)', () => {
           dueBefore: SWEEP_AT,
           limit: 50,
         });
-        expect(rows.map((r) => r.id)).toEqual([dueId]);
+        expect(rows.map((r) => r.id).sort()).toEqual([dueId, settledId].sort());
+        const settled = rows.find((r) => r.id === settledId);
+        expect(settled?.billingState).toBe('settled');
+        // Carried through so the settle job can write ClickHouse without
+        // spending an API call re-reading a charge it already has.
+        expect(settled?.chargeMicroUsd).toBe(1_234_567);
+      });
+
+      it('INCLUDES a terminal row whose charge was never recorded at all (state + next-attempt both NULL)', async () => {
+        // The route observed the terminal transition but the best-effort
+        // `recordProviderCharge` never landed (process died, or the write
+        // failed and was swallowed). Without this branch the charge is
+        // lost forever and nothing anywhere says so.
+        const neverRecorded = await duePika({
+          externalId: 'pika-job-never-recorded',
+          providerBillingState: null,
+          providerChargeMicroUsd: null,
+          billingNextAttemptAt: null,
+        });
+
+        const rows = await repo.findPendingProviderCharges({
+          provider: 'pika',
+          dueBefore: SWEEP_AT,
+          limit: 50,
+        });
+        expect(rows.map((r) => r.id)).toContain(neverRecorded);
+        const row = rows.find((r) => r.id === neverRecorded);
+        expect(row?.billingState).toBeNull();
+        expect(row?.chargeMicroUsd).toBeNull();
       });
 
       it('excludes an already billing-resolved row (billed_synced_at set)', async () => {
@@ -1102,26 +1135,44 @@ describe.skipIf(!POSTGRES_TEST_URL)('RequestsRepo (integration)', () => {
         expect(rows.map((r) => r.id).sort()).toEqual([completedId, failedId, timeoutId].sort());
       });
 
-      it('orders by billing_next_attempt_at ASC and honours the limit', async () => {
-        // Oldest due first: under backlog the longest-overdue charge gets the
-        // slot, so no row starves behind fresher ones.
-        const lateId = await duePika({ externalId: 'pika-job-3', billingNextAttemptAt: DUE_LATE });
-        const earlyId = await duePika({ externalId: 'pika-job-1' });
-        const midId = await duePika({ externalId: 'pika-job-2', billingNextAttemptAt: DUE_MID });
+      it('orders by completed_at ASC and honours the limit', async () => {
+        // Oldest COMPLETION first, deliberately NOT oldest next-attempt: a
+        // settled-inline row carries a NULL billing_next_attempt_at, and
+        // Postgres sorts NULLs last on ASC — ordering by that column would
+        // let a backlog of deferred re-reads starve the common case out of
+        // every batch.
+        const late = await duePika({
+          externalId: 'pika-job-3',
+          completedAt: new Date('2026-06-01T00:30:00Z'),
+          billingNextAttemptAt: DUE_LATE,
+        });
+        const early = await duePika({
+          externalId: 'pika-job-1',
+          completedAt: new Date('2026-06-01T00:10:00Z'),
+        });
+        // Settled inline → NULL next-attempt, and completed BETWEEN the
+        // other two. It must land in the middle, not last.
+        const mid = await duePika({
+          externalId: 'pika-job-2',
+          completedAt: new Date('2026-06-01T00:20:00Z'),
+          providerBillingState: 'settled',
+          providerChargeMicroUsd: 42,
+          billingNextAttemptAt: null,
+        });
 
         const all = await repo.findPendingProviderCharges({
           provider: 'pika',
           dueBefore: SWEEP_AT,
           limit: 50,
         });
-        expect(all.map((r) => r.id)).toEqual([earlyId, midId, lateId]);
+        expect(all.map((r) => r.id)).toEqual([early, mid, late]);
 
         const capped = await repo.findPendingProviderCharges({
           provider: 'pika',
           dueBefore: SWEEP_AT,
           limit: 2,
         });
-        expect(capped.map((r) => r.id)).toEqual([earlyId, midId]);
+        expect(capped.map((r) => r.id)).toEqual([early, mid]);
       });
 
       it('joins project name and carries attempts + state through the projection', async () => {

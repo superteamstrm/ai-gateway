@@ -4,6 +4,7 @@ import type { Logger } from '../observability/logger.js';
 import { noopMetricsRecorder } from '../observability/metrics/noop.js';
 import type { MetricsRecorder } from '../observability/metrics/recorder.js';
 import type { ProviderRegistry } from '../providers/registry.js';
+import type { QueueStatusResult } from '../providers/types.js';
 import type {
   RequestBillingRepo,
   RequestBillingRow,
@@ -56,9 +57,17 @@ export interface PikaBillingSettleJobOptions {
  * - `unavailable` — Pika's own billing read failed. Says NOTHING about
  *                   the charge. Retry no sooner than 30s.
  *
- * This job re-reads those rows until they settle, then writes the
- * authoritative row to ClickHouse `request_billing` and marks the request
- * billing-resolved.
+ * This job is what actually moves a Pika charge into ClickHouse
+ * `request_billing`, in two shapes:
+ *
+ * - **Already settled** (the common case): the charge was captured inline
+ *   on the terminal poll and stored on the `requests` row. The job writes
+ *   it to ClickHouse WITHOUT re-polling Pika.
+ * - **Not durable yet** (`pending` / `unavailable`, or a charge write that
+ *   never landed): re-read from Pika on the documented cadence until it
+ *   settles.
+ *
+ * Either way the request is then marked billing-resolved.
  *
  * ## Why the ClickHouse write lives HERE and not in the gateway
  *
@@ -168,15 +177,13 @@ export class PikaBillingSettleJob implements Job {
         return await this.abandon(row);
       }
 
-      const binding = this.providers.get('pika');
-      // Pika's charge is env-keyed; no per-project override exists yet.
-      const apiKey = this.providers.resolveApiKey('pika', { falApiKey: null });
-      const upstream = await binding.provider.pollStatus({
-        apiKey,
-        statusUrl: row.statusUrl,
-      });
-
-      const charge = upstream.charge;
+      // COMMON CASE: the charge was already captured inline on the
+      // terminal poll and is final. It only needs the ClickHouse write —
+      // re-polling would be a wasted API call per completed request.
+      const charge =
+        row.billingState === 'settled' && row.chargeMicroUsd !== null
+          ? ({ state: 'settled', microUsd: row.chargeMicroUsd } as const)
+          : await this.rereadCharge(row);
       if (!charge || charge.state !== 'settled' || charge.microUsd === undefined) {
         // Still not durable — bump attempts and schedule the next read at
         // the cadence Pika documents for the state we actually observed.
@@ -238,6 +245,21 @@ export class PikaBillingSettleJob implements Job {
       );
       return 'error';
     }
+  }
+
+  /**
+   * Re-reads a charge that was not durable (or never recorded) when the
+   * terminal transition was observed.
+   */
+  private async rereadCharge(row: PendingChargeRequest): Promise<QueueStatusResult['charge']> {
+    const binding = this.providers.get('pika');
+    // Pika's charge is env-keyed; no per-project override exists yet.
+    const apiKey = this.providers.resolveApiKey('pika', { falApiKey: null });
+    const upstream = await binding.provider.pollStatus({
+      apiKey,
+      statusUrl: row.statusUrl,
+    });
+    return upstream.charge;
   }
 
   /**

@@ -157,6 +157,13 @@ export interface PendingChargeRequest {
   readonly completedAt: Date;
   readonly billingAttempts: number;
   readonly billingState: 'settled' | 'pending' | 'unavailable' | null;
+  /**
+   * Charge already captured inline on the terminal poll, in micro-USD.
+   * Non-null with `billingState === 'settled'` means the amount is final
+   * and the settle job can write it straight to ClickHouse WITHOUT
+   * re-polling the provider — the common case.
+   */
+  readonly chargeMicroUsd: number | null;
 }
 
 export interface FindPendingProviderChargesInput {
@@ -305,9 +312,22 @@ export interface RequestsRepo {
   recordProviderCharge(input: RecordProviderChargeInput): Promise<void>;
 
   /**
-   * Rows owing a deferred charge re-read: terminal, provider-scoped,
-   * not yet billing-resolved, and either never read or last read as
-   * `pending` / `unavailable` with `billing_next_attempt_at` now due.
+   * Terminal, provider-scoped rows whose charge is not yet recorded in
+   * ClickHouse (`billed_synced_at IS NULL`). Three shapes qualify:
+   *
+   * 1. `billing_next_attempt_at` is due — a `pending` / `unavailable`
+   *    charge owed a re-read.
+   * 2. `billing_next_attempt_at IS NULL` **and** the state is already
+   *    `settled` — the charge was captured inline on the terminal poll
+   *    and only needs writing to ClickHouse. THIS IS THE COMMON CASE.
+   * 3. `billing_next_attempt_at IS NULL` and the state is NULL — the
+   *    row went terminal but `recordProviderCharge` never landed (the
+   *    process died, or that best-effort write failed). Without this
+   *    branch such a charge would be silently lost forever.
+   *
+   * Ordered by `completed_at` so a backlog of deferred rows cannot
+   * starve the settled ones (a NULL `billing_next_attempt_at` sorts
+   * last in Postgres, which would do exactly that).
    */
   findPendingProviderCharges(
     input: FindPendingProviderChargesInput,
@@ -546,6 +566,7 @@ export function createRequestsRepo(client: RequestsRepoDbClient): RequestsRepo {
           completedAt: requests.completedAt,
           billingAttempts: requests.billingAttempts,
           billingState: requests.providerBillingState,
+          chargeMicroUsd: requests.providerChargeMicroUsd,
         })
         .from(requests)
         .innerJoin(projects, eq(requests.projectId, projects.id))
@@ -556,11 +577,16 @@ export function createRequestsRepo(client: RequestsRepoDbClient): RequestsRepo {
             isNull(requests.billedSyncedAt),
             isNotNull(requests.externalId),
             isNotNull(requests.completedAt),
-            isNotNull(requests.billingNextAttemptAt),
-            lte(requests.billingNextAttemptAt, input.dueBefore),
+            // NULL = nothing scheduled, which covers BOTH the
+            // captured-inline-and-settled row (needs only the ClickHouse
+            // write) and the row whose charge write never landed.
+            or(
+              isNull(requests.billingNextAttemptAt),
+              lte(requests.billingNextAttemptAt, input.dueBefore),
+            ),
           ),
         )
-        .orderBy(asc(requests.billingNextAttemptAt))
+        .orderBy(asc(requests.completedAt))
         .limit(input.limit);
 
       return rows.map((r) => ({
@@ -574,6 +600,7 @@ export function createRequestsRepo(client: RequestsRepoDbClient): RequestsRepo {
         completedAt: r.completedAt as Date,
         billingAttempts: r.billingAttempts,
         billingState: r.billingState,
+        chargeMicroUsd: r.chargeMicroUsd,
       }));
     },
   };
