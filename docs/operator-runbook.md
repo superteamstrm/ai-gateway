@@ -902,6 +902,39 @@ Pika documents `pending` as clearing in well under a second and never
 persisting past ~10 minutes. Repeated firing means their billing plane is
 degraded — contact Pika.
 
+### 503 from the edge — NOT one of our codes
+
+The gateway never returns 503. Our vocabulary is 400/404/422/425/429 for
+client- and state-errors, 500 for `PROVIDER_AUTH_FAILED` /
+`PROVIDER_ACCOUNT`, 502 for `PROVIDER_ERROR` / `PROVIDER_UNAVAILABLE`, 504
+for `TIMEOUT`. **A 503 means Caddy had no healthy upstream and the request
+never reached the app** — so there will be nothing in the gateway log for it.
+
+```bash
+# The request will be here...
+docker compose -f docker-compose.yml -f docker-compose.prod.yml \
+  logs caddy 2>&1 | grep '"status":503' | tail
+# ...and NOT here.
+docker compose -f docker-compose.yml -f docker-compose.prod.yml \
+  logs gateway --tail=200
+```
+
+Historically the usual cause was a deploy: `up -d` recreates the gateway
+container while Caddy keeps running, and Caddy's passive failure tracking
+(`max_fails` / `fail_duration 30s`) pinned the single upstream down for a
+fixed 30 seconds — long after the new container was already serving. Real
+client traffic in that window got a hard 503. Measured on 2026-09-01:
+container started 09:05:48, 503s ran 09:05:51 → 09:06:17.
+
+That is fixed in `ops/caddy/Caddyfile` (passive checks off, `lb_try_duration
+20s`), so a request arriving mid-restart now waits instead of failing. If
+you see a 503 window around a deploy again, check that the Caddyfile on the
+host still carries `fail_duration 0` and `lb_try_duration` — an old copy
+restores the old behaviour.
+
+Note this is NOT zero-downtime deployment; it is graceful degradation for a
+single replica. Zero-downtime needs TODO #45.
+
 ### Provider error taxonomies
 
 - fal — `docs/fal-api-notes.md`

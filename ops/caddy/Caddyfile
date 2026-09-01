@@ -53,14 +53,42 @@
 	# `gateway:3000` via Compose DNS. Active health checks on /health/ready
 	# pull the gateway out of rotation if Postgres / Redis / ClickHouse is
 	# down (not just if the process is alive) — Stage 12 C3. With one
-	# upstream, unhealthy → 502; TODO #45 (replicas) turns this into real LB.
+	# upstream, unhealthy → **503** ("no upstreams available"), not 502;
+	# TODO #45 (replicas) turns this into real LB.
+	#
+	# ## Why passive health checking is OFF and lb_try_* is on
+	#
+	# Measured on the 2026-09-01 deploy: `docker compose up -d` recreates
+	# the gateway container, Caddy is NOT recreated, and every request for
+	# the next ~30s got a hard 503 that never reached the app — including
+	# real client traffic, not just the operator's smoke test. The window
+	# matched `fail_duration 30s` exactly: passive failure tracking pinned
+	# the upstream down for the full duration, long after the new container
+	# was serving.
+	#
+	# Passive checks (`max_fails` / `fail_duration`) are for taking ONE bad
+	# backend out of a pool. With a single upstream there is nowhere to fail
+	# over TO, so all they do is convert a few seconds of restart into a
+	# fixed 30s outage. Active checks alone already answer "is it back yet",
+	# every 5s.
+	#
+	# `lb_try_*` then bridges the remaining gap: instead of failing a request
+	# the instant the upstream is marked down, Caddy keeps re-selecting for
+	# up to 20s, so a request arriving mid-restart waits a beat and succeeds.
+	# 20s is deliberately generous against the ~7s observed recreate time.
+	#
+	# This does NOT make deploys zero-downtime — that needs two replicas
+	# (TODO #45). It makes them survivable for the client.
 	reverse_proxy gateway:3000 {
 		health_uri /health/ready
 		health_interval 5s
 		health_timeout 2s
 		health_status 200
-		fail_duration 30s
-		max_fails 3
+		# 0 = passive failure tracking disabled (see above). Do not restore
+		# max_fails/fail_duration until there is more than one replica.
+		fail_duration 0
+		lb_try_duration 20s
+		lb_try_interval 500ms
 	}
 }
 
