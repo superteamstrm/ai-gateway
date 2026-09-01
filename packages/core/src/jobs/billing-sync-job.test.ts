@@ -300,3 +300,40 @@ describe('BillingSyncJob', () => {
     expect(mocks.billingRepo.insertMany).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('BillingSyncJob — provider scoping (regression)', () => {
+  /**
+   * This job reconciles against fal's billing-events API and understands
+   * no other provider's ids. Before the provider filter existed it would
+   * hand Pika job ids to fal, get nothing back, and let the abandon window
+   * silently write real spend off as unbilled.
+   *
+   * The filter is a REQUIRED argument, so it cannot be forgotten — but a
+   * required argument can still hold the WRONG value, and nothing else
+   * would notice. These two assertions pin it.
+   */
+
+  it('scopes the unbilled scan to fal', async () => {
+    const { job, mocks } = makeJob({ pending: [] });
+
+    await job.run();
+
+    expect(mocks.requestsRepo.findUnbilledTerminal).toHaveBeenCalledWith(
+      expect.objectContaining({ provider: 'fal' }),
+    );
+  });
+
+  it('scopes the abandon sweep to fal', async () => {
+    const { job, mocks } = makeJob({ pending: [] });
+
+    await job.run();
+
+    expect(mocks.requestsRepo.markBillingAbandoned).toHaveBeenCalledWith(
+      expect.objectContaining({ provider: 'fal' }),
+    );
+    // Pika rows carry their charge inline and are settled by
+    // PikaBillingSettleJob — this job must never touch them.
+    const abandonArg = mocks.requestsRepo.markBillingAbandoned.mock.calls[0]?.[0];
+    expect(abandonArg?.provider).not.toBe('pika');
+  });
+});
