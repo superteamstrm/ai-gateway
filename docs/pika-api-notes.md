@@ -46,15 +46,30 @@ Route groups and their auth, read off each path's `security` field:
 | `/billing/**` | root security — described as *"a console session JWT"* |
 | `/v1/webhooks/**` | same as `/billing` |
 
-**⚠ The `/billing` auth split is a real blocker for automated
-reconciliation.** `BearerApiKey`'s description says `/billing` and
-`/v1/webhooks` reads take a console session JWT rather than the API key —
-and the document exposes **no** login, session or token endpoint (verified:
-zero paths matching login/session/token/auth). If that prose is accurate,
-`GET /billing/spend/daily` may not be obtainable headlessly at all, and an
-automated aggregate cross-check against our own ledger is impossible.
-Unverified — try the API key against `/billing/balance` before designing
-anything on top of it.
+**✅ VERIFIED 2026-09-01 — the spec's prose about `/billing` is WRONG, in
+our favour.** `BearerApiKey`'s description claims `/billing` and
+`/v1/webhooks` reads take a console session JWT, and the document exposes
+no login/session/token endpoint at all — which would have made automated
+reconciliation impossible. Tested against the live API with a real key:
+
+```
+GET /billing/balance      -H "X-API-Key: <key>"          -> 200
+GET /billing/balance      -H "Authorization: Bearer <key>" -> 401 Unauthorized
+GET /billing/spend/daily  -H "X-API-Key: <key>"          -> 200
+```
+
+So the plain API key IS sufficient for both billing reads, and
+**automated aggregate reconciliation is feasible**. Note the asymmetry:
+`Bearer` works on `/v1/media` but NOT on `/billing` — the two schemes are
+not interchangeable, so always send `X-API-Key`.
+
+`GET /billing/spend/daily` returns exactly what a reconcile job needs:
+
+```json
+{"unit":"micro_usd","currency":"usd","results":[
+  {"date":"2026-09-01","api_key_id":"…","model":"pika/pika-audio/pika-sfx",
+   "amount_micro_usd":200,"request_count":1}]}
+```
 
 ## Media API
 
@@ -269,6 +284,37 @@ misnomers holding the *provider's* id and charge. They are not renamed:
 `fal_request_id` is part of the ORDER BY key, and both are referenced by
 Grafana panels and the reconcile CLI. See
 `migrations/clickhouse/0004_request_billing_provider.sql`.
+
+### End-to-end verification (2026-09-01)
+
+One real job was run through the local gateway — `pika/pika-audio/pika-sfx`,
+`duration: 1`, the cheapest call in the catalog at **200 micro-USD**. Four
+independent numbers agreed exactly:
+
+| Source | Value |
+|---|---|
+| `POST /catalog/apis/{id}/quote` (before spending) | `micro_usd: 200` |
+| `requests.provider_charge_micro_usd` (captured on the terminal poll) | `200` |
+| `GET /billing/balance` delta | 10 000 000 → 9 999 800 |
+| `GET /billing/spend/daily` | `amount_micro_usd: 200` |
+
+The job's stored row was exactly the shape that used to be dropped —
+`provider_billing_state = 'settled'` with `billing_next_attempt_at = NULL`
+— and `pika-billing-settle` moved it into ClickHouse `request_billing` on
+its next tick with `provider='pika'`, `charge_source='pika_inline'`,
+`fal_cost_usd = 0.0002`, `endpoint = 'pika/pika-audio/pika-sfx'`.
+
+Other observations from the same run:
+
+- **Latency**: submit → `completed` on the FIRST poll (~8s wall for a
+  1-second sfx). `queued` was never observed, matching Pika's note that
+  dispatch is usually inline.
+- **Job id shape**: `media_<uuid>`, not a bare UUID.
+- **Output**: `{"url": "https://cdn.pika.art/gen/…​.wav"}` — a flat object,
+  not the `MediaAsset` shape the envelope schema suggests. Do not assume
+  `output.media_type` is present on every route.
+- The constructed `status_url` worked, confirming the URL-construction
+  approach.
 
 ### Public pricing data (no key required)
 

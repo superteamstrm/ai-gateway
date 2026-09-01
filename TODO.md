@@ -1322,17 +1322,24 @@ answer is unfavourable:
   reappears (`POST /v1/media/uploads`), and it is the only way to unlock
   the ~60 endpoints needing a hosted asset — plus ALL audio/video inputs,
   which the image-only `/v1/images/upload` cannot produce anyway.
-- **`/billing` auth.** `BearerApiKey` says `/billing` and `/v1/webhooks`
-  take a *console session JWT*, and the document exposes no login/session/
-  token endpoint at all. If true, `GET /billing/spend/daily` is not
-  obtainable headlessly and automated aggregate reconciliation is
-  impossible — which matters because there is no job-list endpoint either,
-  so it would have been the only orphan backstop (see #15).
+- ~~**`/billing` auth.**~~ **RESOLVED 2026-09-01 — the spec's prose is
+  wrong.** `GET /billing/balance` and `GET /billing/spend/daily` both
+  return 200 with a plain `X-API-Key`; only `Authorization: Bearer` is
+  rejected there (401). Automated aggregate reconciliation for pika IS
+  feasible, and `/billing/spend/daily` returns per-date/key/model rows
+  with `amount_micro_usd`. Still worth building: it would be the only
+  orphan backstop, since Pika has no job-list endpoint (see #15).
 - **`Idempotency-Key`.** Mentioned only in prose; zero header parameters
   are declared across all 130 paths. We deliberately do not send it.
 - **Asset URL lifetime.** `MediaAsset` has no expiry field. Safe for a fal
   image; unproven for a video an app fetches an hour later. We store
-  nothing and hand the URL to the client.
+  nothing and hand the URL to the client. (2026-09-01: a real output URL
+  on `cdn.pika.art` was returned and resolved immediately; longevity still
+  untested.)
+- **Output shape is looser than the schema implies.** The one live job
+  returned a flat `{"url": "…"}` from `/content`, not the `MediaAsset`
+  shape with a `media_type` discriminator. Do not assume
+  `output.media_type` exists on every route.
 - **Watermark defaults.** Five watermark fields exist across the request
   schemas; no default was checked. Product-visible, per model.
 - **The `bytedance/seedance-*/reference-to-video` price anomaly** — the
@@ -1342,6 +1349,12 @@ answer is unfavourable:
 
 - **Current impact**: Pika is opt-in (`PIKA_API_KEY` unset ⇒ 400 naming the
   enabled providers), so nil until someone enables it.
+- **Verified end to end 2026-09-01** on a local stack against the live API
+  (one 200 micro-USD job): submit → poll → result, charge captured on the
+  terminal poll, settled into ClickHouse `request_billing` by
+  `pika-billing-settle`, and cross-checked four ways (quote, our stored
+  charge, the balance delta, `/billing/spend/daily`). See
+  `docs/pika-api-notes.md`. What remains unverified is the list above.
 
 ## #52 [OPEN] Spend controls — there are none
 

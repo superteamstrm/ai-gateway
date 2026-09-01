@@ -5,6 +5,7 @@ import {
   ProviderAuthError,
   ProviderContentError,
   ProviderError,
+  ProviderRateLimitError,
   RequestFailedError,
   type RequestId,
   RequestTimedOutError,
@@ -364,6 +365,57 @@ describe('QueueService.submit — submission counter (S9)', () => {
     expect(metrics.inc).toHaveBeenCalledWith('gateway_submit_failed_total', {
       provider: 'fal',
       reason: 'PROVIDER_AUTH_FAILED',
+    });
+  });
+
+  it('a client-input 4xx from the provider does NOT page, but IS recorded per-project', async () => {
+    // `gateway_submit_failed_total` drives a Telegram alert on ANY increase.
+    // An unknown model / a body the provider rejects is the CLIENT being
+    // wrong, not something an operator can fix — counting it would let a
+    // typo wake the on-call about a perfectly healthy provider. It matters
+    // most for pika, whose models are checked against a LOCAL allowlist, so
+    // a bad one never even reaches the provider.
+    provider.submit.mockRejectedValue(
+      new ValidationError('PikaQueueProvider.submit: unknown pika model "pika/nope/x"'),
+    );
+
+    await expect(
+      service.submit({
+        project: makeProject(),
+        authSource: 'jwt',
+        provider: 'fal',
+        model: 'pika/nope/x',
+        input: {},
+      }),
+    ).rejects.toBeInstanceOf(ValidationError);
+
+    expect(metrics.inc).not.toHaveBeenCalledWith('gateway_submit_failed_total', expect.anything());
+    // Nor the submission counter — nothing was actually submitted.
+    expect(metrics.inc).not.toHaveBeenCalledWith(
+      'gateway_requests_submitted_total',
+      expect.anything(),
+    );
+    // The per-project `request_events` row IS still written for client
+    // errors — worth seeing in Grafana, just not worth paging for. That
+    // producer is asserted where the stats buffer is wired.
+  });
+
+  it('an upstream 429 DOES page — rate limiting is operator-actionable', async () => {
+    provider.submit.mockRejectedValue(new ProviderRateLimitError('fal throttled us'));
+
+    await expect(
+      service.submit({
+        project: makeProject(),
+        authSource: 'jwt',
+        provider: 'fal',
+        model: 'fal-ai/flux/dev',
+        input: {},
+      }),
+    ).rejects.toBeInstanceOf(ProviderRateLimitError);
+
+    expect(metrics.inc).toHaveBeenCalledWith('gateway_submit_failed_total', {
+      provider: 'fal',
+      reason: 'PROVIDER_RATE_LIMIT',
     });
   });
 

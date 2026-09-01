@@ -149,8 +149,22 @@ export class QueueService {
       // AppError code when present.
       const reason = err instanceof AppError ? (err.providerErrorType ?? err.code) : 'UNKNOWN';
       const httpStatus = err instanceof AppError ? err.statusCode : 500;
-      this.metrics.inc('gateway_submit_failed_total', { provider: input.provider, reason });
-      // Also persist a per-project analytics row (ClickHouse via the stats
+      // A 4xx here is the CLIENT's input being wrong (an unknown model, a
+      // `webhook_url` we refuse to forward, a body the provider rejected).
+      // It is not operator-actionable, and `gateway_submit_failed_total`
+      // drives a Telegram page — so counting it would let a client typo
+      // wake the on-call about a provider that is perfectly healthy. This
+      // matters more for pika than fal: pika models are checked against a
+      // local allowlist, so a bad one never even reaches the provider.
+      //
+      // The per-project `request_events` row is still written either way:
+      // client errors ARE worth seeing per-project in Grafana, they are
+      // just not worth paging for.
+      const operatorActionable = httpStatus >= 500 || httpStatus === 429;
+      if (operatorActionable) {
+        this.metrics.inc('gateway_submit_failed_total', { provider: input.provider, reason });
+      }
+      // Persist a per-project analytics row (ClickHouse via the stats
       // buffer) so submit failures are searchable per-project + by reason,
       // not just a Prometheus rate. Best-effort.
       await this.emitSubmitFailureEvent(input, reason, httpStatus);

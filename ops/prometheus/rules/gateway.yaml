@@ -156,7 +156,7 @@ groups:
           notify: telegram
         annotations:
           summary: "Submit failures: {{ $labels.reason }} (provider {{ $labels.provider }})"
-          description: "At least one /v1/queue/submit failed before a request was created (reason {{ $labels.reason }}). Often a provider account locked / exhausted balance — for fal check the fal balance, for pika check GET /billing/balance. See the 'Submit failures' panel. NOTE: asking for a provider this deployment does not serve is NOT counted here (it is a 400 raised before the provider call)."
+          description: "At least one OPERATOR-ACTIONABLE /v1/queue/submit failure (reason {{ $labels.reason }}). Usually a provider account locked / out of balance / down — for fal check the fal balance, for pika `GET /billing/balance`. See the 'Submit failures' panel. Client-input 4xx (unknown model, rejected body, a provider this deployment does not serve) are NOT counted here by design: they cannot wake you, and they show up per-project in ClickHouse request_events instead."
           runbook: "docs/operator-runbook.md#errors"
 
       - alert: pika_charge_abandoned
