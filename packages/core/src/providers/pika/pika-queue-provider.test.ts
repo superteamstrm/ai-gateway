@@ -1335,3 +1335,112 @@ describe('PikaQueueProvider.fetchResult', () => {
     }
   });
 });
+
+describe('PikaQueueProvider — pre-creation validation detail pass-through', () => {
+  /**
+   * Pika's PRE-creation validation messages (the `{"message": …}` bodies
+   * behind 400/409/422) are structural: a field name plus a constraint.
+   * Verified against the live API on 2026-09-01 — even an over-long
+   * PROMPT is reported by length, never by content:
+   *
+   *   {"message":"prompt: String should have at most 4000 characters"}
+   *
+   * Forwarding them is what lets a client of a 117-endpoint strict-schema
+   * API tell a missing field from a bad enum from a typo'd key. This is
+   * the opposite decision from `error.message` on a durable FAILED job,
+   * which IS model-generated and is never forwarded.
+   */
+  const REAL_MESSAGES = [
+    'duration: Input should be less than or equal to 20',
+    'prompt: Field required',
+    'nope: Extra inputs are not permitted',
+    'duration: Input should be a valid number, unable to parse string as a number',
+    'prompt: String should have at most 4000 characters',
+  ];
+
+  it.each(REAL_MESSAGES)('forwards the 422 detail %j to the caller', async (message) => {
+    const fetchFn = vi.fn().mockResolvedValue(jsonResponse(422, { message }));
+    const provider = new PikaQueueProvider({ baseUrl: BASE_URL, fetchFn });
+
+    await expect(
+      provider.submit({ apiKey: 'k', model: MODEL, input: { prompt: 'x' } }),
+    ).rejects.toThrow(new RegExp(message.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  });
+
+  it('still names the model alongside the forwarded detail', async () => {
+    const fetchFn = vi
+      .fn()
+      .mockResolvedValue(jsonResponse(422, { message: 'prompt: Field required' }));
+    const provider = new PikaQueueProvider({ baseUrl: BASE_URL, fetchFn });
+
+    await expect(provider.submit({ apiKey: 'k', model: MODEL, input: {} })).rejects.toThrow(
+      new RegExp(MODEL.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')),
+    );
+  });
+
+  it('caps an over-long detail so a changed provider format cannot stream a prompt into logs', async () => {
+    // Defence in depth: this string reaches BOTH the client and our logs
+    // (the error plugin logs `error.message` at warn for 4xx). If Pika
+    // ever starts echoing values, the cap bounds the exposure.
+    const huge = `LEAK-${'x'.repeat(5_000)}`;
+    const fetchFn = vi.fn().mockResolvedValue(jsonResponse(422, { message: huge }));
+    const provider = new PikaQueueProvider({ baseUrl: BASE_URL, fetchFn });
+
+    const err = await provider.submit({ apiKey: 'k', model: MODEL, input: {} }).then(
+      () => null,
+      (e: unknown) => e as Error,
+    );
+
+    expect(err).toBeInstanceOf(ValidationError);
+    // 200-char cap + the ellipsis, plus our own prefix — nowhere near 5000.
+    expect(err?.message.length).toBeLessThan(400);
+    expect(err?.message).toContain('…');
+    expect(err?.message).not.toContain('x'.repeat(300));
+  });
+
+  it('collapses newlines and tabs in provider detail (single-line log records)', async () => {
+    const fetchFn = vi
+      .fn()
+      .mockResolvedValue(jsonResponse(422, { message: 'prompt:\n\tField\n  required' }));
+    const provider = new PikaQueueProvider({ baseUrl: BASE_URL, fetchFn });
+
+    const err = await provider.submit({ apiKey: 'k', model: MODEL, input: {} }).then(
+      () => null,
+      (e: unknown) => e as Error,
+    );
+
+    expect(err?.message).toContain('prompt: Field required');
+    expect(err?.message).not.toMatch(/[\n\t]/);
+  });
+
+  it('a durable FAILED job still has its model-generated message withheld', async () => {
+    // The contrast that makes the pass-through decision safe: pre-creation
+    // detail is forwarded, model-generated `error.message` is not.
+    const fetchFn = vi.fn().mockResolvedValue(
+      jsonResponse(200, {
+        id: JOB_ID,
+        status: 'failed',
+        error: { code: 'content_moderation', message: LEAKY_MESSAGE },
+      }),
+    );
+    const provider = new PikaQueueProvider({ baseUrl: BASE_URL, fetchFn });
+
+    const err = await provider.submit({ apiKey: 'k', model: MODEL, input: { prompt: 'x' } }).then(
+      () => null,
+      (e: unknown) => e as Error,
+    );
+
+    expect(err).toBeInstanceOf(ProviderContentError);
+    expect(err?.message).not.toContain(LEAKY_MESSAGE);
+    expect(err?.message).toContain('content_moderation');
+  });
+
+  it('a non-{message} body at 422 degrades to the generic text, not a crash', async () => {
+    const fetchFn = vi.fn().mockResolvedValue(jsonResponse(422, { detail: [{ x: 1 }] }));
+    const provider = new PikaQueueProvider({ baseUrl: BASE_URL, fetchFn });
+
+    await expect(provider.submit({ apiKey: 'k', model: MODEL, input: {} })).rejects.toBeInstanceOf(
+      ValidationError,
+    );
+  });
+});

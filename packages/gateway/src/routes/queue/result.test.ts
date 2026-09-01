@@ -288,3 +288,309 @@ describe('GET /v1/queue/result/:request_id — response info-leak guard', () => 
     expect(Object.keys(body.error).sort()).toEqual(['code', 'message']);
   });
 });
+
+/**
+ * ---------------------------------------------------------------------------
+ * Per-ROW provider dispatch.
+ *
+ * The blocks above mock `QueueService` wholesale — correct for the
+ * pass-through / envelope contract, silent on WHICH provider served the
+ * bytes. `/v1/queue/result/:id` carries no `provider` either, so the row is
+ * the only dispatch input. Below: the REAL `QueueService` behind the real
+ * route, a `ProviderRegistry` holding two distinguishable fakes, and
+ * assertions on which fake was reached.
+ * ---------------------------------------------------------------------------
+ */
+
+const PIKA_REQUEST_ID = toRequestId('55555555-5555-5555-5555-555555555555');
+const PIKA_STATUS_URL = 'https://api.dev.pika.art/v1/media/jobs/pika-job-abc';
+const PIKA_RESPONSE_URL = `${PIKA_STATUS_URL}/content`;
+const FIXED_NOW = new Date('2026-05-15T12:00:00.000Z');
+
+/**
+ * What Pika's `/content` route actually returned in live testing: a FLAT
+ * `{"url": ...}`, not the richer MediaAsset object its schema implies.
+ * The gateway is a byte-for-byte proxy precisely so this discrepancy is
+ * the client's to handle and never ours to "normalize" — a route that
+ * reshaped it would be inventing an API neither vendor documents.
+ */
+const PIKA_OUTPUT = { url: 'https://cdn.pika.art/media/pika-job-abc.mp4' };
+
+/**
+ * Project with a fal key override. Pika has no `resolveProjectKey` by
+ * design, so this fal credential must never travel to the pika binding.
+ */
+const DISPATCH_CONTEXT: AuthenticatedContext = {
+  ...JWT_CONTEXT,
+  project: { ...JWT_CONTEXT.project, falApiKey: 'project-fal-override-key' },
+};
+
+type FakeQueueProvider = QueueProvider & {
+  submit: ReturnType<typeof vi.fn>;
+  pollStatus: ReturnType<typeof vi.fn>;
+  fetchResult: ReturnType<typeof vi.fn>;
+};
+
+function makeFakeProvider(): FakeQueueProvider {
+  const stub = { submit: vi.fn(), pollStatus: vi.fn(), fetchResult: vi.fn() };
+  return stub as unknown as FakeQueueProvider;
+}
+
+type FakeRequestsRepo = RequestsRepo & {
+  findById: ReturnType<typeof vi.fn>;
+  acquireResultOutcomeLock: ReturnType<typeof vi.fn>;
+};
+
+function makeFakeRepo(): FakeRequestsRepo {
+  const stub = {
+    findById: vi.fn(async () => null),
+    updateStatusAndPolled: vi.fn(async () => true),
+    acquireMetricEmitLock: vi.fn(async () => true),
+    // Default: this /result call is the first one, so it wins the
+    // once-per-request accounting lock.
+    acquireResultOutcomeLock: vi.fn(async () => true),
+  };
+  return stub as unknown as FakeRequestsRepo;
+}
+
+/** A `requests` row as the repo hands it back — pika-submitted. */
+function makePikaRow(overrides: Record<string, unknown> = {}) {
+  return {
+    id: PIKA_REQUEST_ID,
+    projectId: PROJECT_ID,
+    provider: 'pika',
+    model: 'pika/pika-2.5/image-to-video',
+    externalId: 'pika-job-abc',
+    status: 'completed',
+    authSource: 'jwt',
+    statusUrl: PIKA_STATUS_URL,
+    responseUrl: PIKA_RESPONSE_URL,
+    providerMetadata: {},
+    metricEmittedAt: null,
+    resultOutcomeRecordedAt: null,
+    createdAt: new Date('2026-05-15T11:59:00.000Z'),
+    completedAt: FIXED_NOW,
+    lastPolledAt: FIXED_NOW,
+    ...overrides,
+  };
+}
+
+interface DispatchHandles {
+  app: Awaited<ReturnType<typeof buildApp>>;
+  fal: FakeQueueProvider;
+  pika: FakeQueueProvider;
+  repo: FakeRequestsRepo;
+  statsBuffer: { emit: ReturnType<typeof vi.fn> };
+}
+
+async function setupDispatch(options: { enablePika?: boolean } = {}): Promise<DispatchHandles> {
+  const fal = makeFakeProvider();
+  const pika = makeFakeProvider();
+  const repo = makeFakeRepo();
+  const statsBuffer = { emit: vi.fn(async () => undefined) };
+  const bindings = new Map<string, ProviderBinding>([
+    [
+      'fal',
+      {
+        provider: fal,
+        defaultApiKey: 'env-fal-key',
+        resolveProjectKey: (project) => project.falApiKey,
+      },
+    ],
+  ]);
+  if (options.enablePika !== false) {
+    // No `resolveProjectKey`: pika is env-key-only by design.
+    bindings.set('pika', { provider: pika, defaultApiKey: 'env-pika-key' });
+  }
+  const app = await buildApp({
+    logger: false,
+    authServices: {
+      jwtService: { verify: vi.fn(async () => DISPATCH_CONTEXT) },
+      apiKeyService: { verify: vi.fn(async () => DISPATCH_CONTEXT) },
+    },
+    queueService: new RealQueueService({
+      providers: new ProviderRegistry(bindings),
+      requestsRepo: repo,
+      clock: { now: () => FIXED_NOW },
+      // Wired so the empty-result accounting path is observable —
+      // without a buffer `emitEmptyResultEvent` returns immediately.
+      statsBuffer,
+    }),
+  });
+  return { app, fal, pika, repo, statsBuffer };
+}
+
+/** Total calls across the whole provider surface — "never touched" == 0. */
+function totalCalls(provider: FakeQueueProvider): number {
+  return (
+    provider.submit.mock.calls.length +
+    provider.pollStatus.mock.calls.length +
+    provider.fetchResult.mock.calls.length
+  );
+}
+
+describe('GET /v1/queue/result/:request_id — per-ROW provider dispatch (pika)', () => {
+  let handles: DispatchHandles;
+
+  afterEach(async () => {
+    await handles.app.close();
+  });
+
+  it('fetches a completed pika row through the PIKA binding; fal fake never touched', async () => {
+    handles = await setupDispatch();
+    handles.repo.findById.mockResolvedValue(makePikaRow());
+    handles.pika.fetchResult.mockResolvedValue({ output: PIKA_OUTPUT });
+
+    const res = await handles.app.inject({
+      method: 'GET',
+      url: `/v1/queue/result/${PIKA_REQUEST_ID}`,
+      headers: { authorization: 'Bearer eyJ-fake-jwt' },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual(PIKA_OUTPUT);
+    expect(handles.pika.fetchResult).toHaveBeenCalledTimes(1);
+    expect(handles.pika.fetchResult).toHaveBeenCalledWith({
+      // pika's own env key — never the project's fal override.
+      apiKey: 'env-pika-key',
+      // Verbatim from the row; the provider re-checks its origin.
+      responseUrl: PIKA_RESPONSE_URL,
+      signal: undefined,
+    });
+    expect(totalCalls(handles.fal)).toBe(0);
+  });
+
+  it.each([
+    ['queued', 425, 'TOO_EARLY'],
+    ['in_progress', 425, 'TOO_EARLY'],
+    ['failed', 422, 'REQUEST_FAILED'],
+    ['timeout', 422, 'REQUEST_TIMED_OUT'],
+  ] as const)(
+    'pika row in %s → %i %s, decided from the row with no provider call',
+    async (status, httpStatus, code) => {
+      // Every non-completed terminal state is answered from the stored
+      // row. 425 says "right id, come back later"; the two 422s say
+      // "right id, this one is over — resubmit, do not retry". None of
+      // them may cost an upstream round-trip.
+      handles = await setupDispatch();
+      handles.repo.findById.mockResolvedValue(makePikaRow({ status }));
+
+      const res = await handles.app.inject({
+        method: 'GET',
+        url: `/v1/queue/result/${PIKA_REQUEST_ID}`,
+        headers: { authorization: 'Bearer eyJ-fake-jwt' },
+      });
+
+      expect(res.statusCode).toBe(httpStatus);
+      expect(res.json().error.code).toBe(code);
+      expect(totalCalls(handles.pika)).toBe(0);
+      expect(totalCalls(handles.fal)).toBe(0);
+    },
+  );
+
+  it('completed → 200 with the raw pika body byte-for-byte', async () => {
+    handles = await setupDispatch();
+    handles.repo.findById.mockResolvedValue(makePikaRow({ status: 'completed' }));
+    handles.pika.fetchResult.mockResolvedValue({ output: PIKA_OUTPUT });
+
+    const res = await handles.app.inject({
+      method: 'GET',
+      url: `/v1/queue/result/${PIKA_REQUEST_ID}`,
+      headers: { authorization: 'Bearer eyJ-fake-jwt' },
+    });
+
+    expect(res.statusCode).toBe(200);
+    // Byte-for-byte, not merely deep-equal: no re-keying, no re-ordering,
+    // no envelope. The fal shape (`images[]`) must not be synthesized for
+    // a pika payload that simply doesn't have one.
+    expect(res.payload).toBe(JSON.stringify(PIKA_OUTPUT));
+    const body = res.json();
+    expect(body).not.toHaveProperty('images');
+    expect(body).not.toHaveProperty('output');
+    expect(body).not.toHaveProperty('data');
+  });
+
+  it('pika content_moderation on fetch → 422 PROVIDER_CONTENT + empty-result accounting', async () => {
+    // The job reached `completed` upstream — it ran, so it was billed —
+    // but the fetch yields no media. The `completed` request_events row
+    // (with its cost) already exists, so without this second row the
+    // "paid for nothing" outcome is invisible per-project.
+    const promptEcho = 'no media generated for prompt: a cat wearing a hat';
+    handles = await setupDispatch();
+    handles.repo.findById.mockResolvedValue(makePikaRow());
+    handles.pika.fetchResult.mockRejectedValue(
+      new ProviderContentError(promptEcho, { providerErrorType: 'content_moderation' }),
+    );
+
+    const res = await handles.app.inject({
+      method: 'GET',
+      url: `/v1/queue/result/${PIKA_REQUEST_ID}`,
+      headers: { authorization: 'Bearer eyJ-fake-jwt' },
+    });
+
+    expect(res.statusCode).toBe(422);
+    expect(res.json().error.code).toBe('PROVIDER_CONTENT');
+    // Idempotency: the lock is what keeps a client polling /result in a
+    // loop from emitting one accounting row per poll.
+    expect(handles.repo.acquireResultOutcomeLock).toHaveBeenCalledWith(PIKA_REQUEST_ID);
+    expect(handles.statsBuffer.emit).toHaveBeenCalledTimes(1);
+    const event = handles.statsBuffer.emit.mock.calls[0]?.[0];
+    expect(event).toMatchObject({
+      provider: 'pika',
+      model: 'pika/pika-2.5/image-to-video',
+      // Distinguishes this row from a submit-failure row in the history
+      // table — both are status:'failed'.
+      endpoint: '/v1/queue/result',
+      status: 'failed',
+      httpStatus: 422,
+      // The billed cost lives on the earlier `completed` row; repeating
+      // it here would double-count project spend.
+      costUsd: null,
+      errorCode: 'content_moderation',
+      // EMPTY on purpose (CLAUDE.md §6.3): the provider's diagnostic text
+      // can echo the prompt, so it stays in server logs only.
+      errorMessage: '',
+    });
+    expect(JSON.stringify(event)).not.toContain('a cat wearing a hat');
+    expect(totalCalls(handles.fal)).toBe(0);
+  });
+
+  it('400 VALIDATION when the row names a provider this deployment no longer serves', async () => {
+    // Same deployment-skew case as the status route, and the same answer:
+    // the label is unknown HERE, which is a 4xx about this gateway's
+    // configuration — not an upstream fault (5xx) and not a missing
+    // request (404).
+    handles = await setupDispatch({ enablePika: false });
+    handles.repo.findById.mockResolvedValue(makePikaRow());
+
+    const res = await handles.app.inject({
+      method: 'GET',
+      url: `/v1/queue/result/${PIKA_REQUEST_ID}`,
+      headers: { authorization: 'Bearer eyJ-fake-jwt' },
+    });
+
+    expect(res.statusCode).toBe(400);
+    expect(res.statusCode).toBeLessThan(500);
+    expect(res.statusCode).not.toBe(404);
+    const body = res.json();
+    expect(body.error.code).toBe('VALIDATION');
+    expect(body.error.message).toContain('pika');
+    expect(body.error.message).toContain('fal');
+    expect(Object.keys(body.error).sort()).toEqual(['code', 'message']);
+    // Never fall back to the one binding we still have — that would
+    // fetch a pika job id from fal.
+    expect(totalCalls(handles.fal)).toBe(0);
+  });
+});
+
+import {
+  type ProviderBinding,
+  ProviderRegistry,
+  type QueueProvider,
+  // Aliased: the top-of-file import already binds `QueueService` as a TYPE
+  // for the whole-service mock helpers. These blocks need the runtime
+  // constructor, which cannot share that name.
+  QueueService as RealQueueService,
+  type RequestsRepo,
+} from '@ai-gateway/core';
+import { ProviderContentError } from '@ai-gateway/shared';

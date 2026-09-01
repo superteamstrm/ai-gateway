@@ -74,6 +74,14 @@ const FORBIDDEN_INPUT_KEYS: readonly string[] = ['webhook_url'];
 const CONTENT_FAILURE_CODES: ReadonlySet<string> = new Set(['content_moderation']);
 
 /**
+ * Hard cap on provider-supplied error detail we pass through. Pika's
+ * pre-creation validation messages are short and structural; anything
+ * materially longer means the shape changed, and the excess is dropped
+ * rather than forwarded to a client and a log. See `mapPlainHttpError`.
+ */
+const MAX_PROVIDER_DETAIL_CHARS = 200;
+
+/**
  * Pika failure codes meaning "our account cannot pay for this" — a
  * gateway-operator problem, not a client one.
  */
@@ -474,9 +482,29 @@ export class PikaQueueProvider implements QueueProvider {
    * status. Only reached when the body is not a job envelope — a durable
    * job always goes through `mapJobFailure` regardless of status code.
    *
-   * Pika's own `message` is echoed only for the statuses where it is
-   * structural rather than model-generated (400 webhook policy, 409
-   * idempotency reuse) — those cannot contain prompt text.
+   * ## Why Pika's `message` IS forwarded here (unlike `error.message`)
+   *
+   * These are PRE-creation errors produced by Pika's own request
+   * validation, not by a model. Verified against the live API on
+   * 2026-09-01 across every failure mode we could produce — they carry a
+   * field name and a constraint, never the submitted value:
+   *
+   *   {"message": "duration: Input should be less than or equal to 20"}
+   *   {"message": "prompt: Field required"}
+   *   {"message": "nope: Extra inputs are not permitted"}
+   *   {"message": "prompt: String should have at most 4000 characters"}
+   *
+   * Note the last one especially: an over-long PROMPT is reported by
+   * length, not by content. Withholding this detail would leave a client
+   * of a 117-endpoint strict-schema API unable to tell a missing field
+   * from a bad enum from a typo'd key, which is a real ergonomics cost.
+   *
+   * `MAX_PROVIDER_DETAIL_CHARS` is defence in depth, not decoration: this
+   * string reaches BOTH the client and our logs (the error plugin logs
+   * `error.message` at warn for 4xx), so if Pika ever starts echoing
+   * values, the cap bounds the exposure instead of streaming a prompt
+   * into log storage. `error.message` on a durable FAILED job is still
+   * never forwarded — that one IS model-generated (see mapJobFailure).
    */
   protected mapPlainHttpError(
     response: Response,
@@ -490,7 +518,7 @@ export class PikaQueueProvider implements QueueProvider {
     const base = `pika ${operation} returned ${status}`;
 
     if (status === 400) {
-      const detail = plain.success ? `: ${plain.data.message}` : '';
+      const detail = plain.success ? `: ${truncateDetail(plain.data.message)}` : '';
       return new ValidationError(`${base}${detail}`, opts);
     }
     if (status === 401 || status === 403) {
@@ -504,12 +532,13 @@ export class PikaQueueProvider implements QueueProvider {
       return new NotFoundError(`${base}: no such job or route${suffix}`, opts);
     }
     if (status === 409) {
-      const detail = plain.success ? `: ${plain.data.message}` : '';
+      const detail = plain.success ? `: ${truncateDetail(plain.data.message)}` : '';
       return new ValidationError(`${base}${detail}`, opts);
     }
     if (status === 422) {
       const suffix = model ? ` for ${model}` : '';
-      return new ValidationError(`${base}: request validation failed${suffix}`, opts);
+      const detail = plain.success ? `: ${truncateDetail(plain.data.message)}` : '';
+      return new ValidationError(`${base}: request validation failed${suffix}${detail}`, opts);
     }
     if (status === 429) {
       return new ProviderRateLimitError(`${base}: rate-limited`, opts);
@@ -603,6 +632,14 @@ function toProviderCharge(envelope: PikaJobEnvelope): ProviderCharge | undefined
     return { state: 'settled', microUsd: billing.charge_micro_usd };
   }
   return { state: billing.state };
+}
+
+/** Bounds provider-supplied detail before it reaches a client or a log. */
+function truncateDetail(message: string): string {
+  const collapsed = message.replace(/\s+/g, ' ').trim();
+  return collapsed.length <= MAX_PROVIDER_DETAIL_CHARS
+    ? collapsed
+    : `${collapsed.slice(0, MAX_PROVIDER_DETAIL_CHARS)}…`;
 }
 
 function requirePositiveInteger(value: number, name: string): number {

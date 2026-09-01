@@ -216,14 +216,25 @@ thrown error message and **never** persisted to
 `request_events.error_message`, which stays empty by design (CLAUDE.md
 §6.3). Only `error.code` is kept, in `request_events.error_code`.
 
-### Idempotency — deliberately unused
+### Idempotency — works, deliberately unused
 
 Pika's descriptions mention an `Idempotency-Key` on submit (409 on reuse
-with a different body). **⚠ The header is never declared**: across all 130
-paths there are *zero* declared header parameters, and "Idempotency"
-appears only inside `description` text. The exact header name and semantics
-are unverified, so we do not send it. Submit remains un-retried per
-CLAUDE.md §10.4.
+with a different body), but the header is **never declared**: across all
+130 paths there are zero declared header parameters, and "Idempotency"
+appears only inside `description` text.
+
+**✅ VERIFIED 2026-09-01 — the header works under exactly that name.** Two
+identical submits with the same `Idempotency-Key` returned the SAME job id
+(`media_2da5f29a-…`) and the balance moved by 200 micro-USD total, i.e.
+ONE charge, not two.
+
+We still do not send it. Submit is un-retried per CLAUDE.md §10.4, so
+there is nothing for it to protect yet — and exposing it as a client-facing
+field would be misleading: `QueueService.submit` calls the provider BEFORE
+its INSERT and `requests.external_id` has no UNIQUE index, so a client
+retry would still create a second row pointing at the same replayed job.
+Doing it properly means reordering the write path first. Real capability,
+not yet usable — this is the one thing pika offers that fal cannot.
 
 ### No cancel, no list
 
@@ -285,6 +296,28 @@ misnomers holding the *provider's* id and charge. They are not renamed:
 Grafana panels and the reconcile CLI. See
 `migrations/clickhouse/0004_request_billing_provider.sql`.
 
+### Pre-creation validation errors are safe to forward
+
+Pika's `{"message": …}` bodies behind 400/409/422 come from its own request
+validation and are **structural — a field name plus a constraint, never the
+submitted value.** Verified live across every failure mode we could produce:
+
+```
+{"message":"duration: Input should be less than or equal to 20"}
+{"message":"prompt: Field required"}
+{"message":"nope: Extra inputs are not permitted"}
+{"message":"duration: Input should be a valid number, unable to parse string as a number"}
+{"message":"prompt: String should have at most 4000 characters"}   <- a 5000-char prompt, reported by LENGTH
+```
+
+`PikaQueueProvider` therefore forwards this detail to the caller (capped at
+200 chars and whitespace-collapsed, since it also reaches our logs). Without
+it a client of a 117-endpoint strict-schema API cannot tell a missing field
+from a bad enum from a typo'd key.
+
+This is the OPPOSITE decision from `error.message` on a durable FAILED job,
+which is model-generated, can echo the prompt, and is never forwarded.
+
 ### End-to-end verification (2026-09-01)
 
 One real job was run through the local gateway — `pika/pika-audio/pika-sfx`,
@@ -298,7 +331,27 @@ independent numbers agreed exactly:
 | `GET /billing/balance` delta | 10 000 000 → 9 999 800 |
 | `GET /billing/spend/daily` | `amount_micro_usd: 200` |
 
-The job's stored row was exactly the shape that used to be dropped —
+A second run went the other way round to exercise the path nothing else
+covers: a 3-second video (`alibaba/wan3.0-video/text-to-video`, 97 500
+micro-USD) was submitted and then **never polled by the client at all**.
+The worker sweeper alone drove it `queued` → `in_progress` → `completed`,
+captured the charge, and `pika-billing-settle` moved it to ClickHouse —
+the whole worker-only lifecycle, on live data.
+
+Reconciliation over the whole session then closed exactly:
+
+| | micro-USD |
+|---|---|
+| Pika's `/billing/spend/daily` | 121 000 |
+| our ClickHouse `request_billing` | 120 800 |
+| difference | **200** |
+
+The 200 is the `Idempotency-Key` probe, submitted straight to Pika with
+curl and therefore never given a `requests` row. So the reconciliation not
+only agreed, it correctly surfaced out-of-band spend — which is precisely
+what an aggregate cross-check is for.
+
+The first job's stored row was exactly the shape that used to be dropped —
 `provider_billing_state = 'settled'` with `billing_next_attempt_at = NULL`
 — and `pika-billing-settle` moved it into ClickHouse `request_billing` on
 its next tick with `provider='pika'`, `charge_source='pika_inline'`,
@@ -306,13 +359,22 @@ its next tick with `provider='pika'`, `charge_source='pika_inline'`,
 
 Other observations from the same run:
 
-- **Latency**: submit → `completed` on the FIRST poll (~8s wall for a
-  1-second sfx). `queued` was never observed, matching Pika's note that
-  dispatch is usually inline.
+- **Latency**: the 1-second sfx reached `completed` on the FIRST poll (~8s
+  wall). A `grok-imagine-image/image-to-image` job took 4 polls (~16s) and
+  DID surface `in_progress` — so Pika's `running` → our `in_progress`
+  mapping is exercised in the real world, not just in tests. A submit
+  response was also observed carrying `status: "running"` directly, so
+  `queued` really is rare.
 - **Job id shape**: `media_<uuid>`, not a bare UUID.
-- **Output**: `{"url": "https://cdn.pika.art/gen/…​.wav"}` — a flat object,
-  not the `MediaAsset` shape the envelope schema suggests. Do not assume
-  `output.media_type` is present on every route.
+- **Watermarking**: `alibaba/wan3.0-video/text-to-video` declares
+  `watermark: false` as its DEFAULT. One data point, not a general answer —
+  the flag is per-model and the other four watermark fields are unchecked.
+- **Output is ALWAYS a flat `{"url": …}`** — confirmed across three media
+  types (audio `.wav`, image `.jpg`, video `.mp4`). It is NOT the
+  `MediaAsset` / `VideoOutput` shape with a `media_type` discriminator that
+  `MediaJobStatusResponse` implies. Do not write clients against
+  `output.media_type`; the gateway passes the body through byte-for-byte
+  and does not normalise it.
 - The constructed `status_url` worked, confirming the URL-construction
   approach.
 
@@ -343,18 +405,25 @@ be wired without checking a real quote first.
 `{content_type, size_bytes}` → presigned PUT, or a legacy raw-binary body →
 CDN URL) and accepts `image/*` and `audio/*`.
 
-We have **not** implemented a Pika storage provider. Every media-input field
-constrains only `pattern: ^https?://` with no documented host allowlist, so
-a fal-storage URL from our existing `POST /v1/images/upload` *should* be
-accepted directly.
+We have **not** implemented a Pika storage provider, and **✅ VERIFIED
+2026-09-01 that we do not need one for images.**
 
-**⚠ UNVERIFIED — verify before relying on it.** If Pika's fetcher rejects
-foreign hosts, a whole `PikaStorageProvider` workstream reappears, and it is
-the only way to unlock the ~60 endpoints that require a hosted asset (and
-all audio/video inputs, which our image-only upload route cannot produce
-anyway).
+An image was uploaded through our own `POST /v1/images/upload` (which puts
+it in fal storage, returning `https://v3b.fal.media/files/…​.png`) and that
+URL was passed straight to
+`x-ai/grok-imagine-image/image-to-image`. Pika fetched it and generated
+from it successfully — charge 23 100 micro-USD, matching its quote exactly.
+So Pika's fetcher accepts foreign hosts, and the existing fal-backed upload
+route serves pika image inputs unchanged.
 
-Also unexamined: **asset URL lifetime.** `MediaAsset` is
+Still open: our upload route is **image-only**, so the ~60 endpoints needing
+audio or video inputs remain unreachable until either that route grows those
+types or a `PikaStorageProvider` lands (`POST /v1/media/uploads`).
+
+**Asset URL lifetime** — an output `.wav` URL on `cdn.pika.art` still
+returned HTTP 200 with full content ~1 hour after generation (2026-09-01).
+Longer horizons remain untested, and there is still no documented expiry.
+Original note follows: **asset URL lifetime.** `MediaAsset` is
 `{url, content_type, width, height}` with every field nullable and no
 expiry; `expires_in` appears only on the upload presign response. We store
 nothing and hand the URL to the client — safe for a fal image, unproven for

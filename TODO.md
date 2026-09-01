@@ -1316,12 +1316,13 @@ answer is unfavourable:
   declares, the host is named `dev`, `info.version` is `"1.0.0"` and there
   is no versioning or deprecation policy anywhere. Ask Pika for a prod
   host + SLA. `PIKA_BASE_URL` exists so the answer needs no code change.
-- **Does Pika fetch a fal-storage URL?** The ~92 media-input fields
-  constrain only `pattern: ^https?://` with no documented host allowlist.
-  If foreign hosts are rejected, a whole `PikaStorageProvider` workstream
-  reappears (`POST /v1/media/uploads`), and it is the only way to unlock
-  the ~60 endpoints needing a hosted asset — plus ALL audio/video inputs,
-  which the image-only `/v1/images/upload` cannot produce anyway.
+- ~~**Does Pika fetch a fal-storage URL?**~~ **RESOLVED 2026-09-01 — yes.**
+  An image uploaded through our own `/v1/images/upload` (fal storage,
+  `https://v3b.fal.media/…`) was fetched and generated from by
+  `x-ai/grok-imagine-image/image-to-image`. No `PikaStorageProvider` is
+  needed for images. STILL OPEN: our upload route is image-only, so the
+  ~60 endpoints needing audio or video inputs stay unreachable until it
+  grows those types (or `POST /v1/media/uploads` lands).
 - ~~**`/billing` auth.**~~ **RESOLVED 2026-09-01 — the spec's prose is
   wrong.** `GET /billing/balance` and `GET /billing/spend/daily` both
   return 200 with a plain `X-API-Key`; only `Authorization: Bearer` is
@@ -1329,13 +1330,19 @@ answer is unfavourable:
   feasible, and `/billing/spend/daily` returns per-date/key/model rows
   with `amount_micro_usd`. Still worth building: it would be the only
   orphan backstop, since Pika has no job-list endpoint (see #15).
-- **`Idempotency-Key`.** Mentioned only in prose; zero header parameters
-  are declared across all 130 paths. We deliberately do not send it.
-- **Asset URL lifetime.** `MediaAsset` has no expiry field. Safe for a fal
-  image; unproven for a video an app fetches an hour later. We store
-  nothing and hand the URL to the client. (2026-09-01: a real output URL
-  on `cdn.pika.art` was returned and resolved immediately; longevity still
-  untested.)
+- ~~**`Idempotency-Key`.**~~ **RESOLVED 2026-09-01 — the header works under
+  exactly that name**, despite being undeclared in the document. Two
+  identical submits sharing a key returned the SAME job id and cost ONE
+  charge. We still do not send it: submit is un-retried anyway, and
+  exposing it would be misleading until the write path is reordered
+  (provider-call-before-INSERT plus no UNIQUE on `external_id` means a
+  client retry still creates a second row for the same replayed job).
+  This is the one genuine capability pika has that fal does not.
+- **Asset URL lifetime.** `MediaAsset` has no expiry field, and none is
+  documented. 2026-09-01: an output `.wav` on `cdn.pika.art` still served
+  HTTP 200 with full content ~1 hour after generation. Longer horizons
+  (a day, a week) remain untested — relevant because we store nothing and
+  hand the URL straight to the client.
 - **Output shape is looser than the schema implies.** The one live job
   returned a flat `{"url": "…"}` from `/content`, not the `MediaAsset`
   shape with a `media_type` discriminator. Do not assume
@@ -1376,3 +1383,27 @@ owner** as a known exposure, not an oversight.
   per-project daily spend crossing a threshold — the data is already in
   `request_billing`.
 - **Current impact**: real but bounded by Pika being opt-in and unset.
+
+## #53 [OPEN] Test files are not type-checked at all
+
+Surfaced while adding Pika coverage, pre-existing and unrelated to it.
+
+- `packages/core/tsconfig.json` and `packages/gateway/tsconfig.json` both
+  carry `"exclude": [..., "**/*.test.ts"]`, so `pnpm typecheck` — one third
+  of the CLAUDE.md §15 gate — never looks at a single test file. Vitest runs
+  them through esbuild, which strips types without checking them.
+- Consequence: a test can import a symbol that does not exist and still go
+  green. Real example found today: `packages/gateway/src/routes/queue/{status,result}.test.ts`
+  import `AuthenticatedContext` from `@ai-gateway/shared`, but it lives in
+  `packages/core/src/auth/types.ts` and is not re-exported from shared.
+  Incomplete repo fakes compile for the same reason.
+- **Do not just flip the exclude.** `tsc -p tsconfig.base.json` currently
+  reports a wall of pre-existing errors in test files, starting with a
+  missing `@types/ioredis-mock` and several fixtures that predate columns
+  added since (e.g. `projects.fal_admin_key`).
+- **Plan**: add a separate `tsconfig.test.json` that includes `**/*.test.ts`,
+  fix the backlog under it, then add `typecheck:tests` to the gate. Doing it
+  as a second config keeps the build tsconfig (and therefore the shipped
+  output) untouched.
+- **Current impact**: low but real — the safety net has a hole exactly where
+  we lean on it hardest, and it silently widens as more tests are added.

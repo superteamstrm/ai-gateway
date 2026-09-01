@@ -173,17 +173,28 @@ export class PikaBillingSettleJob implements Job {
     now: Date,
   ): Promise<'settled' | 'deferred' | 'abandoned' | 'error'> {
     try {
-      if (row.billingAttempts >= this.maxAttempts) {
+      // COMMON CASE, and it MUST be evaluated before the attempt cap: the
+      // charge was already captured inline on the terminal poll and is
+      // final, so it only needs the ClickHouse write — re-polling would be
+      // a wasted API call per completed request.
+      //
+      // Order is load-bearing. The cap exists to stop re-reading a charge
+      // we do NOT know; abandoning one we DO know would throw away real,
+      // recorded money. That is reachable: the settled path bumps
+      // `billing_attempts` before `markBilledSynced`, so a row settling on
+      // its last allowed attempt lands exactly at the cap — and if the
+      // process dies in that window, the next tick would have abandoned a
+      // charge sitting right there on the row.
+      const storedCharge =
+        row.billingState === 'settled' && row.chargeMicroUsd !== null
+          ? ({ state: 'settled', microUsd: row.chargeMicroUsd } as const)
+          : null;
+
+      if (!storedCharge && row.billingAttempts >= this.maxAttempts) {
         return await this.abandon(row);
       }
 
-      // COMMON CASE: the charge was already captured inline on the
-      // terminal poll and is final. It only needs the ClickHouse write —
-      // re-polling would be a wasted API call per completed request.
-      const charge =
-        row.billingState === 'settled' && row.chargeMicroUsd !== null
-          ? ({ state: 'settled', microUsd: row.chargeMicroUsd } as const)
-          : await this.rereadCharge(row);
+      const charge = storedCharge ?? (await this.rereadCharge(row));
       if (!charge || charge.state !== 'settled' || charge.microUsd === undefined) {
         // Still not durable — bump attempts and schedule the next read at
         // the cadence Pika documents for the state we actually observed.
@@ -271,7 +282,13 @@ export class PikaBillingSettleJob implements Job {
   private async abandon(row: PendingChargeRequest): Promise<'abandoned'> {
     await this.requestsRepo.recordProviderCharge({
       id: row.id,
-      state: row.billingState ?? 'unavailable',
+      // NEVER persist `settled` here. We only reach abandonment when no
+      // durable amount is known (the caller short-circuits when one is),
+      // so recording `settled` would leave the state column claiming the
+      // charge is final while the amount is NULL — the exact invariant
+      // the deferral branch protects. `unavailable` is the honest label
+      // for "we could not establish what this cost".
+      state: 'unavailable',
       nextAttemptAt: null,
     });
     await this.requestsRepo.markBilledSynced([row.id]);

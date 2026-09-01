@@ -1047,3 +1047,413 @@ describe('PollStaleJobsJob — inline provider charge (Pika)', () => {
     );
   });
 });
+
+// ---------------------------------------------------------------------------
+// Sweeper x Pika.
+//
+// The route path has real coverage for Pika; the sweeper does not — it has
+// never run against a live Pika row. Every branch below is reachable the
+// moment one Pika job goes quiet for ten minutes: mixed dispatch, worker/gateway
+// config skew, inline charge capture, failure-code threading, the ancient
+// timeout shortcut, and the terminal-protection race.
+// ---------------------------------------------------------------------------
+
+const FAL_ROW_ID_2 = toRequestId('33333333-3333-4333-3333-333333333333');
+const PIKA_ROW_ID_2 = toRequestId('44444444-4444-4444-4444-444444444444');
+const FAL_STATUS_URL_2 = 'https://queue.fal.run/fal-ai/flux/requests/def/status';
+const PIKA_STATUS_URL_2 = 'https://api.pika.art/generate/pika-req-2/status';
+
+/** A stale row that belongs to Pika — the sweeper's least-travelled shape. */
+function pikaStaleRow(overrides: Partial<StaleRequest> = {}): StaleRequest {
+  return makeStaleRow({
+    provider: 'pika',
+    model: 'pika-2.2',
+    statusUrl: PIKA_STATUS_URL,
+    externalId: 'pika-req-1',
+    ...overrides,
+  });
+}
+
+describe('PollStaleJobsJob — mixed batch of four (2 fal + 2 pika)', () => {
+  it('polls each row through its own binding, with that provider key, in row order', async () => {
+    // The interleaving is deliberate: fal, pika, fal, pika. A dispatch that
+    // latched onto the first row's provider (or resolved the key once per
+    // tick) would still pass a two-row test where the split is clean.
+    const falA = makeStaleRow({ id: FAL_ROW_ID, projectFalApiKey: null });
+    const pikaA = pikaStaleRow({ id: PIKA_ROW_ID, projectFalApiKey: null });
+    const falB = makeStaleRow({
+      id: FAL_ROW_ID_2,
+      statusUrl: FAL_STATUS_URL_2,
+      projectFalApiKey: 'project-B-fal-key',
+    });
+    const pikaB = pikaStaleRow({
+      id: PIKA_ROW_ID_2,
+      statusUrl: PIKA_STATUS_URL_2,
+      externalId: 'pika-req-2',
+      projectFalApiKey: 'project-B-fal-key',
+    });
+    const { repo, updateStatusAndPolled } = makeRepo({
+      staleRows: [falA, pikaA, falB, pikaB],
+    });
+    const fal = makeProvider({ status: 'in_progress', metrics: {} });
+    const pika = makeProvider({ status: 'in_progress', metrics: {} });
+
+    const result = await new PollStaleJobsJob({
+      requestsRepo: repo,
+      providers: makeSweeperRegistry({ fal: fal.provider, pika: pika.provider }),
+      clock: fixedClock(),
+    }).run();
+
+    expect(fal.pollStatus).toHaveBeenCalledTimes(2);
+    expect(fal.pollStatus.mock.calls[0]?.[0]).toEqual({
+      apiKey: 'env-fal-key',
+      statusUrl: falA.statusUrl,
+    });
+    expect(fal.pollStatus.mock.calls[1]?.[0]).toEqual({
+      apiKey: 'project-B-fal-key',
+      statusUrl: FAL_STATUS_URL_2,
+    });
+    expect(pika.pollStatus).toHaveBeenCalledTimes(2);
+    expect(pika.pollStatus.mock.calls[0]?.[0]).toEqual({
+      apiKey: 'env-pika-key',
+      statusUrl: PIKA_STATUS_URL,
+    });
+    expect(pika.pollStatus.mock.calls[1]?.[0]).toEqual({
+      apiKey: 'env-pika-key',
+      statusUrl: PIKA_STATUS_URL_2,
+    });
+
+    // Stated as its own assertion because a crossed status URL is the
+    // failure that would actually hurt: one vendor's opaque URL handed to
+    // another vendor's client, together with a live credential.
+    const falSeen = fal.pollStatus.mock.calls.map((call) => String(call[0].statusUrl));
+    const pikaSeen = pika.pollStatus.mock.calls.map((call) => String(call[0].statusUrl));
+    expect(falSeen.every((url) => url.startsWith('https://queue.fal.run/'))).toBe(true);
+    expect(pikaSeen.every((url) => url.startsWith('https://api.pika.art/'))).toBe(true);
+    expect(falSeen).not.toContain(PIKA_STATUS_URL);
+    expect(pikaSeen).not.toContain(falA.statusUrl);
+
+    // Per-row ordering: findStaleInFlight sorts oldest-first and the sweeper
+    // must not reorder (grouping by provider would be a plausible
+    // "optimisation" that silently deprioritises the most-stuck rows).
+    const touchedIds = updateStatusAndPolled.mock.calls.map((call) => call[0].id);
+    expect(touchedIds).toEqual([falA.id, pikaA.id, falB.id, pikaB.id]);
+
+    expect(result.status).toBe('success');
+    expect(result.details).toMatchObject({ scanned: 4, polled: 4, error: 0 });
+  });
+});
+
+describe('PollStaleJobsJob — provider missing from the worker registry (deploy skew)', () => {
+  it('pika row with no binding → outcome=error, tick survives, later rows still process', async () => {
+    // Real deployment skew, not a hypothetical: the gateway got PIKA_API_KEY
+    // and started accepting pika submits while the worker replica booted
+    // without it. The worker's registry has no pika binding, so `get` throws
+    // ValidationError on EVERY such row — for as long as those rows stay
+    // stale. That must stay a per-row error; an escape would mean one
+    // mis-set env var stops the sweeper for fal rows too.
+    const metrics = makeMetrics();
+    const logger = makeLogger();
+    const pikaRow = pikaStaleRow({ id: PIKA_ROW_ID });
+    const falA = makeStaleRow({ id: FAL_ROW_ID });
+    const falB = makeStaleRow({ id: FAL_ROW_ID_2, statusUrl: FAL_STATUS_URL_2 });
+    // Unresolvable row FIRST: if it aborted the tick, the two fal rows behind
+    // it would never be polled and the assertion below would catch it.
+    const { repo, updateStatusAndPolled } = makeRepo({ staleRows: [pikaRow, falA, falB] });
+    const fal = makeProvider({ status: 'in_progress', metrics: {} });
+
+    const result = await new PollStaleJobsJob({
+      requestsRepo: repo,
+      providers: makeSweeperRegistry({ fal: fal.provider }),
+      clock: fixedClock(),
+      logger,
+      metrics,
+    }).run();
+
+    expect(result.status).toBe('partial');
+    expect(result.details).toMatchObject({ scanned: 3, error: 1, polled: 2, terminated: 0 });
+    expect(fal.pollStatus).toHaveBeenCalledTimes(2);
+    // The unresolvable row is never written — no status, no lastPolledAt bump.
+    const touchedIds = updateStatusAndPolled.mock.calls.map((call) => call[0].id);
+    expect(touchedIds).toEqual([falA.id, falB.id]);
+    expect(metrics.inc).toHaveBeenCalledWith('worker_poll_stale_outcomes_total', {
+      outcome: 'error',
+    });
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: 'poll_stale_jobs_row_error',
+        requestId: pikaRow.id,
+        provider: 'pika',
+      }),
+      expect.stringContaining('per-row error'),
+    );
+  });
+});
+
+describe('PollStaleJobsJob — inline charge retry windows (sweeper path)', () => {
+  it('unavailable charge → retried ~30s out, with no microUsd claimed', async () => {
+    // `unavailable` means the provider's own billing read failed and says
+    // NOTHING about the amount — so the write must carry no microUsd at all,
+    // and back off further than `pending` (which is merely not-durable-yet).
+    const row = pikaStaleRow();
+    const { repo, recordProviderCharge } = makeChargeRepo({ staleRows: [row] });
+    const pika = makeProvider({
+      status: 'completed',
+      metrics: {},
+      charge: { state: 'unavailable' },
+    });
+
+    await new PollStaleJobsJob({
+      requestsRepo: repo,
+      providers: makeSweeperRegistry({ pika: pika.provider }),
+      clock: fixedClock(),
+    }).run();
+
+    expect(recordProviderCharge).toHaveBeenCalledWith({
+      id: row.id,
+      state: 'unavailable',
+      nextAttemptAt: new Date(TICK_AT.getTime() + 30_000),
+    });
+  });
+
+  it('pika terminal poll with no charge block → recordProviderCharge is NOT called', async () => {
+    // Absent is not the same as zero: a poll that carries no charge block
+    // leaves billing untouched so the settle job's "state IS NULL" branch can
+    // still pick the row up later.
+    const row = pikaStaleRow();
+    const { repo, recordProviderCharge } = makeChargeRepo({ staleRows: [row] });
+    const pika = makeProvider({ status: 'completed', metrics: { inferenceTimeSec: '4' } });
+
+    const result = await new PollStaleJobsJob({
+      requestsRepo: repo,
+      providers: makeSweeperRegistry({ pika: pika.provider }),
+      clock: fixedClock(),
+    }).run();
+
+    expect(recordProviderCharge).not.toHaveBeenCalled();
+    expect(result.details).toMatchObject({ terminated: 1, error: 0 });
+  });
+});
+
+describe('PollStaleJobsJob — a lost charge must not cost the terminal metric', () => {
+  it('recordProviderCharge throws → counter AND RequestEvent were already emitted', async () => {
+    // Ordering contract, not just error swallowing: the emit happens BEFORE
+    // the billing side-write, so a Postgres hiccup on the charge can only lose
+    // the charge (recoverable by the settle job) and never the terminal
+    // metric or the analytics row (both single-shot behind the emit lock).
+    const metrics = makeMetrics();
+    const row = pikaStaleRow();
+    const { repo, recordProviderCharge } = makeChargeRepo({ staleRows: [row] });
+    recordProviderCharge.mockRejectedValue(new Error('Postgres pool exhausted'));
+    const pika = makeProvider({
+      status: 'completed',
+      metrics: { inferenceTimeSec: '5' },
+      charge: { state: 'settled', microUsd: 1_250 },
+    });
+    const emit = vi.fn(async (_event: Record<string, unknown>) => {});
+
+    const result = await new PollStaleJobsJob({
+      requestsRepo: repo,
+      providers: makeSweeperRegistry({ pika: pika.provider }),
+      clock: fixedClock(),
+      pricingService: makeSweeperPricing(),
+      statsBuffer: { emit },
+      metrics,
+    }).run();
+
+    expect(recordProviderCharge).toHaveBeenCalledTimes(1);
+    expect(result.status).toBe('success');
+    expect(result.details).toMatchObject({ terminated: 1, error: 0 });
+    expect(metrics.inc).toHaveBeenCalledWith('gateway_requests_total', {
+      provider: 'pika',
+      status: 'completed',
+      auth_source: 'jwt',
+    });
+    expect(metrics.observe).toHaveBeenCalledWith(
+      'gateway_request_duration_seconds',
+      expect.any(Number),
+      { provider: 'pika', status: 'completed' },
+    );
+    expect(emit).toHaveBeenCalledTimes(1);
+    expect(emit.mock.calls[0]?.[0]).toMatchObject({ provider: 'pika', status: 'completed' });
+  });
+});
+
+describe('PollStaleJobsJob — pika terminal failure (code threading + charge)', () => {
+  it('failed with a code → errorCode persisted, errorMessage empty, charge still captured', async () => {
+    const row = pikaStaleRow();
+    const { repo, recordProviderCharge } = makeChargeRepo({ staleRows: [row] });
+    const pika = makeProvider({
+      status: 'failed',
+      metrics: {},
+      failure: { code: 'content_moderation', message: 'blocked prompt: "a cat wearing a crown"' },
+      // A moderation rejection can still settle at zero — the provider
+      // answered, it just collected nothing.
+      charge: { state: 'settled', microUsd: 0 },
+    });
+    const emit = vi.fn(async (_event: Record<string, unknown>) => {});
+
+    const result = await new PollStaleJobsJob({
+      requestsRepo: repo,
+      providers: makeSweeperRegistry({ pika: pika.provider }),
+      clock: fixedClock(),
+      pricingService: makeSweeperPricing(),
+      statsBuffer: { emit },
+    }).run();
+
+    const event = emit.mock.calls[0]?.[0];
+    expect(event).toMatchObject({
+      status: 'failed',
+      provider: 'pika',
+      falRequestId: 'pika-req-1',
+      errorCode: 'content_moderation',
+    });
+    // BOTH halves matter: the machine code is what makes a failure
+    // diagnosable, and the human message is provider-influenced text that can
+    // echo the prompt, so it must never be persisted (CLAUDE.md 6.3).
+    expect(event?.errorMessage).toBe('');
+    expect(JSON.stringify(event)).not.toContain('a cat wearing a crown');
+    // microUsd 0 on a settled charge is a REAL amount (providers/types.ts) —
+    // forwarded, not dropped as falsy.
+    expect(recordProviderCharge).toHaveBeenCalledWith({
+      id: row.id,
+      state: 'settled',
+      microUsd: 0,
+      nextAttemptAt: null,
+    });
+    expect(result.details).toMatchObject({ terminated: 1, error: 0 });
+  });
+});
+
+describe('PollStaleJobsJob — ancient pika row (timeout shortcut)', () => {
+  it('marks timeout WITHOUT polling pika, so no charge is ever captured for it', async () => {
+    const metrics = makeMetrics();
+    const row = pikaStaleRow({
+      // 2h ago — past the 1h ancient threshold.
+      createdAt: new Date(TICK_AT.getTime() - 2 * 60 * 60 * 1000),
+    });
+    const { repo, recordProviderCharge, updateStatusAndPolled } = makeChargeRepo({
+      staleRows: [row],
+    });
+    // A charge the sweeper will never see, because it never asks.
+    const pika = makeProvider({
+      status: 'completed',
+      metrics: {},
+      charge: { state: 'settled', microUsd: 900_000 },
+    });
+
+    const result = await new PollStaleJobsJob({
+      requestsRepo: repo,
+      providers: makeSweeperRegistry({ pika: pika.provider }),
+      clock: fixedClock(),
+      metrics,
+    }).run();
+
+    expect(pika.pollStatus).not.toHaveBeenCalled();
+    expect(recordProviderCharge).not.toHaveBeenCalled();
+    expect(updateStatusAndPolled).toHaveBeenCalledWith({
+      id: row.id,
+      status: 'timeout',
+      lastPolledAt: TICK_AT,
+      completedAt: TICK_AT,
+    });
+    expect(metrics.inc).toHaveBeenCalledWith('gateway_requests_total', {
+      provider: 'pika',
+      status: 'timeout',
+      auth_source: 'jwt',
+    });
+    expect(result.status).toBe('success');
+    expect(result.details).toMatchObject({ timeout: 1, terminated: 0, error: 0 });
+
+    // NOTE — pinning today's behaviour, not endorsing it. The shortcut was
+    // reasoned about for fal, where an evicted job has nothing left to read.
+    // Pika jobs stay readable by id after we mark them timeout, so the charge
+    // above is recoverable spend: we write the row off locally while pika may
+    // well have billed for it, and the only thing that can still pick it up is
+    // the settle job's "state IS NULL" branch. Deliberately NOT changed here —
+    // this test exists so any future fix shows up as a visible diff.
+  });
+});
+
+describe('PollStaleJobsJob — terminal-protection race on a pika row', () => {
+  it('updateStatusAndPolled no-op → outcome=polled, no metric emit, no charge recorded', async () => {
+    // The route observed the same transition first and wrote the terminal
+    // status. Everything downstream of the write belongs to the winner:
+    // the metric, the RequestEvent, AND the charge. The sweeper recording the
+    // charge here would be a second billing write for one transition.
+    const metrics = makeMetrics();
+    const row = pikaStaleRow();
+    const { repo, recordProviderCharge, acquireMetricEmitLock } = makeChargeRepo({
+      staleRows: [row],
+      updateApplied: false,
+    });
+    const pika = makeProvider({
+      status: 'completed',
+      metrics: { inferenceTimeSec: '3' },
+      charge: { state: 'settled', microUsd: 500 },
+    });
+    const emit = vi.fn(async (_event: Record<string, unknown>) => {});
+
+    const result = await new PollStaleJobsJob({
+      requestsRepo: repo,
+      providers: makeSweeperRegistry({ pika: pika.provider }),
+      clock: fixedClock(),
+      pricingService: makeSweeperPricing(),
+      statsBuffer: { emit },
+      metrics,
+    }).run();
+
+    expect(pika.pollStatus).toHaveBeenCalledTimes(1);
+    expect(acquireMetricEmitLock).not.toHaveBeenCalled();
+    expect(emit).not.toHaveBeenCalled();
+    expect(recordProviderCharge).not.toHaveBeenCalled();
+    expect(metrics.inc).not.toHaveBeenCalledWith('gateway_requests_total', expect.anything());
+    expect(metrics.inc).toHaveBeenCalledWith('worker_poll_stale_outcomes_total', {
+      outcome: 'polled',
+    });
+    expect(result.status).toBe('success');
+    expect(result.details).toMatchObject({ polled: 1, terminated: 0, error: 0 });
+  });
+});
+
+describe('PollStaleJobsJob — pika row with a NULL external_id', () => {
+  it('sweeps to terminal without throwing; RequestEvent carries an empty falRequestId', async () => {
+    // external_id is nullable (submit crashed between the provider call and
+    // the UPDATE, or the provider never returned one). The sweeper keys
+    // everything off OUR request id, so the row must still complete — the
+    // analytics row just loses the provider-side correlation id.
+    const row = pikaStaleRow({ externalId: null });
+    const { repo, recordProviderCharge } = makeChargeRepo({ staleRows: [row] });
+    const pika = makeProvider({
+      status: 'completed',
+      metrics: { inferenceTimeSec: '2' },
+      charge: { state: 'settled', microUsd: 12 },
+    });
+    const emit = vi.fn(async (_event: Record<string, unknown>) => {});
+
+    const result = await new PollStaleJobsJob({
+      requestsRepo: repo,
+      providers: makeSweeperRegistry({ pika: pika.provider }),
+      clock: fixedClock(),
+      pricingService: makeSweeperPricing(),
+      statsBuffer: { emit },
+    }).run();
+
+    expect(result.status).toBe('success');
+    expect(result.details).toMatchObject({ scanned: 1, terminated: 1, error: 0 });
+    expect(emit).toHaveBeenCalledTimes(1);
+    expect(emit.mock.calls[0]?.[0]).toMatchObject({
+      provider: 'pika',
+      status: 'completed',
+      falRequestId: '',
+      requestId: row.id,
+    });
+    // Billing is keyed by our id, so a missing external id costs nothing here.
+    expect(recordProviderCharge).toHaveBeenCalledWith({
+      id: row.id,
+      state: 'settled',
+      microUsd: 12,
+      nextAttemptAt: null,
+    });
+  });
+});
