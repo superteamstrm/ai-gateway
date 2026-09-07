@@ -851,6 +851,76 @@ Recipes live in `docs/server-setup.md §11.6`:
 |---|---|---|---|---|---|
 | _first entry will land on the 1st of the month after pilot launch_ | | | | | |
 
+## Manual code deploy over rsync
+
+The normal path is push-to-main (CI builds, ssh's in, migrates, restarts).
+`rsync` is the manual alternative — used to try something on prod before it
+is merged. Three things bite, in order of how expensive they are.
+
+### 1. NEVER rsync with `--delete` without excluding the secrets
+
+`ops/caddy/origin/` holds the Cloudflare Origin Certificate
+(`cert.pem` / `key.pem` / `tls.caddy`). Those are gitignored, so they exist
+ONLY on the server — a working copy has just `tls.caddy.example`. A
+`--delete` sync therefore **deletes the production TLS material**, and does
+it silently: Caddy keeps serving from its in-memory config, so nothing
+breaks until the next Caddy restart, at which point `import
+/etc/caddy/origin/*.caddy` matches nothing, Caddy falls back to auto-LE,
+the HTTP-01 challenge cannot reach a Cloudflare-proxied origin, and the
+site goes down.
+
+```bash
+rsync -av --delete \
+  --exclude '.git' --exclude 'node_modules' --exclude '.env' \
+  --exclude '.DS_Store' --exclude 'dist' --exclude 'coverage' \
+  --exclude 'ops/caddy/origin/*.pem' --exclude 'ops/caddy/origin/tls.caddy' \
+  ~/path/to/ai-gateway/ root@<host>:/opt/ai-gateway/
+```
+
+Rule of thumb: anything in `.gitignore` that lives on the server is a
+deletion candidate. Today that is `.env` and the Caddy origin material.
+Always `--dry-run` first and read the `deleting ...` lines.
+
+If it already happened, re-issue the Origin Certificate (Cloudflare →
+SSL/TLS → Origin Server → Create Certificate), restore the two `.pem` files
+and copy `tls.caddy.example` → `tls.caddy`. `chmod 600 key.pem`.
+
+### 2. The image is built on the host, and `up -d` does not build
+
+`docker-compose.prod.yml` overrides `image:` only for caddy; gateway and
+worker inherit `image: ai-gateway:dev` plus a `build:` stanza from the dev
+compose, and `deploy.sh` never passes `--build`. After an rsync you MUST:
+
+```bash
+C="docker compose -f docker-compose.yml -f docker-compose.prod.yml"
+$C build gateway worker      # otherwise the containers keep the old code
+$C run --rm gateway pnpm migrate:all
+$C --profile observability up -d
+```
+
+Migrations are in the image, so build BEFORE migrating.
+
+### 3. The next push to main overwrites everything
+
+`.github/workflows/deploy.yml` runs `git reset --hard origin/main` on the
+host. A manual rsync survives exactly until someone pushes.
+
+### Rolling back a manual deploy
+
+The host is still a git checkout, so the rsync only dirtied the working
+tree:
+
+```bash
+cd /opt/ai-gateway
+git clean -nd                       # DRY RUN first — read what would go
+git reset --hard <sha-you-noted-before-deploying>
+git clean -fd                       # ignored files (.env, certs) survive
+$C build gateway worker && $C --profile observability up -d
+```
+
+Additive schema migrations do NOT need rolling back — old code ignores new
+columns.
+
 ## Errors
 
 Alert anchor target for `gateway_submit_failure_any`,
