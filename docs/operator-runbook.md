@@ -915,17 +915,26 @@ $C logs caddy --since 2m | grep -iE "error|reload"
 
 ### Rollback
 
-The change is one file plus one reload, so rollback is the same:
+**The production host is NOT a git checkout** — it is populated by rsync.
+So there is nothing to `git checkout`; keep a copy before you overwrite.
 
 ```bash
+# BEFORE step 2, on the host:
+cp /opt/ai-gateway/ops/caddy/Caddyfile \
+   /opt/ai-gateway/ops/caddy/Caddyfile.bak-$(date +%F-%H%M)
+
+# To roll back:
 cd /opt/ai-gateway
-git checkout ops/caddy/Caddyfile          # or scp the previous copy back
+cp ops/caddy/Caddyfile.bak-<stamp> ops/caddy/Caddyfile
 $C exec caddy caddy reload --config /etc/caddy/Caddyfile
 curl -sS https://api-str.click/health
 ```
 
 Seconds, no restart, no effect on the gateway or the worker. The orphaned
 `*.pem` files can stay — nothing references them once the block is gone.
+
+Note the backup file must NOT be named `*.caddy` and must not live in
+`ops/caddy/origin/` — either would get picked up by an import glob.
 
 If reload itself refuses (bad config), **nothing happened**: Caddy is still
 serving the previous configuration. Fix the file and reload again.
@@ -979,26 +988,66 @@ $C --profile observability up -d
 
 Migrations are in the image, so build BEFORE migrating.
 
-### 3. The next push to main overwrites everything
+### 3. CI deploy and this host disagree about git
 
-`.github/workflows/deploy.yml` runs `git reset --hard origin/main` on the
-host. A manual rsync survives exactly until someone pushes.
+`.github/workflows/deploy.yml` (and `ops/scripts/deploy.sh`) begin with
+`git fetch origin main` + `git reset --hard origin/main`. **The production
+host is not a git checkout**, so that path cannot run there as written — it
+fails at the fetch rather than overwriting an rsync'd tree.
+
+Consequences worth knowing:
+- A push to main does NOT silently replace a manual rsync here. It also
+  does not deploy anything: the workflow errors out.
+- rsync is therefore the ONLY working deploy path on this host today, and
+  the rollback material above is the ONLY safety net — there is no commit
+  to return to.
+- If the CI path is ever wanted, the host needs to be converted to a real
+  checkout first (`docs/server-setup.md §7`), which is its own migration.
 
 ### Rolling back a manual deploy
 
-The host is still a git checkout, so the rsync only dirtied the working
-tree:
+**The host is NOT a git checkout** — `/opt/ai-gateway` is populated by
+rsync, so there is no `git reset --hard` to fall back on. Rollback material
+has to be created BEFORE the deploy, or it does not exist.
+
+Two things to capture, and the second one is what makes rollback fast:
 
 ```bash
-cd /opt/ai-gateway
-git clean -nd                       # DRY RUN first — read what would go
-git reset --hard <sha-you-noted-before-deploying>
-git clean -fd                       # ignored files (.env, certs) survive
-$C build gateway worker && $C --profile observability up -d
+# 1. Snapshot the source tree (contains .env and the TLS material — keep it
+#    root-only). node_modules excluded, it is rebuilt anyway.
+tar czf /root/ai-gateway-$(date +%F-%H%M).tgz \
+    -C /opt --exclude='ai-gateway/node_modules' ai-gateway
+chmod 600 /root/ai-gateway-*.tgz
+
+# 2. Tag the CURRENTLY RUNNING image before `build` overwrites it.
+#    Without this, rolling back means restoring source and rebuilding
+#    (~5 min on this VPS). With it, rollback is a retag and a restart.
+docker tag ai-gateway:dev ai-gateway:rollback-$(date +%F-%H%M)
+docker image ls ai-gateway
+```
+
+Fast rollback — code only, no rebuild:
+
+```bash
+docker tag ai-gateway:rollback-<stamp> ai-gateway:dev
+$C --profile observability up -d gateway worker
+curl -fsS https://api-str.click/health
+```
+
+Full rollback — source too (config, ops files, migrations):
+
+```bash
+$C --profile observability down
+tar xzf /root/ai-gateway-<stamp>.tgz -C /opt
+docker tag ai-gateway:rollback-<stamp> ai-gateway:dev
+$C --profile observability up -d
 ```
 
 Additive schema migrations do NOT need rolling back — old code ignores new
-columns.
+columns. That is what makes the image-only rollback sufficient in practice.
+
+Prune old rollback tags occasionally (`docker image rm ai-gateway:rollback-…`)
+— this VPS has limited disk.
 
 ## Errors
 
