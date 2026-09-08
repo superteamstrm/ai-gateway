@@ -851,6 +851,85 @@ Recipes live in `docs/server-setup.md §11.6`:
 |---|---|---|---|---|---|
 | _first entry will land on the 1st of the month after pilot launch_ | | | | | |
 
+## Adding a second domain to the gateway
+
+Done once for `qr.footclo.uk` on 2026-09-08. The procedure is designed so
+the LIVE domain cannot be affected — read the reasoning, not just the steps.
+
+### Why a separate site block
+
+`{$API_DOMAIN}`'s certificate comes from `import /etc/caddy/origin/*.caddy`
+and is issued for the `api-str.click` zone. A domain in a DIFFERENT zone
+added as a second hostname on that block would be served that certificate.
+Today Cloudflare is on **"Full"**, which does not validate the origin
+certificate at all, so it would appear to work — and would turn into an
+instant 526 the day the zone is moved to "Full (strict)", which it should
+be. Hence one block per zone, each with its own `tls`.
+
+### Why the certificate is NOT dropped in as `*.caddy`
+
+That glob is imported INSIDE the api-str.click block. A `.caddy` file in
+`ops/caddy/origin/` attaches its `tls` to THAT site. The second domain's
+certificate is therefore referenced by explicit path and named `*.pem`, so
+the existing `.gitignore` rule covers it.
+
+### Why this needs no container recreate
+
+`ops/caddy/origin/` and the Caddyfile are already bind-mounted, so nothing
+in `docker-compose.prod.yml` changes. That means `caddy reload` instead of
+`up -d` — and reload **validates the new config before swapping**, leaving
+the running config in place if anything is wrong. A typo cannot take the
+site down.
+
+### Steps
+
+```bash
+C="docker compose -f docker-compose.yml -f docker-compose.prod.yml"
+
+# 0. BLOCKING PRECONDITION. reload re-reads the WHOLE Caddyfile, so the
+#    api-str.click certificate must still be on disk. If this shows only
+#    tls.caddy.example, STOP and restore it first — otherwise reload drops
+#    the live domain's TLS and Caddy will try (and fail) to get an LE cert
+#    for a Cloudflare-proxied host.
+ls -la /opt/ai-gateway/ops/caddy/origin/
+
+# 1. Upload the new zone's certificate (from laptop). NEVER --delete here.
+scp cert.pem root@<host>:/opt/ai-gateway/ops/caddy/origin/<domain>.cert.pem
+scp key.pem  root@<host>:/opt/ai-gateway/ops/caddy/origin/<domain>.key.pem
+ssh root@<host> 'chmod 600 /opt/ai-gateway/ops/caddy/origin/<domain>.key.pem'
+
+# 2. Upload the Caddyfile (single file, no --delete, nothing else touched)
+scp ops/caddy/Caddyfile root@<host>:/opt/ai-gateway/ops/caddy/Caddyfile
+
+# 3. Validate INSIDE the container before applying anything
+$C exec caddy caddy validate --config /etc/caddy/Caddyfile
+
+# 4. Apply. Atomic: on failure the old config keeps serving.
+$C exec caddy caddy reload --config /etc/caddy/Caddyfile
+
+# 5. Verify BOTH domains, live one first
+curl -sS https://api-str.click/health
+curl -sS https://<domain>/health
+$C logs caddy --since 2m | grep -iE "error|reload"
+```
+
+### Rollback
+
+The change is one file plus one reload, so rollback is the same:
+
+```bash
+cd /opt/ai-gateway
+git checkout ops/caddy/Caddyfile          # or scp the previous copy back
+$C exec caddy caddy reload --config /etc/caddy/Caddyfile
+curl -sS https://api-str.click/health
+```
+
+Seconds, no restart, no effect on the gateway or the worker. The orphaned
+`*.pem` files can stay — nothing references them once the block is gone.
+
+If reload itself refuses (bad config), **nothing happened**: Caddy is still
+serving the previous configuration. Fix the file and reload again.
+
 ## Manual code deploy over rsync
 
 The normal path is push-to-main (CI builds, ssh's in, migrates, restarts).

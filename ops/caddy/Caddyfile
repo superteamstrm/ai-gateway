@@ -28,15 +28,15 @@
 	email {$ACME_EMAIL}
 }
 
-{$API_DOMAIN} {
-	# Optional TLS override. Empty by default → pure auto-Let's Encrypt
-	# (above). To use a Cloudflare Origin Certificate instead (when the DNS
-	# record is PROXIED through Cloudflare, where the LE HTTP-01 challenge
-	# can't reach the origin), drop a `tls.caddy` + cert.pem/key.pem into
-	# ops/caddy/origin/ — see that dir's tls.caddy.example. This import then
-	# makes Caddy serve the origin cert instead of issuing LE.
-	import /etc/caddy/origin/*.caddy
-
+# Shared gateway site body — imported by every hostname that fronts the
+# gateway. Extracted 2026-09-08 when a second domain was added, so the two
+# blocks cannot drift: the lb_try_* settings below are what stop a deploy
+# from serving a 30s window of 503s, and having them on only one domain
+# would be a trap nobody would find until an incident.
+#
+# Deliberately does NOT include `tls` — each site block supplies its own
+# certificate, because they belong to different Cloudflare zones.
+(gateway_site) {
 	# JSON access log → stdout → `docker compose logs -f caddy`.
 	log {
 		output stdout
@@ -90,6 +90,46 @@
 		lb_try_duration 20s
 		lb_try_interval 500ms
 	}
+}
+
+{$API_DOMAIN} {
+	# Optional TLS override. Empty by default → pure auto-Let's Encrypt
+	# (above). To use a Cloudflare Origin Certificate instead (when the DNS
+	# record is PROXIED through Cloudflare, where the LE HTTP-01 challenge
+	# can't reach the origin), drop a `tls.caddy` + cert.pem/key.pem into
+	# ops/caddy/origin/ — see that dir's tls.caddy.example. This import then
+	# makes Caddy serve the origin cert instead of issuing LE.
+	#
+	# NOTE the glob is `*.caddy`. Anything else dropped into that directory
+	# (e.g. a SECOND zone's cert, see the qr.footclo.uk block below) is
+	# ignored here — which is exactly what we want. Never give another
+	# zone's snippet a `.caddy` extension in this directory: it would attach
+	# that certificate to THIS site.
+	import /etc/caddy/origin/*.caddy
+
+	import gateway_site
+}
+
+# ---- Second domain: qr.footclo.uk ----------------------------------
+# Added 2026-09-08. A SEPARATE site block, not another hostname on the
+# block above, because that block's certificate is issued for the
+# api-str.click zone and does not cover footclo.uk. Sharing the block would
+# serve the wrong certificate here: invisible while Cloudflare is on
+# "Full" (which does not validate the origin cert at all) and an instant
+# 526 the day it is moved to "Full (strict)" — which it should be.
+#
+# The certificate is referenced by EXPLICIT path rather than through the
+# origin/*.caddy glob, for the reason spelled out above. Files live in the
+# already-mounted ops/caddy/origin/ directory — named `*.pem` so the
+# existing `.gitignore` rule covers them and they can never be committed —
+# so adding this domain needs
+# no compose change and therefore no container recreate — `caddy reload`
+# is enough, and reload validates before it swaps, leaving the old config
+# running if anything is wrong.
+qr.footclo.uk {
+	tls /etc/caddy/origin/qr.footclo.uk.cert.pem /etc/caddy/origin/qr.footclo.uk.key.pem
+
+	import gateway_site
 }
 
 {$GRAFANA_DOMAIN} {

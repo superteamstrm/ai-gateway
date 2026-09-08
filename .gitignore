@@ -28,4 +28,6 @@ yarn-error.log*
 # Cloudflare Origin Certificate + its Caddy snippet (secrets — never commit).
 # Only tls.caddy.example is tracked; the real cert/key/snippet are not.
 ops/caddy/origin/*.pem
+ops/caddy/origin/*.crt
+ops/caddy/origin/*.key
 ops/caddy/origin/tls.caddy
