@@ -881,6 +881,63 @@ in `docker-compose.prod.yml` changes. That means `caddy reload` instead of
 the running config in place if anything is wrong. A typo cannot take the
 site down.
 
+### Trap: rsync/scp of the Caddyfile does NOT reach the container
+
+`docker-compose.prod.yml` bind-mounts a **single file**:
+
+```yaml
+- ./ops/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+```
+
+A single-file bind mount is bound to the **inode**. `rsync` and `scp` do
+not overwrite in place — they write a temp file and `rename()` it, which
+allocates a NEW inode. The host path then points at the new file while the
+container keeps seeing the OLD one.
+
+The failure is silent and convincing: `caddy validate` and `caddy reload`
+both succeed, because they are reading the stale file. A second domain
+added this way produces a Cloudflare **525** (TLS handshake failed) — Caddy
+has no certificate for an SNI it does not know about.
+
+Confirm in ten seconds:
+
+```bash
+$C exec caddy grep -c <new-hostname> /etc/caddy/Caddyfile      # 0 = stale
+grep -c <new-hostname> /opt/ai-gateway/ops/caddy/Caddyfile     # >0 = host is fine
+```
+
+Two remedies:
+
+```bash
+# Preferred going forward — preserve the inode, so `caddy reload` works
+# and no container restart is needed:
+rsync -av --inplace <local>/ops/caddy/Caddyfile \
+  root@<host>:/opt/ai-gateway/ops/caddy/Caddyfile
+#   (or, on the host: `cat new > ops/caddy/Caddyfile`)
+
+# Recovery once the inode has already diverged — reload cannot help,
+# the container must re-bind:
+$C up -d --force-recreate caddy
+```
+
+Validate the file the HOST actually has by mounting the DIRECTORY, which
+sidesteps the inode problem entirely:
+
+```bash
+cd /opt/ai-gateway && set -a && . ./.env && set +a
+docker run --rm -e ACME_EMAIL -e API_DOMAIN -e GRAFANA_DOMAIN \
+  -v /opt/ai-gateway/ops/caddy:/etc/caddy:ro caddy:2.8 \
+  caddy validate --config /etc/caddy/Caddyfile
+```
+
+Read its output: it logs one `skipping automatic certificate management`
+line per configured domain. If the new hostname is not in that list, the
+config Caddy is about to load does not contain it — whatever the file on
+disk says.
+
+Note `ops/caddy/origin` is mounted as a DIRECTORY, so certificates dropped
+in there do not suffer this problem — only the Caddyfile does.
+
 ### Steps
 
 ```bash
