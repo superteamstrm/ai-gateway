@@ -110,13 +110,23 @@
 	import gateway_site
 }
 
-# ---- Second domain: qr.footclo.uk ----------------------------------
-# Added 2026-09-08. A SEPARATE site block, not another hostname on the
-# block above, because that block's certificate is issued for the
-# api-str.click zone and does not cover footclo.uk. Sharing the block would
-# serve the wrong certificate here: invisible while Cloudflare is on
-# "Full" (which does not validate the origin cert at all) and an instant
-# 526 the day it is moved to "Full (strict)" — which it should be.
+# ---- Additional gateway domains ------------------------------------
+# One SEPARATE site block per domain, never extra hostnames on the block
+# above: that block's certificate is issued for the api-str.click zone and
+# covers nothing else. Sharing a block would serve the wrong certificate —
+# invisible while a zone is on Cloudflare "Full" (which does not validate
+# the origin cert at all) and an instant 526 the day it moves to
+# "Full (strict)", which every zone should.
+#
+# Every domain here is its own Cloudflare zone, so each also carries its
+# own zone-level SSL/TLS mode. Set each one to Full (strict) — Flexible
+# does not merely weaken it, it BREAKS: Cloudflare would reach the origin
+# over plain HTTP, Caddy would answer its automatic 308 to HTTPS, and the
+# client would loop. Observed on footclo.uk 2026-09-09.
+#
+# The blocks are written out explicitly rather than generated from a
+# snippet with arguments. Two lines saved per domain is not worth the
+# indirection in a file where a mistake takes production TLS down.
 #
 # The certificate is referenced by EXPLICIT path rather than through the
 # origin/*.caddy glob, for the reason spelled out above. Files live in the
@@ -128,6 +138,36 @@
 # running if anything is wrong.
 qr.footclo.uk {
 	tls /etc/caddy/origin/qr.footclo.uk.cert.pem /etc/caddy/origin/qr.footclo.uk.key.pem
+
+	import gateway_site
+}
+
+newapi.banautapp.com {
+	tls /etc/caddy/origin/newapi.banautapp.com.cert.pem /etc/caddy/origin/newapi.banautapp.com.key.pem
+
+	import gateway_site
+}
+
+api2.zzetapp.com {
+	tls /etc/caddy/origin/api2.zzetapp.com.cert.pem /etc/caddy/origin/api2.zzetapp.com.key.pem
+
+	import gateway_site
+}
+
+aii.artpoldev.com {
+	tls /etc/caddy/origin/aii.artpoldev.com.cert.pem /etc/caddy/origin/aii.artpoldev.com.key.pem
+
+	import gateway_site
+}
+
+proto.anlappsgroup.com {
+	tls /etc/caddy/origin/proto.anlappsgroup.com.cert.pem /etc/caddy/origin/proto.anlappsgroup.com.key.pem
+
+	import gateway_site
+}
+
+ii.artapps.services {
+	tls /etc/caddy/origin/ii.artapps.services.cert.pem /etc/caddy/origin/ii.artapps.services.key.pem
 
 	import gateway_site
 }
