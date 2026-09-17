@@ -117,15 +117,20 @@ describe('adminAuthPlugin — rejection', () => {
     expect(Object.keys(missing.json().error).sort()).toEqual(['code', 'message']);
   });
 
-  it('KNOWN DIVERGENCE: the two 401 message TEXTS differ, despite admin-auth.ts claiming otherwise', async () => {
-    // admin-auth.ts comments the invalid-key branch as "Deliberately the
-    // same message as the missing-header case". It is not: the branches
-    // emit "Missing x-admin-key header" and "Invalid admin credential".
-    // A caller can therefore still tell "I sent nothing" from "I sent
-    // something wrong" — a mild oracle, and a comment that no longer
-    // describes the code. Pinned, not fixed: making the two identical is
-    // a behaviour change, and this test is here to force that decision
-    // consciously rather than let the comment keep drifting.
+  it('distinguishes ABSENT from WRONG, but never wrong from nearly-right', async () => {
+    // A deliberate split, resolved 2026-09-17 after a test flagged the
+    // code and its comment disagreeing.
+    //
+    // HIDDEN: every wrong key gets one identical message, so a guess
+    // cannot be told from a near-miss. That, plus the constant-time
+    // compare, is what stops the credential being probed a character at
+    // a time — and it is asserted in the near-miss block below.
+    //
+    // NOT hidden: "you sent no credential at all" reads differently from
+    // "your credential is wrong". An attacker learns nothing from it —
+    // they know what they sent — while an operator chasing a proxy that
+    // strips the header saves an hour. Pinned so the two messages are
+    // not quietly merged in the name of a symmetry that buys nothing.
     handles = await buildTestApp();
 
     const missing = await callAdmin(handles.app);

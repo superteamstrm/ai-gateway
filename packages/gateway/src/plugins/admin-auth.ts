@@ -58,9 +58,18 @@ const adminAuthPluginImpl: FastifyPluginAsync<AdminAuthPluginOptions> = async (a
       throw new AuthError(`Missing ${ADMIN_KEY_HEADER} header`);
     }
     if (!safeEqual(presented, opts.adminKey)) {
-      // Deliberately the same message as the missing-header case: a
-      // caller learns nothing about whether the key merely looked wrong
-      // or was close to right.
+      // ONE message for every wrong key, whatever it was. That is the
+      // property worth protecting: a caller must not be able to tell a
+      // random guess from a near-miss, which together with the
+      // constant-time compare above is what stops the key being probed
+      // character by character.
+      //
+      // This message DOES differ from the missing-header one above, and
+      // that is deliberate. "You sent no credential" tells an attacker
+      // nothing they did not already know, while it saves a legitimate
+      // operator an hour of debugging a proxy that strips the header.
+      // The distinction to hide is wrong-vs-nearly-right, not
+      // absent-vs-present. Pinned by a plugin test.
       throw new AuthError('Invalid admin credential');
     }
 
