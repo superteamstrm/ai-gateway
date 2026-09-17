@@ -21,7 +21,7 @@ export type {
   UpsertAutoRowInput,
 } from './pricing-repo.js';
 export { createProjectsRepo } from './projects-repo.js';
-export type { ProjectsRepo, ProjectsRepoDbClient } from './projects-repo.js';
+export type { ProjectIdentity, ProjectsRepo, ProjectsRepoDbClient } from './projects-repo.js';
 export { createRequestBillingRepo } from './request-billing-repo.js';
 export type {
   RequestBillingRepo,
@@ -39,6 +39,14 @@ export type {
   StatsRow,
   StatsTerminalStatus,
 } from './stats-repo.js';
+export { createUsageRepo } from './usage-repo.js';
+export type {
+  UsageChargeRow,
+  UsageEventRow,
+  UsageQueryInput,
+  UsageRepo,
+  UsageRepoOptions,
+} from './usage-repo.js';
 export type {
   FindUnbilledTerminalInput,
   InFlightStatus,

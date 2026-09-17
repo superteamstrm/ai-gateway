@@ -64,6 +64,28 @@ const ConfigSchema = z.object({
   PIKA_API_KEY: z.preprocess((v) => (v === '' ? undefined : v), z.string().min(1).optional()),
 
   /**
+   * Credential for the cross-project admin usage export
+   * (`GET /v1/admin/usage`, header `X-Admin-Key`). OPTIONAL and opt-in:
+   * unset → the route is NOT mounted at all (404), which is the safe
+   * default for an endpoint that reads every tenant's usage and spend.
+   *
+   * This is the only credential in the system that is not scoped to one
+   * project, so treat it accordingly:
+   * - Generate it with real entropy, e.g. `openssl rand -base64 36`.
+   * - Rotation and revocation are an env edit plus a gateway restart —
+   *   there is no `revoked_at` for it. If per-key revocation, expiry or
+   *   multiple admin holders are ever needed, this belongs in a table
+   *   rather than an env var (TODO #54).
+   * - Every accepted admin read is logged as `event: 'admin_read'` — the
+   *   only forensic trail this credential has.
+   *
+   * Empty-string → undefined preprocess so a Compose `${ADMIN_API_KEY:-}`
+   * substitution producing '' cannot boot a gateway whose admin key is
+   * the empty string.
+   */
+  ADMIN_API_KEY: z.preprocess((v) => (v === '' ? undefined : v), z.string().min(32).optional()),
+
+  /**
    * Pika API base URL. Defaults to the only host its OpenAPI document
    * declares. Configurable because that host is named `dev` and a
    * production host, if one exists, must be switchable without a code

@@ -16,6 +16,7 @@ import {
   RateLimitService,
   type SentryHandle,
   StatsBuffer,
+  UsageService,
   clickhouseProbe,
   createApiKeysRepo,
   createClickHouseClient,
@@ -29,6 +30,7 @@ import {
   createRedisStorageTokenCache,
   createRequestsRepo,
   createSentryPinoStream,
+  createUsageRepo,
   initSentry,
   schema,
 } from '@ai-gateway/core';
@@ -218,6 +220,27 @@ export function buildAppFromConfig(config: Config): BuiltApp {
   // deploys unaffected), mirroring the worker's FAL_ADMIN_API_KEY gate.
   // Reuses the SAME pricingService + statsBuffer as the queue path, so chat
   // cost/usage lands in the same ClickHouse request_events + Grafana.
+  // Admin usage export — opt-in on ADMIN_API_KEY, same shape as chat on
+  // GEMINI_API_KEY. Reuses the gateway's existing ClickHouse client
+  // (built above for the readiness probe) rather than opening a second
+  // connection pool.
+  const adminUsage = config.ADMIN_API_KEY
+    ? {
+        usageService: new UsageService({
+          usageRepo: createUsageRepo({ clickhouse: clickhouse.client }),
+          projectsRepo,
+          logger,
+        }),
+        adminKey: config.ADMIN_API_KEY,
+      }
+    : undefined;
+  logger.info(
+    { adminUsageEnabled: adminUsage !== undefined },
+    adminUsage !== undefined
+      ? 'admin usage export enabled (GET /v1/admin/usage, header X-Admin-Key)'
+      : 'admin usage export NOT mounted — ADMIN_API_KEY is unset',
+  );
+
   const chatService = config.GEMINI_API_KEY
     ? new ChatService({
         provider: new GeminiChatProvider({ logger, metrics }),
@@ -255,6 +278,9 @@ export function buildAppFromConfig(config: Config): BuiltApp {
       authServices: { jwtService, apiKeyService },
       queueService,
       chatService,
+      // Present only when ADMIN_API_KEY is set; app.ts mounts the admin
+      // scope on its own and skips it entirely when absent.
+      ...(adminUsage ? { adminUsage } : {}),
       rateLimitService,
       storage: { provider: storageProvider, defaultFalApiKey: config.FAL_API_KEY },
       lifecycle: { db, redis, clickhouse },

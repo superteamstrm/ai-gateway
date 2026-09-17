@@ -9,6 +9,7 @@ import type {
   SentryHandle,
   StatsService,
   StorageProvider,
+  UsageService,
 } from '@ai-gateway/core';
 import { noopMetricsRecorder } from '@ai-gateway/core';
 import type { MetricsRegistry } from '@ai-gateway/core';
@@ -19,9 +20,11 @@ import Fastify, {
 } from 'fastify';
 import { type SerializerFn, stdSerializers } from 'pino';
 import { type ShutdownLifecycle, registerShutdownHooks } from './lifecycle.js';
+import { adminAuthPlugin } from './plugins/admin-auth.js';
 import { authPlugin } from './plugins/auth.js';
 import { errorHandlerPlugin } from './plugins/error.js';
 import { rateLimitPlugin } from './plugins/rate-limit.js';
+import { registerAdminUsageRoute } from './routes/admin/usage.js';
 import { registerChatCompletionsRoute } from './routes/chat/completions.js';
 import { registerHealthRoutes } from './routes/health.js';
 import { registerQueueImagesUploadRoute } from './routes/images/upload.js';
@@ -114,6 +117,16 @@ export interface AppOptions {
    * is reflected back in `response.rate_limit.current_rpm`.
    */
   statsService?: Pick<StatsService, 'getStats'>;
+  /**
+   * Admin usage export (`GET /v1/admin/usage`). Present only when
+   * ADMIN_API_KEY is configured — see the registration block below for
+   * why it gets a scope of its own rather than a route in the tenant
+   * scope.
+   */
+  adminUsage?: {
+    readonly usageService: Pick<UsageService, 'getUsage'>;
+    readonly adminKey: string;
+  };
   /**
    * Shutdown lifecycle handles. When provided, `buildApp` registers Fastify
    * `onClose` hooks for db, redis and statsWriter (LIFO execution — see
@@ -226,6 +239,25 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
             metrics: options.metrics ?? noopMetricsRecorder,
           });
         }
+      },
+      { prefix: '/v1' },
+    );
+  }
+
+  // Admin usage export — a SIBLING scope, deliberately not a route inside
+  // the tenant scope above. It carries neither `authPlugin` nor
+  // `rateLimitPlugin`: the tenant hook establishes "a request may only
+  // ever touch authContext.project", and this endpoint reads across
+  // projects by design. Registering it here means that hook is not
+  // bypassed — it is never installed, so `request.authContext` does not
+  // exist on this path at all. Opt-in on ADMIN_API_KEY, the same shape
+  // as chat on GEMINI_API_KEY and pika on PIKA_API_KEY.
+  if (options.adminUsage) {
+    const adminUsage = options.adminUsage;
+    await app.register(
+      async (scope) => {
+        await scope.register(adminAuthPlugin, { adminKey: adminUsage.adminKey });
+        await registerAdminUsageRoute(scope, { usageService: adminUsage.usageService });
       },
       { prefix: '/v1' },
     );

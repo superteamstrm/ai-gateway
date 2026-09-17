@@ -996,6 +996,124 @@ Note the backup file must NOT be named `*.caddy` and must not live in
 If reload itself refuses (bad config), **nothing happened**: Caddy is still
 serving the previous configuration. Fix the file and reload again.
 
+## Admin usage export
+
+`GET /v1/admin/usage` — cross-project usage and spend. The only endpoint
+that reads more than one project. Full contract in ARCHITECTURE.md §6.8.
+
+### Enabling it
+
+```bash
+# Generate a real credential — minimum 32 chars, enforced at boot.
+openssl rand -base64 36
+
+# /opt/ai-gateway/.env
+ADMIN_API_KEY=<the value>
+
+cd /opt/ai-gateway
+C="docker compose -f docker-compose.yml -f docker-compose.prod.yml"
+$C up -d --force-recreate gateway
+$C logs gateway --tail=30 | grep -i "admin usage"
+```
+
+Expect `admin usage export enabled (GET /v1/admin/usage, header X-Admin-Key)`.
+Unset the variable and restart to turn it off — the route is then not
+mounted at all and returns 404, which is the correct safe default.
+
+Gateway only. The worker does not read this variable.
+
+### Using it
+
+```bash
+# One app
+curl -sS -H "X-Admin-Key: $ADMIN_API_KEY" \
+  "https://api-str.click/v1/admin/usage?firebase_aud=<aud>&from=2026-09-01&to=2026-10-01" | jq .
+
+# Every app (omit firebase_aud)
+curl -sS -H "X-Admin-Key: $ADMIN_API_KEY" \
+  "https://api-str.click/v1/admin/usage?from=2026-09-01&to=2026-10-01" | jq '.totals'
+```
+
+`[from, to)` is half-open and UTC: `to=2026-10-01` excludes October 1st.
+Max window 366 days.
+
+### Reading the cost
+
+`total_usd` is the sum of two columns, and both stay visible:
+
+| Field | Source | Covers |
+|---|---|---|
+| `table_priced_usd` | our `pricing` table | Gemini chat (synchronous — nothing to bill afterwards) |
+| `provider_reported_usd` | what the provider charged | fal, Pika |
+
+They never both apply to one request, so the sum is total spend rather
+than a double count. If `table_priced_usd` is 0 across the board that is
+expected — `ops/pricing/` ships only `gemini.csv`.
+
+**Cross-check against the provider** when a number looks wrong:
+
+```bash
+# Pika's own ledger for the same day
+curl -sS -H "X-API-Key: $PIKA_API_KEY" \
+  "https://api.dev.pika.art/billing/spend/daily?start_date=2026-09-01&end_date=2026-09-01"
+```
+
+A gap usually means one of: a charge that has not settled yet (fal's
+billing-sync lags ~5 min and fal itself can take hours), spend made
+outside the gateway (a curl straight to the provider has no `requests`
+row), or `worker_pika_settle_outcomes_total{outcome="abandoned"}` firing
+— a Pika charge we failed to record at all.
+
+### An `orphaned` block in the response
+
+Means ClickHouse holds spend under a `project_id` that no longer exists in
+Postgres. It is reported separately so `totals` stays exactly the sum of
+`projects[]`, but the money was real — add it when reconciling against a
+provider ledger. Find the rows with:
+
+```bash
+$C logs gateway --since 24h | grep usage_orphan_project
+```
+
+### Window skew is real and is declared in the response
+
+`window.events_filtered_on` is `request_events.ts`; `charges_filtered_on`
+is `request_billing.billed_ts`. A request made at 23:59 can carry a
+charge stamped the next day, so a single-day export can show requests
+whose charge appears in the next one. Re-running a past window later
+settles it. This is why a month-end report should be run a day or two
+into the next month, not at 00:05.
+
+### What it cannot tell you
+
+`coverage.excludes` repeats this in every response, deliberately, so an
+integration does not read absence as zero: **401, 429 and route-level
+400s never reach ClickHouse.** They are rejected by plugins that have no
+stats buffer, and exist only in the gateway logs. If someone asks "why
+are my clients failing", this endpoint cannot answer for the three
+commonest failures — go to the logs:
+
+```bash
+$C logs gateway --since 2h | grep -E '"statusCode":(401|429)'
+```
+
+### Rotating or revoking the key
+
+Edit `ADMIN_API_KEY` in `.env` and recreate the gateway. There is no
+per-key `revoked_at` and no expiry — one env var is the whole story
+(TODO #54 if that stops being enough).
+
+Every accepted call logs `event: "admin_read"` with the route, method
+and caller IP, and never the key. That log is the only audit trail this
+credential has:
+
+```bash
+$C logs gateway --since 24h | grep admin_read
+```
+
+An `admin_read` you cannot account for is an incident: rotate first, ask
+questions after.
+
 ## Manual code deploy over rsync
 
 The normal path is push-to-main (CI builds, ssh's in, migrates, restarts).

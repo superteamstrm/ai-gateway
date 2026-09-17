@@ -1407,3 +1407,37 @@ Surfaced while adding Pika coverage, pre-existing and unrelated to it.
   output) untouched.
 - **Current impact**: low but real — the safety net has a hole exactly where
   we lean on it hardest, and it silently widens as more tests are added.
+
+## #54 [OPEN] Admin credential is a single env var with no revocation
+
+`ADMIN_API_KEY` (added with `GET /v1/admin/usage`, ARCHITECTURE.md §6.8) is
+the first credential in this system that is NOT scoped to one project: it
+reads every tenant's usage and spend.
+
+What it has today: constant-time comparison, a minimum length enforced at
+boot, a separate header (`X-Admin-Key`) so it cannot be confused with a
+tenant bearer token, its own Fastify scope so the tenant auth hook is not
+merely bypassed but absent, opt-in mounting (unset ⇒ 404), and an
+`event: "admin_read"` log line per accepted call.
+
+What it does NOT have:
+- **No revocation.** Rotation is an env edit plus a container recreate.
+  There is no `revoked_at`, so a leaked key stays valid until someone
+  notices and redeploys.
+- **No expiry**, and no way to hand a time-boxed credential to a contractor.
+- **One holder.** Two consumers must share the same secret, so rotating for
+  one rotates for both, and the audit log cannot tell them apart.
+- **No usage tracking of its own.** The `admin_read` log is the entire
+  forensic record; log retention is the compose `logging` config.
+
+- **Trigger**: a second consumer needs access, a key is suspected leaked, or
+  someone asks for a time-boxed credential.
+- **Plan**: an `admin_keys` table mirroring `api_keys` (sha256 hash,
+  prefix, label, `created_at`, `last_used_at`, `revoked_at`), verified by a
+  service the way `ApiKeyService` verifies tenant keys, with the env var kept
+  as a bootstrap fallback. That also fixes the related gap that
+  `api_keys.last_used_at` is written by nothing outside its own test, so
+  neither credential type currently has real usage forensics.
+- **Current impact**: low while there is exactly one internal consumer and
+  the key is opt-in — but the blast radius is every tenant's spend data, so
+  this should not sit open indefinitely.
