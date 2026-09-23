@@ -86,4 +86,15 @@ describe('Root-level pnpm aliases — registration chain (smoke)', () => {
     expect(stderr).toMatch(/YYYY-MM-DD/);
     expect(stderr).toMatch(/fal-billed-usd/);
   }, 30000);
+
+  it('`pnpm report:generations` resolves and runs the script', async () => {
+    // Unlike the two above this is a shell script under ops/scripts,
+    // reached through the alias rather than the scripts workspace — so
+    // this also pins that the file stays executable (a lost +x bit
+    // surfaces as a pnpm ENOENT, not as exit 2).
+    const { code, stderr } = await runPnpmAlias('report:generations');
+    expect(code).toBe(2);
+    expect(stderr).toMatch(/Usage:/);
+    expect(stderr).toMatch(/project_id/);
+  }, 30000);
 });

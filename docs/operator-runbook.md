@@ -996,6 +996,79 @@ Note the backup file must NOT be named `*.caddy` and must not live in
 If reload itself refuses (bad config), **nothing happened**: Caddy is still
 serving the previous configuration. Fix the file and reload again.
 
+## Per-project generation report (CSV)
+
+```bash
+pnpm report:generations <project_id> [hours]      # default 24h
+# or directly: ops/scripts/report-generations.sh <project_id> [hours]
+```
+
+Runs from an operator laptop, reads production over ssh, writes a CSV to
+`~/Downloads/` and prints the failure summary to the terminal. Read-only —
+nothing is written on the server.
+
+`LOCAL=1` points it at the dev docker-compose stack instead, which is how
+it is exercised without touching production.
+
+### One row per GENERATION, not per analytics row
+
+This is the part that matters, and it is why the report exists rather than
+a hand-written query. A content-blocked generation writes TWO rows for one
+request:
+
+```
+/v1/queue/submit  completed                                 <- reached terminal
+/v1/queue/result  failed   content_policy_violation         <- returned nothing
+```
+
+Both carry the same `request_id` and `fal_request_id`. The job ran at the
+provider and WAS charged for.
+
+Counting raw rows double-counts. Filtering the `/v1/queue/result` rows out
+is worse: the generation then reads as `completed`, and a project whose
+generations were all blocked reports **0% errors**. Seen on `ai-babe`
+2026-09-23 — three of seven generations blocked, and the naive query said
+everything was fine.
+
+The report groups by `request_id` and derives one outcome per generation:
+
+| `outcome` | meaning |
+|---|---|
+| `ok` | completed and produced output |
+| `no_output` | completed and charged, result empty or blocked |
+| `failed` | provider rejected or errored the job |
+| `timeout` | sweeper gave up waiting |
+
+`fail_pct` counts everything that is not `ok` — from the caller's side a
+blocked generation is the same disappointment as a failed one, except it
+also cost money.
+
+### Reading the output
+
+- **`blocked_no_output` high** — not a gateway fault and not a provider
+  fault: the model ran, was paid for, and the content filter stopped the
+  result. Look at the prompts or input images on the app side.
+- **`rejected before a job existed`** is a separate block: submit failures
+  (`request_id = ''`), which cost nothing but still returned an error.
+- **Wrong identifier** — the script checks `projects` first and prints the
+  whole list on a miss, so an empty CSV is never ambiguous between "no
+  traffic" and "wrong id". It wants `projects.id` (UUID), not
+  `firebase_aud`.
+
+### What it cannot show
+
+401, 429 and route-level 400s never reach ClickHouse — the plugins that
+reject them have no stats buffer. The real client-visible error rate is
+HIGHER than `fail_pct`. For those:
+
+```bash
+$C logs gateway --since 24h | grep -E '"statusCode":(401|429)'
+```
+
+`error_message` is always empty by design (CLAUDE.md §6.3), so `error_code`
+is the whole machine-readable story; the human text is in the gateway log,
+findable by `request_id`.
+
 ## Admin usage export
 
 `GET /v1/admin/usage` — cross-project usage and spend. The only endpoint
