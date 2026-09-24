@@ -474,6 +474,63 @@ Two limits worth knowing:
 - Only ONE future row per (model, unit) can exist, since `manual` is a
   single slot. A second change needs the first to be superseded by then.
 
+### 1c. Backfilling rows that were written unpriced
+
+Adding a rate prices future requests only — `cost_usd` is stamped onto the
+`request_events` row at terminal time. But the rows already written are
+**recoverable**, because the row stores `input_tokens` / `output_tokens`
+next to the NULL cost. So this is a ClickHouse mutation, not a lost cause.
+
+It matters more than it sounds. On 2026-09-24 `gemini-3.6-flash` had 20787
+unpriced requests across ten projects — roughly $122 of real spend absent
+from Grafana, from `/v1/admin/usage`, and from every per-project report.
+
+```bash
+# 1. What can be fixed, and which models the pricing table can now price
+ops/scripts/backfill-unpriced-cost.sh
+
+# 2. Dry run — reports, writes nothing. This is the default.
+ops/scripts/backfill-unpriced-cost.sh gemini-3.6-flash
+
+# 3. Write
+APPLY=1 ops/scripts/backfill-unpriced-cost.sh gemini-3.6-flash
+```
+
+`LOCAL=1` runs the whole thing against the dev docker-compose stack;
+`PROVIDER=` and a trailing `[days]` narrow the scope further.
+
+Four properties worth knowing, because they are what make it safe to run:
+
+- **The rate is read from the `pricing` table, never typed on the command
+  line.** Same predicate and ordering as `PricingRepo.findActive*`, so a
+  backfill cannot disagree with what the live path would have charged. A
+  price passed as an argument is a second source of truth, and a wrong cost
+  is invisible — it looks exactly like a right one.
+- **It refuses when the target rows carry a `request_billing` charge**
+  (exit 4). Total spend is `request_events.cost_usd +
+  request_billing.fal_cost_usd` and the admin export ADDS them, so writing
+  our estimate onto a row the provider already charged for double-counts
+  the money everywhere. This is why an unpriced `fal` or `pika` model is
+  **not** something to fix here: its real cost is already in
+  `request_billing`, and `unpriced` only means we hold no estimate of our
+  own.
+- **Zero-token rows are left alone.** A chat request that failed before
+  Google returned a usage block has 0/0 tokens; pricing it at $0 would
+  assert it was free, which is a different claim from "we do not know". So
+  `still_unpriced` is normally non-zero after a successful run.
+- **It is idempotent.** The predicate includes `is_unpriced = 1`, so a
+  second run finds nothing and cannot double-apply.
+
+The rate applied is the one active **today**, applied uniformly across the
+window — an estimate, not a replay of history. That is the best available
+figure (the rows are unpriced precisely because no rate existed at the
+time), but a mid-window provider price change is flattened by it.
+
+Verified end to end on 2026-09-24 against the dev stack: two priceable rows
+(1000000/500000 and 700/300 tokens at $0.75/$3.75 per 1M) produced exactly
+the hand-computed $2.62665, the zero-token row stayed unpriced, a charged
+`fal` row was refused with exit 4, and a second apply changed nothing.
+
 ### 1d. When Google publishes more than one rate for a model
 
 The CSV holds exactly one `token_input` and one `token_output` rate per
@@ -489,20 +546,20 @@ cannot be told apart after the fact.
 
 Entered: **the image rate**. These ids exist to generate images, so the
 image rate is right for the overwhelming majority of calls, and the failure
-mode of the other choice is worse — a 10x under-count of real spend looks
+mode of the other choice is worse — a 10× under-count of real spend looks
 like a cheap model rather than like a missing number. A text-only call to an
-image model is over-charged 10x in our estimate as a result; if that ever
+image model is over-charged 10× in our estimate as a result; if that ever
 becomes a meaningful share of traffic, splitting the unit is the fix.
 
 **Input tiered by context length** — `gemini-2.5-pro` is $1.25 per 1M up to
-200k input tokens and $2.50 above; output $10 -> $15. `gemini-3.1-pro-preview`
-is $2 -> $4 and $12 -> $18. `gemini-2.5-computer-use` likewise.
+200k input tokens and $2.50 above; output $10 → $15. `gemini-3.1-pro-preview`
+is $2 → $4 and $12 → $18. `gemini-2.5-computer-use` likewise.
 
-Entered: **the <=200k rate**, because the schema cannot express the tier —
+Entered: **the ≤200k rate**, because the schema cannot express the tier —
 `(provider, model, unit, source)` admits one row, and `unit` is an enum of
 `image | megapixel | second | token | token_input | token_output` with no
 notion of a threshold. Long-context requests are therefore **under-priced,
-by up to 2x**. Whether that matters is measurable, not a judgement call:
+by up to 2×**. Whether that matters is measurable, not a judgement call:
 
 ```sql
 SELECT model, countIf(input_tokens > 200000) AS long_ctx, count() AS total
@@ -514,7 +571,7 @@ GROUP BY model HAVING long_ctx > 0
 If that returns nothing, the limitation is theoretical. Fixing it properly
 means a threshold column on `pricing`, a widened unique key, a tier-aware
 `findActiveByUnit` (the token count is already known at pricing time), and a
-CSV column — roughly 1.5-2 days with tests and a migration.
+CSV column — roughly 1.5–2 days with tests and a migration.
 
 **Input tiered by modality** — audio input is dearer than text on several
 models. Same limitation, same choice: the text rate is entered. Our chat

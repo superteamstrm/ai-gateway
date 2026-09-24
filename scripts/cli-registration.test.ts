@@ -41,10 +41,10 @@ interface PnpmRunResult {
   readonly stderr: string;
 }
 
-/** Run `pnpm <alias>` from the repo root with no extra args. */
-async function runPnpmAlias(alias: string): Promise<PnpmRunResult> {
+/** Run `pnpm <alias> [args…]` from the repo root. */
+async function runPnpmAlias(alias: string, args: readonly string[] = []): Promise<PnpmRunResult> {
   return await new Promise<PnpmRunResult>((resolvePromise, rejectPromise) => {
-    const proc = spawn('pnpm', [alias], {
+    const proc = spawn('pnpm', [alias, ...args], {
       cwd: REPO_ROOT,
       env: {
         ...process.env,
@@ -96,5 +96,17 @@ describe('Root-level pnpm aliases — registration chain (smoke)', () => {
     expect(code).toBe(2);
     expect(stderr).toMatch(/Usage:/);
     expect(stderr).toMatch(/project_id/);
+  }, 30000);
+
+  it('`pnpm backfill:unpriced --help` resolves and runs the script', async () => {
+    // `--help`, not no-args: with no arguments this script enters its
+    // discovery mode, which ssh-es to production to list what is
+    // unpriced. Read-only, but a unit test must not reach for the
+    // network — so the registration is pinned through the help path,
+    // which exits 0 before touching anything.
+    const { code, stderr } = await runPnpmAlias('backfill:unpriced', ['--help']);
+    expect(code).toBe(0);
+    expect(stderr).toMatch(/Usage:/);
+    expect(stderr).toMatch(/APPLY=1/);
   }, 30000);
 });

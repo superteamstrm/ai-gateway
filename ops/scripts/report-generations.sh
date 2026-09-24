@@ -56,9 +56,11 @@
 # report their own charge into `request_billing`, so a queue request can be
 # `unpriced` here and still be correctly billed.
 #
-# Fixing it is not retroactive. `cost_usd` is stamped onto the row at
-# terminal time, so adding a CSV rate prices FUTURE requests only; rows
-# already written stay unpriced forever.
+# Adding the CSV rate prices FUTURE requests only — `cost_usd` is stamped
+# onto the row at terminal time. The rows already written are recoverable
+# though, because the row keeps `input_tokens` / `output_tokens` next to
+# the NULL cost: `ops/scripts/backfill-unpriced-cost.sh <model>` reads the
+# rate back out of the pricing table and rewrites them.
 #
 # ## What this CANNOT show
 #
@@ -194,7 +196,8 @@ if [ "${UNPRICED:-0}" != "0" ]; then
 	GROUP BY provider, model ORDER BY requests DESC" </dev/null >&2
 	echo "   provider=google -> add token_input + token_output rows to ops/pricing/gemini.csv," >&2
 	echo "   then: pnpm sync:pricing-from-csv ops/pricing/gemini.csv" >&2
-	echo "   NOTE: pricing is not retroactive; rows already written stay unpriced." >&2
+	echo "   then backfill the rows already written (dry run by default):" >&2
+	echo "     ops/scripts/backfill-unpriced-cost.sh <model>" >&2
 fi
 
 # Chat is a DIFFERENT shape of request and gets its own block. ChatService
