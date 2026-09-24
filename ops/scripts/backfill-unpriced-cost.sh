@@ -283,5 +283,19 @@ if [ "${LOCAL:-}" = "1" ]; then
 	REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 	LOCAL_REPO="$REPO_ROOT" bash -c "$REMOTE_BODY" _ "$MODEL" "$DAYS" local "$PROVIDER" "$APPLY"
 else
-	ssh "$HOST" bash -s -- "$MODEL" "$DAYS" remote "$PROVIDER" "$APPLY" <<<"$REMOTE_BODY"
+	# `ssh host bash -s -- "$MODEL" …` does NOT work: ssh joins its arguments
+	# into ONE command string and the remote shell splits it again, so an
+	# EMPTY argument vanishes in transit. With no model (discovery mode)
+	# only four arguments arrive, and `set -u` aborts on `$5` before the
+	# script prints anything — which reads as a broken script rather than
+	# as a quoting problem.
+	#
+	# `printf %q` renders an empty string as `''`, which survives the remote
+	# shell's re-parse as a real empty argument. Local mode never had the
+	# bug because `bash -c … _ "$MODEL"` passes arguments directly.
+	REMOTE_ARGS=$(printf '%q ' "$MODEL" "$DAYS" remote "$PROVIDER" "$APPLY")
+	# SSH_BIN exists so the argument handoff can be regression-tested with a
+	# stand-in that joins and re-parses exactly as ssh does. Nothing else
+	# should set it.
+	"${SSH_BIN:-ssh}" "$HOST" "bash -s -- $REMOTE_ARGS" <<<"$REMOTE_BODY"
 fi
