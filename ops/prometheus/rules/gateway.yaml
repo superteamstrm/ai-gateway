@@ -91,15 +91,39 @@ groups:
   - name: gateway-warning
     interval: 60s
     rules:
+      # Telegram, and after 5 minutes rather than an hour — because this is
+      # the ONLY automatic signal that a model needs a price, and it was
+      # missed for a month.
+      #
+      # `notify: telegram` was absent, so this sat in the warning Slack
+      # channel alongside cache-hit-rate and rate-limit noise. Between
+      # 2026-08 and 2026-09-24 an app shipped `gemini-3.6-flash`, a model
+      # with no CSV row, and 20787 requests went out unpriced (~$122 of
+      # spend absent from every report) with nobody reading the line that
+      # said so.
+      #
+      # `for: 1h` compounded it. The expression is ALREADY a 1-hour
+      # window, so `for: 1h` on top means the first notification cannot
+      # arrive until an hour after the first unpriced request — and for a
+      # burst that then stops, the condition goes false as soon as the
+      # burst leaves the lookback, so the alert fires roughly as it is
+      # about to resolve itself. The operator gets a few minutes of
+      # firing, an hour late. `for: 5m` fires while the model is still
+      # being called, which is when the CSV can be fixed before the next
+      # thousand requests.
+      #
+      # Google publishes no price API, so nothing here can fix itself. The
+      # alert is the whole mechanism: it must reach a human the same day.
       - alert: pricing_unpriced_model_appeared
         expr: increase(pricing_unpriced_total[1h]) > 0
-        for: 1h
+        for: 5m
         labels:
           severity: warning
           service: gateway
+          notify: telegram
         annotations:
           summary: "Unpriced pricing lookup detected"
-          description: "A request hit a model that has no entry in the pricing CSV. Update the CSV via `pnpm sync:pricing-from-csv`."
+          description: "A request hit a model that has no entry in the pricing CSV. Add token_input + token_output rows to ops/pricing/gemini.csv, import with `pnpm sync:pricing-from-csv`, then backfill the rows already written with `ops/scripts/backfill-unpriced-cost.sh`."
           runbook: "docs/operator-runbook.md#pricing-maintenance-monthly-cadence"
 
       - alert: cache_corruption_post_deploy

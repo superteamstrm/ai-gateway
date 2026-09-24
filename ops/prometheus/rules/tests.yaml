@@ -139,17 +139,73 @@ tests:
       - series: 'pricing_unpriced_total'
         values: '0+1x180'
     alert_rule_test:
+      # 10m, not just 130m: the whole point of dropping `for` from 1h to
+      # 5m is that a human hears about a new model the same hour it
+      # ships. A test that only evaluates at 130m passes for `for: 1h`
+      # too and would not have caught the month of silent unpriced
+      # traffic this alert exists to prevent.
+      - eval_time: 10m
+        alertname: pricing_unpriced_model_appeared
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: gateway
+              notify: telegram
+              alertname: pricing_unpriced_model_appeared
+            exp_annotations:
+              summary: 'Unpriced pricing lookup detected'
+              description: 'A request hit a model that has no entry in the pricing CSV. Add token_input + token_output rows to ops/pricing/gemini.csv, import with `pnpm sync:pricing-from-csv`, then backfill the rows already written with `ops/scripts/backfill-unpriced-cost.sh`.'
+              runbook: 'docs/operator-runbook.md#pricing-maintenance-monthly-cadence'
       - eval_time: 130m
         alertname: pricing_unpriced_model_appeared
         exp_alerts:
           - exp_labels:
               severity: warning
               service: gateway
+              notify: telegram
               alertname: pricing_unpriced_model_appeared
             exp_annotations:
               summary: 'Unpriced pricing lookup detected'
-              description: 'A request hit a model that has no entry in the pricing CSV. Update the CSV via `pnpm sync:pricing-from-csv`.'
+              description: 'A request hit a model that has no entry in the pricing CSV. Add token_input + token_output rows to ops/pricing/gemini.csv, import with `pnpm sync:pricing-from-csv`, then backfill the rows already written with `ops/scripts/backfill-unpriced-cost.sh`.'
               runbook: 'docs/operator-runbook.md#pricing-maintenance-monthly-cadence'
+
+  # =====================================================================
+  # pricing_unpriced_model_appeared — a BURST that stops
+  # =====================================================================
+  # The realistic shape of the incident: one release ships an unknown
+  # model id, it is called hard for a few minutes, then the release is
+  # rolled back or the traffic moves on. Under `for: 1h` this could not
+  # notify anyone until an hour later, by which time the burst has left
+  # the `increase[1h]` lookback and the alert resolves — a few minutes of
+  # firing, an hour after anything could be done about it. Under `for: 5m`
+  # it fires while the requests are still going out.
+  - name: pricing_unpriced_model_appeared catches a short burst
+    interval: 1m
+    input_series:
+      # Five unpriced lookups over five minutes, then flat: the model
+      # stopped being called.
+      - series: 'pricing_unpriced_total'
+        values: '0+1x5 5x70'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: pricing_unpriced_model_appeared
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: gateway
+              notify: telegram
+              alertname: pricing_unpriced_model_appeared
+            exp_annotations:
+              summary: 'Unpriced pricing lookup detected'
+              description: 'A request hit a model that has no entry in the pricing CSV. Add token_input + token_output rows to ops/pricing/gemini.csv, import with `pnpm sync:pricing-from-csv`, then backfill the rows already written with `ops/scripts/backfill-unpriced-cost.sh`.'
+              runbook: 'docs/operator-runbook.md#pricing-maintenance-monthly-cadence'
+      # Once the burst is out of the lookback the counter is flat again
+      # and the alert must clear on its own — an unpriced alert that
+      # sticks after the model stopped being called trains operators to
+      # ignore it.
+      - eval_time: 70m
+        alertname: pricing_unpriced_model_appeared
+        exp_alerts: []
 
   # =====================================================================
   # worker_stats_flush_stalled — written=0 AND submitted>0 for 5m
