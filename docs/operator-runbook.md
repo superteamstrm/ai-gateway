@@ -348,6 +348,15 @@ file ~/Documents/fal-pricing-2026-05.csv
 pnpm sync:pricing-from-csv ~/Documents/fal-pricing-2026-05.csv
 ```
 
+**Pass an ABSOLUTE path.** `pnpm` runs the script with its cwd in
+`scripts/`, so a repo-relative path fails with a confusing
+`ENOENT: ... 'ops/pricing/gemini.csv'` — the same error text as the
+production case in §1a, but a different cause. For the in-repo CSV:
+
+```bash
+pnpm sync:pricing-from-csv "$PWD/ops/pricing/gemini.csv"
+```
+
 Per-row outcomes print to stdout as JSON-lines; the final line
 is a summary. Example:
 
@@ -428,7 +437,13 @@ no code change, and it was verified end to end on 2026-09-24:
 -- run on the prod Postgres
 INSERT INTO pricing (provider, model, unit, unit_price_usd, source, effective_from, notes)
 VALUES ('google','gemini-3.6-flash','token_input',  0.00000150,'manual','2027-01-01T00:00:00Z','Google list price doubles 2027-01-01'),
-       ('google','gemini-3.6-flash','token_output', 0.00000750,'manual','2027-01-01T00:00:00Z','Google list price doubles 2027-01-01');
+       ('google','gemini-3.6-flash','token_output', 0.00000750,'manual','2027-01-01T00:00:00Z','Google list price doubles 2027-01-01'),
+       -- 3.7 and 3.8 carry the SAME introductory pricing and the same
+       -- 2027-01-01 doubling. Entered now, before any app adopts them.
+       ('google','gemini-3.7-flash','token_input',  0.00000150,'manual','2027-01-01T00:00:00Z','Google list price doubles 2027-01-01'),
+       ('google','gemini-3.7-flash','token_output', 0.00000750,'manual','2027-01-01T00:00:00Z','Google list price doubles 2027-01-01'),
+       ('google','gemini-3.8-flash','token_input',  0.00000150,'manual','2027-01-01T00:00:00Z','Google list price doubles 2027-01-01'),
+       ('google','gemini-3.8-flash','token_output', 0.00000750,'manual','2027-01-01T00:00:00Z','Google list price doubles 2027-01-01');
 ```
 
 Verify both the present and the future answer:
@@ -459,16 +474,77 @@ Two limits worth knowing:
 - Only ONE future row per (model, unit) can exist, since `manual` is a
   single slot. A second change needs the first to be superseded by then.
 
+### 1d. When Google publishes more than one rate for a model
+
+The CSV holds exactly one `token_input` and one `token_output` rate per
+model, keyed `(provider, model, unit, source)`. Google's page frequently
+publishes several. Each collision needs a deliberate choice, recorded here
+so the next import does not silently make a different one.
+
+**Two output rates on image models** — e.g. `gemini-3-pro-image` is $12 per
+1M for "text and thinking" output and $120 per 1M for image output;
+`gemini-3.1-flash-lite-image` is $1.50 vs $30. We receive only Google's
+token counters, which do not say which kind the tokens were, so the two
+cannot be told apart after the fact.
+
+Entered: **the image rate**. These ids exist to generate images, so the
+image rate is right for the overwhelming majority of calls, and the failure
+mode of the other choice is worse — a 10x under-count of real spend looks
+like a cheap model rather than like a missing number. A text-only call to an
+image model is over-charged 10x in our estimate as a result; if that ever
+becomes a meaningful share of traffic, splitting the unit is the fix.
+
+**Input tiered by context length** — `gemini-2.5-pro` is $1.25 per 1M up to
+200k input tokens and $2.50 above; output $10 -> $15. `gemini-3.1-pro-preview`
+is $2 -> $4 and $12 -> $18. `gemini-2.5-computer-use` likewise.
+
+Entered: **the <=200k rate**, because the schema cannot express the tier —
+`(provider, model, unit, source)` admits one row, and `unit` is an enum of
+`image | megapixel | second | token | token_input | token_output` with no
+notion of a threshold. Long-context requests are therefore **under-priced,
+by up to 2x**. Whether that matters is measurable, not a judgement call:
+
+```sql
+SELECT model, countIf(input_tokens > 200000) AS long_ctx, count() AS total
+FROM request_events
+WHERE provider = 'google' AND ts >= now('UTC') - INTERVAL 720 HOUR
+GROUP BY model HAVING long_ctx > 0
+```
+
+If that returns nothing, the limitation is theoretical. Fixing it properly
+means a threshold column on `pricing`, a widened unique key, a tier-aware
+`findActiveByUnit` (the token count is already known at pricing time), and a
+CSV column — roughly 1.5-2 days with tests and a migration.
+
+**Input tiered by modality** — audio input is dearer than text on several
+models. Same limitation, same choice: the text rate is entered. Our chat
+path is text and images today, so this is currently inert.
+
+**A `-preview` id that is not on the page** — `gemini-3-pro-image-preview`
+is in live traffic but Google lists only `gemini-3-pro-image`. Entered:
+**the non-preview rate, unchanged**. Google has not historically discounted
+preview aliases of a released model. This one is a guess, and the honest
+alternative — leaving it unpriced — reports $0 for real spend, which is a
+worse kind of wrong than a rate that may be off.
+
 ### 2. CSV format spec
 
 Required columns (in **any order**, but exact set):
 
 | Column | Type | Constraint |
 |---|---|---|
-| `provider` | string | Literal `'fal'` (MVP single-provider) |
-| `model` | string | Non-empty; fal naming like `fal-ai/flux/dev` |
-| `unit` | enum | One of `image`, `megapixel`, `second`, `token` |
+| `provider` | string | Non-empty. In practice always `google` — see below |
+| `model` | string | Non-empty; the exact `request_events.model` value |
+| `unit` | enum | One of `image`, `megapixel`, `second`, `token`, `token_input`, `token_output` |
 | `unit_price_usd` | Decimal string | Positive, ≤ 8 decimal places |
+
+The `'fal'`-only note this table used to carry is obsolete, and in a
+misleading direction: **`ops/pricing/` ships exactly one CSV,
+`gemini.csv`, and every row in it is `google`.** The queue providers do
+not need one — fal reports its charge through its billing-events API and
+Pika inline on the terminal job read, both landing in `request_billing`.
+A CSV rate for a queue model is not just unnecessary, it is harmful:
+the admin export ADDS our estimate to the provider's charge (see §1c).
 
 Encoding rules:
 - UTF-8 (BOM tolerated; Excel often adds one).
