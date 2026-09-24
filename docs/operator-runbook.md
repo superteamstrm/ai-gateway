@@ -1055,6 +1055,35 @@ also cost money.
   traffic" and "wrong id". It wants `projects.id` (UUID), not
   `firebase_aud`.
 
+### A high `unpriced` count
+
+`unpriced` means OUR pricing table had no rate for that request, so
+`spend_usd` understates what was spent. The report lists the offending
+(provider, model) pairs whenever the count is non-zero.
+
+The cause is almost always one model id missing from
+`ops/pricing/gemini.csv` — it is the only CSV shipped, and chat is priced
+from it alone. Compare what the apps actually call against what is priced:
+
+```bash
+# what IS priced, on prod
+$C exec -T postgres psql -U gateway -d gateway \
+  -c "SELECT provider, model, unit, unit_price_usd, source FROM pricing ORDER BY provider, model, unit"
+```
+
+Fix: add `token_input` and `token_output` rows for the missing model to
+`ops/pricing/gemini.csv`, then `pnpm sync:pricing-from-csv ops/pricing/gemini.csv`.
+
+**This is not retroactive.** `cost_usd` is written onto the row when the
+request goes terminal, so a new rate prices FUTURE requests only — rows
+already in ClickHouse stay unpriced. If the historical spend matters,
+reconstruct it from `input_tokens` / `output_tokens`, which the report
+sums per model for exactly this purpose.
+
+For fal and Pika, `unpriced` is expected and harmless: no CSV exists for
+them by design, and their real charge arrives in `request_billing`
+(the `actual_spend_usd` column) rather than from our table.
+
 ### What it cannot show
 
 401, 429 and route-level 400s never reach ClickHouse — the plugins that

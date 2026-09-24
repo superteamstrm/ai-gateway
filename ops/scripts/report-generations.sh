@@ -46,6 +46,20 @@
 # reported separately rather than mixed into the generation stats: they
 # cost nothing, but the client still got an error.
 #
+# ## `unpriced`
+#
+# A terminal request our `pricing` table had no rate for. The report lists
+# the offending (provider, model) pairs whenever the count is non-zero,
+# because the cause is almost always one specific model id missing from
+# `ops/pricing/gemini.csv` — the only CSV shipped, and the sole source of
+# chat pricing. Note `unpriced` is about OUR estimate only: fal and Pika
+# report their own charge into `request_billing`, so a queue request can be
+# `unpriced` here and still be correctly billed.
+#
+# Fixing it is not retroactive. `cost_usd` is stamped onto the row at
+# terminal time, so adding a CSV rate prices FUTURE requests only; rows
+# already written stay unpriced forever.
+#
 # ## What this CANNOT show
 #
 # 401 (auth), 429 (rate limit) and route-level 400s never reach ClickHouse
@@ -147,7 +161,8 @@ $CH --format Vertical --query "
 WITH per_request AS (
   SELECT request_id,
          countIf(endpoint='/v1/queue/result')>0 AS no_output,
-         anyIf(status, endpoint='/v1/queue/submit') AS lifecycle
+         anyIf(status, endpoint='/v1/queue/submit') AS lifecycle,
+         anyIf(is_unpriced, endpoint='/v1/queue/submit') AS unpriced
   FROM request_events
   WHERE project_id='$P' AND ts >= now('UTC') - INTERVAL $H HOUR AND request_id != ''
   GROUP BY request_id)
@@ -156,8 +171,31 @@ SELECT count() AS generations,
        countIf(no_output) AS blocked_no_output,
        countIf(lifecycle='failed') AS failed,
        countIf(lifecycle='timeout') AS timeout,
-       round(100*countIf(NOT (lifecycle='completed' AND NOT no_output))/nullIf(count(),0),2) AS fail_pct
+       round(100*countIf(NOT (lifecycle='completed' AND NOT no_output))/nullIf(count(),0),2) AS fail_pct,
+       countIf(unpriced = 1) AS unpriced
 FROM per_request" </dev/null >&2
+
+# Which models we could not price, shown only when there are any. A high
+# `unpriced` almost always means one model is missing from the `pricing`
+# table — most often a Gemini id absent from ops/pricing/gemini.csv, since
+# that is the only CSV shipped and chat is priced from it alone.
+UNPRICED=$($CH --format TSV --query "
+SELECT count() FROM request_events
+WHERE project_id='$P' AND ts >= now('UTC') - INTERVAL $H HOUR AND is_unpriced = 1" </dev/null || echo 0)
+if [ "${UNPRICED:-0}" != "0" ]; then
+	echo >&2
+	echo "-- unpriced: our pricing table had no rate for these --" >&2
+	$CH --format PrettyCompact --query "
+	SELECT provider, model, count() AS requests,
+	       sum(input_tokens) AS in_tokens, sum(output_tokens) AS out_tokens,
+	       max(ts) AS last_seen
+	FROM request_events
+	WHERE project_id='$P' AND ts >= now('UTC') - INTERVAL $H HOUR AND is_unpriced = 1
+	GROUP BY provider, model ORDER BY requests DESC" </dev/null >&2
+	echo "   provider=google -> add token_input + token_output rows to ops/pricing/gemini.csv," >&2
+	echo "   then: pnpm sync:pricing-from-csv ops/pricing/gemini.csv" >&2
+	echo "   NOTE: pricing is not retroactive; rows already written stay unpriced." >&2
+fi
 
 echo "-- rejected before a job existed (cost nothing, client still saw an error) --" >&2
 $CH --format PrettyCompact --query "
