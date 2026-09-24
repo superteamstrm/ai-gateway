@@ -197,11 +197,39 @@ if [ "${UNPRICED:-0}" != "0" ]; then
 	echo "   NOTE: pricing is not retroactive; rows already written stay unpriced." >&2
 fi
 
-echo "-- rejected before a job existed (cost nothing, client still saw an error) --" >&2
+# Chat is a DIFFERENT shape of request and gets its own block. ChatService
+# writes `requestId: ''` — not because anything was rejected, but because a
+# synchronous completion never creates a `requests` row. Keying "rejected"
+# off an empty request_id therefore labelled every successful chat call a
+# rejection, and the generation summary above (which filters
+# `request_id != ''`) reported zero generations for a chat-only project.
+# The distinction is the ENDPOINT, never the id.
+CHAT=$($CH --format TSV --query "
+SELECT count() FROM request_events
+WHERE project_id='$P' AND ts >= now('UTC') - INTERVAL $H HOUR
+  AND endpoint = '/v1/chat/completions'" </dev/null || echo 0)
+if [ "${CHAT:-0}" != "0" ]; then
+	echo >&2
+	echo "-- chat completions (synchronous; no request_id by design) --" >&2
+	$CH --format Vertical --query "
+	SELECT count() AS chat_requests,
+	       countIf(status='completed') AS ok,
+	       countIf(status='failed') AS failed,
+	       round(100*countIf(status='failed')/nullIf(count(),0),2) AS fail_pct,
+	       sum(input_tokens) AS in_tokens,
+	       sum(output_tokens) AS out_tokens
+	FROM request_events
+	WHERE project_id='$P' AND ts >= now('UTC') - INTERVAL $H HOUR
+	  AND endpoint = '/v1/chat/completions'" </dev/null >&2
+fi
+
+echo >&2
+echo "-- queue submits rejected before a job existed (cost nothing, client still saw an error) --" >&2
 $CH --format PrettyCompact --query "
 SELECT error_code, count() AS n
 FROM request_events
-WHERE project_id='$P' AND ts >= now('UTC') - INTERVAL $H HOUR AND request_id = ''
+WHERE project_id='$P' AND ts >= now('UTC') - INTERVAL $H HOUR
+  AND request_id = '' AND endpoint = '/v1/queue/submit'
 GROUP BY error_code ORDER BY n DESC" </dev/null >&2
 
 # --- the table -> stdout -> CSV on the laptop
@@ -209,7 +237,8 @@ GROUP BY error_code ORDER BY n DESC" </dev/null >&2
 # makes ClickHouse read the WHERE filter as referring to the aggregate and
 # fail with ILLEGAL_AGGREGATION.
 $CH --format CSVWithNames --query "
-SELECT max(ts) AS last_ts,
+SELECT 'queue' AS kind,
+       max(ts) AS last_ts,
        any(provider) AS provider,
        any(model) AS model,
        multiIf(countIf(endpoint='/v1/queue/result')>0,'no_output',
@@ -217,11 +246,22 @@ SELECT max(ts) AS last_ts,
                anyIf(status, endpoint='/v1/queue/submit')) AS outcome,
        anyIf(error_code, error_code != '') AS error_code,
        anyIf(latency_ms, endpoint='/v1/queue/submit') AS latency_ms,
+       anyIf(input_tokens, endpoint='/v1/queue/submit') AS in_tokens,
+       anyIf(output_tokens, endpoint='/v1/queue/submit') AS out_tokens,
        any(fal_request_id) AS provider_id,
        request_id
 FROM request_events
 WHERE project_id='$P' AND ts >= now('UTC') - INTERVAL $H HOUR AND request_id != ''
-GROUP BY request_id ORDER BY last_ts DESC" </dev/null
+GROUP BY request_id
+UNION ALL
+SELECT 'chat' AS kind, ts AS last_ts, provider, model,
+       if(status='completed','ok','failed') AS outcome,
+       error_code, latency_ms, input_tokens AS in_tokens, output_tokens AS out_tokens,
+       '' AS provider_id, '' AS request_id
+FROM request_events
+WHERE project_id='$P' AND ts >= now('UTC') - INTERVAL $H HOUR
+  AND endpoint = '/v1/chat/completions'
+ORDER BY last_ts DESC" </dev/null
 REMOTE
 
 if [ "${LOCAL:-}" = "1" ]; then

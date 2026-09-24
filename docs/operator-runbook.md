@@ -371,6 +371,94 @@ LIMIT 20;
 `effective_from` should be within the last minute for every
 row touched.
 
+### 1a. Running the import ON PRODUCTION
+
+The command in step 1 above assumes a laptop with `POSTGRES_URL` pointing
+at a reachable database. **On the production host it does not work as
+written**, and the failure is confusing:
+
+```
+{"status":"fail","fileError":"read failed: ENOENT: ... 'ops/pricing/gemini.csv'"}
+```
+
+`.dockerignore` excludes `ops/`, so the CSV is NOT in the runtime image —
+`scripts/` is (it is a workspace package and must be), `ops/` is not:
+
+```
+$ docker run --rm ai-gateway:dev ls /app
+migrations  node_modules  package.json  packages  pnpm-lock.yaml  pnpm-workspace.yaml  scripts  tsconfig.base.json
+```
+
+Mount the directory and pass an absolute in-container path:
+
+```bash
+cd /opt/ai-gateway
+docker compose -f docker-compose.yml -f docker-compose.prod.yml \
+  run --rm -v /opt/ai-gateway/ops/pricing:/csv:ro \
+  gateway pnpm sync:pricing-from-csv /csv/gemini.csv
+```
+
+Expect one JSON line per row plus a summary:
+
+```json
+{"status":"success","csvPath":"/csv/gemini.csv","counts":{"inserted":2,"updated":0,"unchanged":26,"row_rejected":0}}
+```
+
+### 1b. Scheduling a FUTURE price change (effective_from)
+
+Providers announce price changes ahead of time — Google's
+`gemini-3.6-flash` is $0.75/$3.75 per 1M tokens through 2026-12-31 and
+doubles to $1.50/$7.50 on 2027-01-01. Remembering to edit a CSV on New
+Year's Day is not a plan.
+
+**Enter the future price now.** The lookup already handles it — this needs
+no code change, and it was verified end to end on 2026-09-24:
+
+- `PricingRepo.findActive*` filters `effective_from <= now()`, so a
+  future-dated row is invisible until its date arrives;
+- it orders `source DESC, effective_from DESC`, so once the date passes the
+  `manual` row outranks the `auto` one;
+- the unique key is `(provider, model, unit, source)`, so one `auto` and one
+  `manual` row coexist per model+unit;
+- `sync:pricing-from-csv` only ever writes `source='auto'`, so the scheduled
+  row **survives every routine re-sync** (verified: re-running the import
+  left it untouched).
+
+```sql
+-- run on the prod Postgres
+INSERT INTO pricing (provider, model, unit, unit_price_usd, source, effective_from, notes)
+VALUES ('google','gemini-3.6-flash','token_input',  0.00000150,'manual','2027-01-01T00:00:00Z','Google list price doubles 2027-01-01'),
+       ('google','gemini-3.6-flash','token_output', 0.00000750,'manual','2027-01-01T00:00:00Z','Google list price doubles 2027-01-01');
+```
+
+Verify both the present and the future answer:
+
+```sql
+-- today -> the auto row
+SELECT unit, unit_price_usd, source FROM pricing
+WHERE provider='google' AND model='gemini-3.6-flash' AND unit='token_output'
+  AND effective_from <= now()
+ORDER BY source DESC, effective_from DESC LIMIT 1;
+
+-- what it will return after the switch (substitute the date for now())
+SELECT unit, unit_price_usd, source FROM pricing
+WHERE provider='google' AND model='gemini-3.6-flash' AND unit='token_output'
+  AND effective_from <= '2027-01-02'::timestamptz
+ORDER BY source DESC, effective_from DESC LIMIT 1;
+```
+
+**Make this part of adding a price, not a follow-up task.** When a provider
+publishes a current AND a future rate on the same page, enter both in the
+same sitting: the CSV row for today, the manual row for the change. Nothing
+then has to be remembered.
+
+Two limits worth knowing:
+- The CSV format has no `effective_from` column, so scheduled rows go in by
+  SQL as above. Giving the CSV that column would make the whole thing
+  declarative and is worth doing if this becomes routine.
+- Only ONE future row per (model, unit) can exist, since `manual` is a
+  single slot. A second change needs the first to be superseded by then.
+
 ### 2. CSV format spec
 
 Required columns (in **any order**, but exact set):
@@ -1055,6 +1143,25 @@ also cost money.
   traffic" and "wrong id". It wants `projects.id` (UUID), not
   `firebase_aud`.
 
+### Chat is reported separately, and is not a rejection
+
+`ChatService` writes `request_id: ''` — not because anything was rejected,
+but because a synchronous completion never creates a `requests` row. The
+report therefore splits on the ENDPOINT, never on the id:
+
+| endpoint | meaning |
+|---|---|
+| `/v1/chat/completions` | a chat request; counted in its own block |
+| `/v1/queue/submit` with an id | a generation |
+| `/v1/queue/submit`, id empty | a genuine pre-dispatch rejection |
+| `/v1/queue/result` | an annotation on a generation that returned nothing |
+
+The CSV carries a `kind` column (`queue` / `chat`) for the same reason.
+
+This was wrong until 2026-09-24: keying "rejected" off an empty id labelled
+every successful chat call a rejection, and a chat-only project reported
+zero generations while its whole traffic sat in the rejection bucket.
+
 ### A high `unpriced` count
 
 `unpriced` means OUR pricing table had no rate for that request, so
@@ -1072,7 +1179,12 @@ $C exec -T postgres psql -U gateway -d gateway \
 ```
 
 Fix: add `token_input` and `token_output` rows for the missing model to
-`ops/pricing/gemini.csv`, then `pnpm sync:pricing-from-csv ops/pricing/gemini.csv`.
+`ops/pricing/gemini.csv`, then run the import. **On production that needs
+the CSV mounted into the container** — `ops/` is not in the image; see
+"Running the import ON PRODUCTION" in the pricing chapter. While you are
+there, enter any announced FUTURE price as a scheduled `manual` row in the
+same sitting (same chapter) — that is the only way it does not get
+forgotten.
 
 **This is not retroactive.** `cost_usd` is written onto the row when the
 request goes terminal, so a new rate prices FUTURE requests only — rows

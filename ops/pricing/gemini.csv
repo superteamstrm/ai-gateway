@@ -25,3 +25,5 @@ google,gemini-robotics-er-1.6-preview,token_input,0.000001
 google,gemini-robotics-er-1.6-preview,token_output,0.000005
 google,gemini-2.5-computer-use-preview-10-2025,token_input,0.00000125
 google,gemini-2.5-computer-use-preview-10-2025,token_output,0.00001
+google,gemini-3.6-flash,token_input,0.00000075
+google,gemini-3.6-flash,token_output,0.00000375
