@@ -172,6 +172,18 @@ ii.artapps.services {
 	import gateway_site
 }
 
+ii.aleh-android.click {
+	tls /etc/caddy/origin/ii.aleh-android.click.cert.pem /etc/caddy/origin/ii.aleh-android.click.key.pem
+
+	import gateway_site
+}
+
+oi.edmandfig.com {
+	tls /etc/caddy/origin/oi.edmandfig.com.cert.pem /etc/caddy/origin/oi.edmandfig.com.key.pem
+
+	import gateway_site
+}
+
 {$GRAFANA_DOMAIN} {
 	# Same optional Cloudflare Origin-Cert TLS override as the API block
 	# (empty dir → auto-LE). The origin cert must cover this hostname —
